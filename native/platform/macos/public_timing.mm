@@ -1,3 +1,4 @@
+#include "include/loopz/macos/identities.hpp"
 #include <loopz/macos/public_timing.hpp>
 #include <loopz/macos/public_timing_observer.hpp>
 #include <loopz/macos/driver_timing.hpp>
@@ -38,7 +39,7 @@ bool validateIdentity(uint32_t device) {
         AudioObjectGetPropertyData(device, &address, 0, nullptr, &bytes, &model);
     const bool ours = !modelStatus && bytes == sizeof(model) && model &&
                       CFGetTypeID(model) == CFStringGetTypeID() &&
-                      CFEqual(model, CFSTR("com.lexasoft.loopz.device.model.v2"));
+                      CFEqual(model, CFSTR(LOOPZ_ID_CORE_AUDIO_MODEL_UID));
     if (model)
         CFRelease(model);
     UInt32 transport = 0;
@@ -166,9 +167,9 @@ std::vector<DevicePassThroughDelay> PublicPassThroughTiming::floors(const RouteD
             std::any_of(device.bindings.begin(), device.bindings.end(), [](const auto& binding) {
                 return binding.kind == SourceKind::PassThrough;
             }))
-            targets.push_back("com.lexasoft.loopz.device." + device.id);
+            targets.push_back(LOOPZ_ID_CORE_AUDIO_DEVICE_UID_PREFIX + device.id);
     for (const auto& [id, _] : retained_)
-        targets.push_back("com.lexasoft.loopz.device." + id);
+        targets.push_back(LOOPZ_ID_CORE_AUDIO_DEVICE_UID_PREFIX + id);
     const auto nowNs =
         static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                   std::chrono::steady_clock::now().time_since_epoch())
@@ -193,7 +194,7 @@ std::vector<DevicePassThroughDelay> PublicPassThroughTiming::floors(const RouteD
             }))
             continue;
         retainedIDs.insert(device.id);
-        const auto observed = observe("com.lexasoft.loopz.device." + device.id);
+        const auto observed = observe(LOOPZ_ID_CORE_AUDIO_DEVICE_UID_PREFIX + device.id);
         const auto previous = retained_.find(device.id);
         // Before publication, use the 512-frame default observed on supported
         // macOS hosts. Subsequent control polls reconcile the actual period.
@@ -247,7 +248,7 @@ std::vector<DevicePassThroughDelay> PublicPassThroughTiming::floors(const RouteD
             ++entry;
             continue;
         }
-        const auto observed = observe("com.lexasoft.loopz.device." + entry->first);
+        const auto observed = observe(LOOPZ_ID_CORE_AUDIO_DEVICE_UID_PREFIX + entry->first);
         if (!observed || !observed->running)
             entry = retained_.erase(entry);
         else

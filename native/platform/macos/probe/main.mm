@@ -1,3 +1,4 @@
+#include "../include/loopz/macos/identities.hpp"
 #include <loopz/sample_rates.hpp>
 #import <Foundation/Foundation.h>
 #include <CoreAudio/CoreAudio.h>
@@ -58,7 +59,7 @@ class ProbeSignals {
 };
 #endif
 bool loopzRoutingDevice(AudioDeviceID device, const std::string& uid) {
-    if (!uid.starts_with("com.lexasoft.loopz.device."))
+    if (!uid.starts_with(LOOPZ_ID_CORE_AUDIO_DEVICE_UID_PREFIX))
         return false;
     CFStringRef model = nullptr;
     UInt32 bytes = sizeof(model), transport = 0;
@@ -69,7 +70,7 @@ bool loopzRoutingDevice(AudioDeviceID device, const std::string& uid) {
         bytes != sizeof(model) || !model)
         return false;
     const bool match = CFGetTypeID(model) == CFStringGetTypeID() &&
-                       CFEqual(model, CFSTR("com.lexasoft.loopz.device.model.v2"));
+                       CFEqual(model, CFSTR(LOOPZ_ID_CORE_AUDIO_MODEL_UID));
     CFRelease(model);
     if (!match)
         return false;

@@ -1,5 +1,7 @@
 """Preserve canonical routing intent across a user-owned Engine replacement."""
 
+import loopz_identities as loopz_id
+
 import copy
 import json
 import os
@@ -17,7 +19,7 @@ from install_transaction import check_ancestors
 from process_code import process_generation, require_process_code, same_generation
 from suite_update import unique_object
 
-SESSION = "com.lexasoft.loopz.session"
+SESSION = loopz_id.LAUNCHD_LABELS_USER_SESSION
 ENGINE = "LoopZ Engine.app"
 EDITOR = "LoopZ.app"
 
@@ -27,11 +29,16 @@ def session_definition(routes):
         "Label": SESSION,
         "ProgramArguments": [
             str(TARGETS[ENGINE] / "Contents/MacOS/LoopZ Engine"),
-            "--routing-document", str(routes), "--editor-service", "true", "--block-frames", "64",
+            "--routing-document",
+            str(routes),
+            "--editor-service",
+            "true",
+            "--block-frames",
+            "64",
         ],
         "RunAtLoad": True,
         "KeepAlive": True,
-        "MachServices": {"com.lexasoft.loopz.editor.control": True},
+        "MachServices": {loopz_id.MACH_SERVICES_EDITOR_CONTROL: True},
         "ProcessType": "Interactive",
         "ThrottleInterval": 10,
         "ExitTimeOut": 5,
@@ -92,6 +99,7 @@ def contract(state, document):
 
 def same_routing_intent(actual, expected):
     """Device recreation may refresh its internal driver-format receipt."""
+
     def intent(document):
         result = copy.deepcopy(document)
         if isinstance(result, dict) and isinstance(result.get("devices"), list):
@@ -118,8 +126,7 @@ def restored(state, expected):
     if expected["committed"] and not committed(state):
         return False
     render_needed = any(
-        device.get("routing", {}).get("enabled", True)
-        for device in expected["document"]["devices"]
+        device.get("routing", {}).get("enabled", True) for device in expected["document"]["devices"]
     )
     if render_needed and expected["rendering"] and runtime.get("rendering") is not True:
         return False
@@ -163,7 +170,7 @@ class RoutingSession:
         self.host = host
         self.folder = Path(host.user.pw_dir) / "Library/Application Support/LoopZ"
         self.routes = self.folder / "routes.json"
-        self.job = self.folder / "Session/engine.plist"
+        self.job = self.folder / f"Session/{loopz_id.LAUNCHD_PLISTS_USER_SESSION}"
         self.label = f"gui/{host.uid}/{SESSION}"
         self.definition = None
         self.document_bytes = None
@@ -218,7 +225,7 @@ class RoutingSession:
         if (
             saved != expected
             or any(type(saved[key]) is not type(value) for key, value in expected.items())
-            or saved["MachServices"]["com.lexasoft.loopz.editor.control"] is not True
+            or saved["MachServices"][loopz_id.MACH_SERVICES_EDITOR_CONTROL] is not True
         ):
             raise RuntimeError("The canonical Engine definition has unsupported arguments")
         if self.definition is not None and self.definition != definition:

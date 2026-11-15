@@ -1,3 +1,4 @@
+#include "../include/loopz/macos/identities.hpp"
 #include <loopz/macos/audio_host_identity.hpp>
 #include <loopz/macos/driver_protocol.hpp>
 #include <xpc/xpc.h>
@@ -30,7 +31,7 @@ int main(int argc, char** argv) {
         return 1;
     auto* audio = new (memory) loopz::SharedAudio{};
     auto shared = xpc_shmem_create(memory, sizeof(loopz::SharedAudio));
-    auto queue = dispatch_queue_create("com.lexasoft.loopz.broker", DISPATCH_QUEUE_SERIAL);
+    auto queue = dispatch_queue_create(LOOPZ_ID_BROKER, DISPATCH_QUEUE_SERIAL);
     auto listener = xpc_connection_create_mach_service(loopz::kService, queue,
                                                        XPC_CONNECTION_MACH_SERVICE_LISTENER);
     // Modern macOS isolates each HAL plug-in in Apple's signed remote driver

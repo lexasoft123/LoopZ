@@ -1,5 +1,7 @@
 """Bounded physical continuity guard with durable startup and no PID signals."""
 
+import loopz_identities as loopz_id
+
 import copy
 import json
 import os
@@ -41,7 +43,7 @@ class SuiteGuard:
             or not uid
             or len(uid) > 4096
             or "\0" in uid
-            or uid.startswith("com.lexasoft.loopz.")
+            or uid.startswith(loopz_id.PREFIX_PREFIX)
         ):
             raise ValueError("A bounded non-LoopZ physical continuity UID is required")
         manager.attach(context, Path(work))

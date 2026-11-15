@@ -1,3 +1,4 @@
+#include "include/loopz/macos/identities.hpp"
 #include <loopz/macos/device_inventory.hpp>
 #include <loopz/macos/driver_protocol.hpp>
 #include <CoreAudio/CoreAudio.h>
@@ -76,7 +77,8 @@ singz::AudioHostInventory metadataInventory() {
     for (const auto object : objects) {
         singz::AudioHostDeviceInfo device;
         device.uid = stringProperty(object, kAudioDevicePropertyDeviceUID);
-        if (device.uid == kDeviceUID || device.uid.starts_with("com.lexasoft.loopz.device."))
+        if (device.uid == kDeviceUID ||
+            device.uid.starts_with(LOOPZ_ID_CORE_AUDIO_DEVICE_UID_PREFIX))
             continue;
         device.inputChannels = channelCount(object, kAudioObjectPropertyScopeInput);
         device.outputChannels = channelCount(object, kAudioObjectPropertyScopeOutput);
@@ -119,7 +121,8 @@ NSString* text(const std::string& value) {
 NSArray* project(const singz::AudioHostInventory& inventory) {
     auto* result = [NSMutableArray array];
     for (const auto& device : inventory.devices) {
-        if (device.uid == kDeviceUID || device.uid.starts_with("com.lexasoft.loopz.device."))
+        if (device.uid == kDeviceUID ||
+            device.uid.starts_with(LOOPZ_ID_CORE_AUDIO_DEVICE_UID_PREFIX))
             continue;
         [result addObject:@{
             @"uid" : text(device.uid),
@@ -197,7 +200,7 @@ DeviceInventory::DeviceInventory(Provider provider, BufferWriter bufferWriter, D
 void DeviceInventory::validateBufferFrames(const std::string& uid, uint32_t expected,
                                            uint32_t frames) {
     if (uid.empty() || uid.size() > 4096 || uid.find('\0') != std::string::npos ||
-        uid == kDeviceUID || uid.starts_with("com.lexasoft.loopz.device.") || !expected ||
+        uid == kDeviceUID || uid.starts_with(LOOPZ_ID_CORE_AUDIO_DEVICE_UID_PREFIX) || !expected ||
         !frames || frames > 4096 || (frames & (frames - 1)))
         throw std::invalid_argument("Invalid audio device or hardware buffer size");
     const auto inventory = provider_();

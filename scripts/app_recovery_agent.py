@@ -1,5 +1,7 @@
 """Temporary per-transaction recovery LaunchAgent; unrelated login choice is untouched."""
 
+import loopz_identities as loopz_id
+
 import json
 import os
 from pathlib import Path
@@ -20,7 +22,7 @@ from install_routing import command
 from process_code import process_generation, require_process_code, same_generation
 from uninstall_files import open_directory, rename_exclusive
 
-PREFIX = "com.lexasoft.loopz.update-recovery."
+PREFIX = loopz_id.UPDATE_RECOVERY_PREFIX
 
 
 def agent_paths(updates, token):
@@ -73,9 +75,7 @@ def read_owned(path, owner, limit=32768):
             or before.st_nlink != 1
             or before.st_size > limit
         ):
-            raise RuntimeError(
-                "Recovery job metadata is not private, regular and account-owned"
-            )
+            raise RuntimeError("Recovery job metadata is not private, regular and account-owned")
         with os.fdopen(descriptor, "rb", closefd=False) as stream:
             encoded = stream.read(limit + 1)
         if len(encoded) > limit or identity(os.fstat(descriptor)) != identity(before):
@@ -264,9 +264,7 @@ class AppRecoveryLease:
                             raise RuntimeError(
                                 "The recovery acknowledgement belongs to another update or login"
                             )
-                        observed = job_state(
-                            self.folder, value["token"], self.tools, run=self.run
-                        )
+                        observed = job_state(self.folder, value["token"], self.tools, run=self.run)
                         guard_ready = (
                             self.state.value["guard"] is None
                             or value.get("guard") == self.state.value["guard"]

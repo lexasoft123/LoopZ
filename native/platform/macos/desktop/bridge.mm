@@ -1,3 +1,4 @@
+#include "../include/loopz/macos/identities.hpp"
 #include "desktop.hpp"
 #include "release_updates.hpp"
 #include "audio_maintenance_service.hpp"
@@ -23,7 +24,7 @@ NSString* text(const std::string& value) {
                ?: @"Unavailable";
 }
 bool ownApp(NSString* identifier) {
-    return [identifier hasPrefix:@"com.lexasoft.loopz."];
+    return [identifier hasPrefix:@LOOPZ_ID_PREFIX_PREFIX];
 }
 id parsed(const std::string& json) {
     id value = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json.data()
@@ -56,7 +57,8 @@ NSDictionary* failure(NSString* code, NSString* detail) {
 }
 NSArray* applications() {
     auto* result = [NSMutableDictionary dictionary];
-    NSArray* chosen = [NSUserDefaults.standardUserDefaults arrayForKey:@"ChosenApplications"];
+    NSArray* chosen =
+        [NSUserDefaults.standardUserDefaults arrayForKey:@LOOPZ_ID_DEFAULTS_CHOSEN_APPLICATIONS];
     for (id app in chosen) {
         if (![app isKindOfClass:NSDictionary.class] ||
             ![app[@"bundle"] isKindOfClass:NSString.class] ||
@@ -80,11 +82,11 @@ NSArray* applications() {
 }
 struct Worker {
     const dispatch_queue_t queue{
-        dispatch_queue_create("com.lexasoft.loopz.desktop.transport", DISPATCH_QUEUE_SERIAL)};
+        dispatch_queue_create(LOOPZ_ID_DESKTOP_TRANSPORT, DISPATCH_QUEUE_SERIAL)};
     const dispatch_queue_t permissionQueue{
-        dispatch_queue_create("com.lexasoft.loopz.desktop.permission", DISPATCH_QUEUE_SERIAL)};
+        dispatch_queue_create(LOOPZ_ID_DESKTOP_PERMISSION, DISPATCH_QUEUE_SERIAL)};
     const dispatch_queue_t setupQueue{
-        dispatch_queue_create("com.lexasoft.loopz.desktop.setup", DISPATCH_QUEUE_SERIAL)};
+        dispatch_queue_create(LOOPZ_ID_DESKTOP_SETUP, DISPATCH_QUEUE_SERIAL)};
     std::atomic<bool> running{true};
     std::atomic<unsigned> pending{0};
     std::atomic<bool> requestingMicrophone{false};
@@ -374,49 +376,50 @@ void refreshInstallation(std::shared_ptr<Worker> state, uint64_t now) {
             panel.canChooseDirectories = NO;
             panel.canChooseFiles = YES;
             panel.prompt = @"Add application";
-            [panel beginSheetModalForWindow:message.webView.window
-                          completionHandler:^(NSModalResponse result) {
-                              self->_choosing = false;
-                              if (result != NSModalResponseOK) {
-                                  reply(nil, nil);
-                                  return;
-                              }
-                              NSBundle* bundle = [NSBundle bundleWithURL:panel.URL];
-                              NSString* identifier = bundle.bundleIdentifier;
-                              NSString* name = [bundle objectForInfoDictionaryKey:@"CFBundleDisplayName"] ?: [bundle objectForInfoDictionaryKey:@"CFBundleName"] ?: panel.URL.lastPathComponent;
-                              if (!identifier.length || identifier.length > 4096 ||
-                                  ![name isKindOfClass:NSString.class] || name.length > 4096 ||
-                                  ownApp(identifier)) {
-                                  reply(nil, @"Choose another application");
-                                  return;
-                              }
-                              NSDictionary* app =
-                                  @{@"bundle" : identifier,
-                                    @"name" : name,
-                                    @"pid" : @0};
-                              NSMutableArray* chosen =
-                                  [[NSUserDefaults.standardUserDefaults
-                                      arrayForKey:@"ChosenApplications"] mutableCopy]
-                                      ?: [NSMutableArray array];
-                              NSIndexSet* same = [chosen
-                                  indexesOfObjectsPassingTest:^BOOL(id item, NSUInteger index,
-                                                                    BOOL* stop) {
-                                      (void)index;
-                                      (void)stop;
-                                      return ![item isKindOfClass:NSDictionary.class] ||
-                                             ![item[@"bundle"] isKindOfClass:NSString.class] ||
-                                             ![item[@"name"] isKindOfClass:NSString.class] ||
-                                             [item[@"bundle"] isEqual:identifier];
-                                  }];
-                              [chosen removeObjectsAtIndexes:same];
-                              [chosen addObject:app];
-                              if (chosen.count > 256)
-                                  [chosen removeObjectAtIndex:0];
-                              [NSUserDefaults.standardUserDefaults setObject:chosen
-                                                                      forKey:@"ChosenApplications"];
-                              self->_nextApplications = 0;
-                              reply(app, nil);
-                          }];
+            [panel
+                beginSheetModalForWindow:message.webView.window
+                       completionHandler:^(NSModalResponse result) {
+                           self->_choosing = false;
+                           if (result != NSModalResponseOK) {
+                               reply(nil, nil);
+                               return;
+                           }
+                           NSBundle* bundle = [NSBundle bundleWithURL:panel.URL];
+                           NSString* identifier = bundle.bundleIdentifier;
+                           NSString* name = [bundle objectForInfoDictionaryKey:@"CFBundleDisplayName"] ?: [bundle objectForInfoDictionaryKey:@"CFBundleName"] ?: panel.URL.lastPathComponent;
+                           if (!identifier.length || identifier.length > 4096 ||
+                               ![name isKindOfClass:NSString.class] || name.length > 4096 ||
+                               ownApp(identifier)) {
+                               reply(nil, @"Choose another application");
+                               return;
+                           }
+                           NSDictionary* app =
+                               @{@"bundle" : identifier,
+                                 @"name" : name,
+                                 @"pid" : @0};
+                           NSMutableArray* chosen =
+                               [[NSUserDefaults.standardUserDefaults
+                                   arrayForKey:@LOOPZ_ID_DEFAULTS_CHOSEN_APPLICATIONS] mutableCopy]
+                                   ?: [NSMutableArray array];
+                           NSIndexSet* same = [chosen indexesOfObjectsPassingTest:^BOOL(
+                                                          id item, NSUInteger index, BOOL* stop) {
+                               (void)index;
+                               (void)stop;
+                               return ![item isKindOfClass:NSDictionary.class] ||
+                                      ![item[@"bundle"] isKindOfClass:NSString.class] ||
+                                      ![item[@"name"] isKindOfClass:NSString.class] ||
+                                      [item[@"bundle"] isEqual:identifier];
+                           }];
+                           [chosen removeObjectsAtIndexes:same];
+                           [chosen addObject:app];
+                           if (chosen.count > 256)
+                               [chosen removeObjectAtIndex:0];
+                           [NSUserDefaults.standardUserDefaults
+                               setObject:chosen
+                                  forKey:@LOOPZ_ID_DEFAULTS_CHOSEN_APPLICATIONS];
+                           self->_nextApplications = 0;
+                           reply(app, nil);
+                       }];
             return;
         }
         if (login && (![body[@"enabled"] isKindOfClass:NSNumber.class] ||

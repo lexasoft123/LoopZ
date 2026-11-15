@@ -1,3 +1,4 @@
+#include "../include/loopz/macos/identities.hpp"
 #include "audio_maintenance_service.hpp"
 #include "audio_maintenance.hpp"
 #include <xpc/xpc.h>
@@ -12,13 +13,13 @@ namespace loopz::macos {
 void serveAudioMaintenance() {
     if (geteuid() != 0)
         throw std::runtime_error("Audio maintenance needs administrator authorization.");
-    auto queue = dispatch_queue_create("com.lexasoft.loopz.setup.requests", DISPATCH_QUEUE_SERIAL);
-    auto work = dispatch_queue_create("com.lexasoft.loopz.setup.work", DISPATCH_QUEUE_SERIAL);
-    auto listener = xpc_connection_create_mach_service("com.lexasoft.loopz.setup", queue,
+    auto queue = dispatch_queue_create(LOOPZ_ID_SETUP_REQUESTS, DISPATCH_QUEUE_SERIAL);
+    auto work = dispatch_queue_create(LOOPZ_ID_SETUP_WORK, DISPATCH_QUEUE_SERIAL);
+    auto listener = xpc_connection_create_mach_service(LOOPZ_ID_MACH_SERVICES_SETUP, queue,
                                                        XPC_CONNECTION_MACH_SERVICE_LISTENER);
     const char* requirement =
-        "anchor apple generic and identifier \"com.lexasoft.loopz.editor\" and "
-        "certificate leaf[subject.OU] = \"USJ7H3X44X\" and "
+        "anchor apple generic and identifier \"" LOOPZ_ID_BUNDLES_EDITOR "\" and "
+        "certificate leaf[subject.OU] = \"" LOOPZ_ID_TEAM_ID "\" and "
         "certificate leaf[field.1.2.840.113635.100.6.1.13] exists";
     if (!listener)
         throw std::runtime_error("Audio maintenance could not verify its app identity.");

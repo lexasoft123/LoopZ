@@ -1,3 +1,4 @@
+#include "../../native/platform/macos/include/loopz/macos/identities.hpp"
 #include "../../native/platform/macos/desktop/installation_setup.hpp"
 #include "../../native/platform/macos/desktop/engine_job.hpp"
 #include "../../native/platform/macos/desktop/engine_migration.hpp"
@@ -130,7 +131,7 @@ void legacyAudioDoesNotCountAsRoutingInstallationOrConflict() {
     fixture.complete();
     fs::create_directory(fixture.paths.legacyDriver / "Contents");
     auto* data = [NSPropertyListSerialization dataWithPropertyList:@{
-        @"AudioServerPlugIn_MachServices" : @[ @"com.lexasoft.loopz.bridge" ]
+        @"AudioServerPlugIn_MachServices" : @[ @"" LOOPZ_ID_LEGACY_PREFIX_PREFIX "bridge" ]
     }
                                                             format:NSPropertyListXMLFormat_v1_0
                                                            options:0

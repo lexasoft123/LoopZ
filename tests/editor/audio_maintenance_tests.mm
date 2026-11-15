@@ -1,3 +1,4 @@
+#include "../../native/platform/macos/include/loopz/macos/identities.hpp"
 #include <loopz/macos/audio_host_identity.hpp>
 #include "../../native/platform/macos/desktop/maintenance_files.hpp"
 #include "../../native/platform/macos/desktop/audio_maintenance.hpp"
@@ -287,9 +288,9 @@ struct MaintenanceFixture : Fixture {
         fs::create_directories(root / "Users");
         for (const auto* name :
              {"loopz-routing-broker", "loopz-config", "loopz-routing-install-check",
-              "routing-service.json", "com.lexasoft.loopz.routing.plist"}) {
+              "routing-service.json", "" LOOPZ_ID_LEGACY_PREFIX_PREFIX "routing.plist"}) {
             put(payload / name, "new-component");
-            put(name == std::string("com.lexasoft.loopz.routing.plist")
+            put(name == std::string("" LOOPZ_ID_LEGACY_PREFIX_PREFIX "routing.plist")
                     ? root / "LaunchDaemons" / name
                     : support / name,
                 "old-component");

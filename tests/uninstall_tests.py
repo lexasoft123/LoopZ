@@ -1,5 +1,11 @@
 """Removal rehearsals use temporary components only; no system job or audio IO."""
 
+import sys as _fixture_sys
+from pathlib import Path as _FixturePath
+
+_fixture_sys.path.insert(0, str(_FixturePath(__file__).resolve().parents[1] / "scripts"))
+import loopz_identities as fixture_ids
+
 import os
 import copy
 import hashlib
@@ -425,7 +431,7 @@ class RemovalTransactionTests(RemovalFixture, unittest.TestCase):
 
     def test_active_and_incomplete_catalogs_fail_before_any_change(self):
         for change in (
-            {"defaultInput": "com.lexasoft.loopz.device.test"},
+            {"defaultInput": f"{fixture_ids.LEGACY_PREFIX_PREFIX}device.test"},
             {"routingDevices": [{"uid": "test"}]},
             {"routingBlockingRoutes": ["aggregate"]},
             {"loopzBlockingRoutes": None},

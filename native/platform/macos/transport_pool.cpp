@@ -1,3 +1,4 @@
+#include "include/loopz/macos/identities.hpp"
 #include <loopz/sample_rates.hpp>
 #include <loopz/macos/transport_pool.hpp>
 
@@ -84,7 +85,7 @@ PreparedDeviceTransports DeviceTransportPool::prepare(const RouteDocument& docum
                                                static_cast<uint32_t>(definition.sampleRate),
                                                generation++);
         }
-        prepared.push_back({definition.id, "com.lexasoft.loopz.device." + definition.id,
+        prepared.push_back({definition.id, LOOPZ_ID_CORE_AUDIO_DEVICE_UID_PREFIX + definition.id,
                             publicDeviceName(definition.name), hasPlaybackEndpoint(definition),
                             std::move(region), latency});
     }

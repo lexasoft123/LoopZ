@@ -28,6 +28,16 @@ option(LOOPZ_BUILD_CONTROL_LIBRARY "Build the reusable persistent routing contro
 option(LOOPZ_BUILD_RUNTIME_LIBRARY "Build the reusable native routing runtime" OFF)
 find_package(Threads REQUIRED)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
+include("${PROJECT_SOURCE_DIR}/cmake/loopz-identities.cmake")
+file(MAKE_DIRECTORY "${PROJECT_BINARY_DIR}/packaging")
+foreach(plist desktop driver routing-driver routing-migration-driver engine test-source login-agent audio-maintenance)
+  configure_file("${PROJECT_SOURCE_DIR}/packaging/${plist}.plist"
+                 "${PROJECT_BINARY_DIR}/packaging/${plist}.plist" @ONLY)
+endforeach()
+if(BUILD_TESTING)
+  add_test(NAME loopz-identities-generated COMMAND "${Python3_EXECUTABLE}"
+    "${PROJECT_SOURCE_DIR}/scripts/generate_identities.py" --check)
+endif()
 
 function(loopz_strict_target target)
   if(MSVC)

@@ -1,5 +1,7 @@
 """Fixed Engine locations; only explicit audio maintenance migrates installations."""
 
+import loopz_identities as loopz_id
+
 from pathlib import Path
 import stat
 import os
@@ -32,7 +34,10 @@ def account_engine_job():
             uid = os.getuid()
     except FileNotFoundError:
         uid = os.getuid()
-    return Path(pwd.getpwuid(uid).pw_dir) / "Library/Application Support/LoopZ/Session/engine.plist"
+    return (
+        Path(pwd.getpwuid(uid).pw_dir)
+        / f"Library/Application Support/LoopZ/Session/{loopz_id.LAUNCHD_PLISTS_USER_SESSION}"
+    )
 
 
 def installed_engine_path(preferred=NEW_ENGINE, legacy=LEGACY_ENGINE, job=None):
@@ -42,7 +47,7 @@ def installed_engine_path(preferred=NEW_ENGINE, legacy=LEGACY_ENGINE, job=None):
         selected_job = (
             account_engine_job()
             if (preferred, legacy) == (NEW_ENGINE, LEGACY_ENGINE)
-            else preferred.parent / "Session/engine.plist"
+            else preferred.parent / f"Session/{loopz_id.LAUNCHD_PLISTS_USER_SESSION}"
         )
     try:
         descriptor = os.open(selected_job, os.O_RDONLY | os.O_NOFOLLOW)

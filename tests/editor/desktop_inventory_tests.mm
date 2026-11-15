@@ -1,3 +1,4 @@
+#include "../../native/platform/macos/include/loopz/macos/identities.hpp"
 #include <loopz/macos/device_inventory.hpp>
 #include <loopz/macos/driver_protocol.hpp>
 #include <cassert>
@@ -106,7 +107,7 @@ int main(int argc, char** argv) {
             size_t expected = 0;
             for (const auto& device : reference.devices) {
                 if (device.uid == loopz::kDeviceUID ||
-                    device.uid.starts_with("com.lexasoft.loopz.device.") ||
+                    device.uid.starts_with("" LOOPZ_ID_LEGACY_PREFIX_PREFIX "device.") ||
                     (!device.inputChannels && !device.outputChannels))
                     continue;
                 ++expected;
@@ -181,7 +182,7 @@ int main(int argc, char** argv) {
         auto own = input;
         own.uid = loopz::kDeviceUID;
         devices.devices.push_back(own);
-        own.uid = "com.lexasoft.loopz.device.mix";
+        own.uid = "" LOOPZ_ID_LEGACY_PREFIX_PREFIX "device.mix";
         devices.devices.push_back(own);
         unsigned calls = 0;
         bool fail = false;
@@ -260,7 +261,7 @@ int main(int argc, char** argv) {
             rejected(input.uid, 128, 2048);
             rejected("missing-device", 128, 64);
             rejected(loopz::kDeviceUID, 128, 64);
-            rejected("com.lexasoft.loopz.device.mix", 128, 64);
+            rejected("" LOOPZ_ID_LEGACY_PREFIX_PREFIX "device.mix", 128, 64);
             const auto malformed = [&](std::string_view request) {
                 bool caught = false;
                 const auto before = writes;

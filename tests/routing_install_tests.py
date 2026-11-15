@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 """Routing package/activation failure injection; all targets are temporary."""
 
+import sys as _fixture_sys
+from pathlib import Path as _FixturePath
+
+_fixture_sys.path.insert(0, str(_FixturePath(__file__).resolve().parents[1] / "scripts"))
+import loopz_identities as fixture_ids
+
 import copy
 import hashlib
 import json
@@ -15,6 +21,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import prepare_routing_install as staging
 import routing_install as install
+import loopz_identities as identities
 from install_transaction import FileTransaction, files
 
 
@@ -322,14 +329,25 @@ class PackageTests(unittest.TestCase):
     def test_migration_identity_requires_explicit_mode_and_exact_legacy_factory(self):
         path = self.stage / "LoopZRoutingAudio.driver/Contents/Info.plist"
         info = plistlib.loads(
-            (staging.ROOT / "packaging/routing-migration-driver.plist").read_bytes()
+            (staging.ROOT / "packaging/routing-migration-driver.plist")
+            .read_bytes()
+            .replace(
+                b"@LOOPZ_ID_MACH_SERVICES_ROUTING_AUDIO_SERVER_PLUGIN@",
+                identities.MACH_SERVICES_ROUTING_AUDIO_SERVER_PLUGIN.encode(),
+            )
+            .replace(
+                b"@LOOPZ_ID_BUNDLES_DRIVER_ROUTING_MIGRATION@",
+                identities.BUNDLES_DRIVER_ROUTING_MIGRATION.encode(),
+            )
         )
         path.write_bytes(plistlib.dumps(info))
         self.rewrite_manifest(lambda value: value.update(kind="loopz-routing-migration"))
         self.rewrite_manifest(
             lambda value: value["signatures"]["LoopZRoutingAudio.driver"].update(
-                identifier="com.lexasoft.loopz.driver",
-                requirement=staging.stable_requirement("com.lexasoft.loopz.driver", install.TEAM),
+                identifier=f"{fixture_ids.LEGACY_PREFIX_PREFIX}driver",
+                requirement=staging.stable_requirement(
+                    f"{fixture_ids.LEGACY_PREFIX_PREFIX}driver", install.TEAM
+                ),
             )
         )
         self.rehash()

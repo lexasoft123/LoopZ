@@ -4,13 +4,15 @@ No account enumeration, user job shutdown, or login registration changes occur
 here. Logged-out accounts remain a separate uninstall acceptance requirement.
 """
 
+import loopz_identities as loopz_id
+
 import copy
 import re
 
 LABELS = (
-    "com.lexasoft.loopz.engine",
-    "com.lexasoft.loopz.session",
-    "com.lexasoft.loopz.login",
+    loopz_id.LAUNCHD_LABELS_ENGINE_LEGACY_AGENT,
+    loopz_id.LAUNCHD_LABELS_USER_SESSION,
+    loopz_id.LAUNCHD_LABELS_LOGIN,
 )
 MAX_OUTPUT = 8 * 1024 * 1024
 MAX_DOMAINS = 8192

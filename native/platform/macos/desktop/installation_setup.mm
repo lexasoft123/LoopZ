@@ -1,3 +1,4 @@
+#include "../include/loopz/macos/identities.hpp"
 #include "engine_location.hpp"
 #include "engine_migration.hpp"
 #include <pwd.h>
@@ -19,7 +20,7 @@ NSString* text(const std::string& value) {
 }
 std::string requirement(const std::string& identifier) {
     return "anchor apple generic and identifier \"" + identifier +
-           "\" and certificate leaf[subject.OU] = \"USJ7H3X44X\" and "
+           "\" and certificate leaf[subject.OU] = \"" LOOPZ_ID_TEAM_ID "\" and "
            "certificate leaf[field.1.2.840.113635.100.6.1.13] exists";
 }
 bool protectedEntry(const fs::path& path) {
@@ -86,13 +87,13 @@ bool daemonDefinition(const fs::path& path) {
                                                           format:nil
                                                            error:nil];
     NSDictionary* expected = @{
-        @"AssociatedBundleIdentifiers" : @[ @"com.lexasoft.loopz.editor" ],
-        @"Label" : @"com.lexasoft.loopz.routing",
+        @"AssociatedBundleIdentifiers" : @[ @LOOPZ_ID_BUNDLES_EDITOR ],
+        @"Label" : @LOOPZ_ID_LAUNCHD_LABELS_ROUTING_DAEMON,
         @"ProgramArguments" : @[
             @"/Library/Application Support/LoopZ/loopz-routing-broker", @"--engine-requirement",
             text(requirement(engineBundleIdentifier))
         ],
-        @"MachServices" : @{@"com.lexasoft.loopz.routing.bridge" : @YES},
+        @"MachServices" : @{@LOOPZ_ID_MACH_SERVICES_ROUTING_AUDIO_SERVER_PLUGIN : @YES},
         @"KeepAlive" : @YES,
         @"RunAtLoad" : @YES,
         @"ProcessType" : @"Background",
@@ -143,7 +144,8 @@ bool legacyOnlyDriver(const fs::path& bundle) {
                                                                  error:nil]
                    : nil;
     return [info isKindOfClass:NSDictionary.class] &&
-           [info[@"AudioServerPlugIn_MachServices"] isEqual:@[ @"com.lexasoft.loopz.bridge" ]];
+           [info[@"AudioServerPlugIn_MachServices"]
+               isEqual:@[ @LOOPZ_ID_MACH_SERVICES_LEGACY_AUDIO_SERVER_PLUGIN ]];
 }
 NSString* stateName(InstallationState state) {
     switch (state) {
@@ -204,12 +206,13 @@ InstallationProbe makeInstallationProbe(InstallationPaths paths, InstallationCod
             const bool useLegacy = legacy.state != InstallationState::Missing;
             result.components[1] = checkedCode(
                 useLegacy ? paths.legacyDriver : paths.routingDriver, true,
-                useLegacy ? "com.lexasoft.loopz.driver" : "com.lexasoft.loopz.driver.routing", true,
+                useLegacy ? LOOPZ_ID_BUNDLES_DRIVER_COMBINED : LOOPZ_ID_BUNDLES_DRIVER_ROUTING,
+                true,
                 "Install LoopZ’s audio components to make virtual devices available to other apps.",
                 "The LoopZ audio driver could not be verified. Repair the audio components.", code);
         }
         result.components[2] = checkedCode(
-            paths.broker, false, "com.lexasoft.loopz.routing.broker", true,
+            paths.broker, false, LOOPZ_ID_BUNDLES_ROUTING_BROKER, true,
             "Install LoopZ’s audio service to connect the engine and virtual devices.",
             "The LoopZ audio service could not be verified. Repair the audio components.", code);
         if (result.components[2].state == InstallationState::Installed) {
@@ -243,7 +246,8 @@ InstallationProbe makeProductionInstallationProbe(ProductionInstallationPaths pa
         NSDictionary* accountJob =
             paths.document.empty()
                 ? nil
-                : accountEngineJob(paths.document.parent_path() / "Session/engine.plist",
+                : accountEngineJob(paths.document.parent_path() /
+                                       "Session/" LOOPZ_ID_LAUNCHD_PLISTS_USER_SESSION,
                                    &invalidJob);
         bool pendingMigration = false;
         if (!paths.document.empty()) {
@@ -317,7 +321,7 @@ InstallationProbe productionInstallationProbe() {
         {{legacyEnginePath, "/Library/Audio/Plug-Ins/HAL/LoopZAudio.driver",
           "/Library/Audio/Plug-Ins/HAL/LoopZRoutingAudio.driver",
           "/Library/Application Support/LoopZ/loopz-routing-broker",
-          "/Library/LaunchDaemons/com.lexasoft.loopz.routing.plist"},
+          "/Library/LaunchDaemons/" LOOPZ_ID_LAUNCHD_PLISTS_ROUTING_DAEMON ""},
          NSBundle.mainBundle.bundlePath.UTF8String ?: "",
          "/Applications/LoopZ.app",
          "/Library/Application Support/LoopZ",

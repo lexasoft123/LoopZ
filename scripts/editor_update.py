@@ -1,5 +1,7 @@
 """Interface-only updates retain the installed Engine, session and device graph."""
 
+import loopz_identities as loopz_id
+
 import json
 import re
 from pathlib import Path
@@ -22,7 +24,7 @@ def require_same_engine(package, targets=TARGETS):
 
 LOGIN_FILES = (
     "Contents/MacOS/LoopZLogin",
-    "Contents/Library/LaunchAgents/com.lexasoft.loopz.login.plist",
+    f"Contents/Library/LaunchAgents/{loopz_id.LAUNCHD_PLISTS_LOGIN}",
 )
 LOGIN_FLAGS = ("available", "enabled", "registered", "requiresApproval")
 
@@ -57,7 +59,7 @@ def require_unchanged_login(package, targets=TARGETS):
 
 def session_generations(host, engine):
     result = {}
-    for name in ("com.lexasoft.loopz.session", "com.lexasoft.loopz.engine"):
+    for name in (loopz_id.LAUNCHD_LABELS_USER_SESSION, loopz_id.LAUNCHD_LABELS_ENGINE_LEGACY_AGENT):
         label = f"{host.domain}/{name}"
         job = host.user_command("/bin/launchctl", "print", label, check=False)
         if job.returncode:

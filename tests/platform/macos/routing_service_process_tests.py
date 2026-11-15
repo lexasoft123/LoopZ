@@ -1,5 +1,12 @@
 """Three-process XPC test using a temporary user-domain launchd job."""
 
+import sys as _fixture_sys
+from pathlib import Path as _FixturePath
+
+_fixture_sys.path.insert(0, str(_FixturePath(__file__).resolve().parents[3] / "scripts"))
+import loopz_identities as fixture_ids
+
+
 import json
 import os
 from pathlib import Path
@@ -12,7 +19,7 @@ import uuid
 
 
 source = Path(sys.argv[1]).resolve()
-label = f"com.lexasoft.loopz.routing-test.{uuid.uuid4().hex}"
+label = f"{fixture_ids.LEGACY_PREFIX_PREFIX}routing-test.{uuid.uuid4().hex}"
 domain = f"gui/{os.getuid()}"
 
 

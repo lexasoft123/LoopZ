@@ -1,3 +1,4 @@
+#include "identities.hpp"
 #pragma once
 
 #include <loopz/macos/configuration_controller.hpp>
@@ -9,7 +10,7 @@
 #include <string>
 
 namespace loopz::macos {
-inline constexpr char kRoutingServiceName[] = "com.lexasoft.loopz.routing.bridge";
+inline constexpr char kRoutingServiceName[] = LOOPZ_ID_MACH_SERVICES_ROUTING_AUDIO_SERVER_PLUGIN;
 
 // Production uses the system-domain Mach service, root server UID and an exact
 // installed broker code requirement. Anonymous endpoints use the same checks

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Stage the desktop/Engine pair with SingZ's disposable signing keychain."""
+import loopz_identities as loopz_id
 
 import argparse
 from datetime import datetime, timezone
@@ -23,7 +24,7 @@ def requirement(identifier):
         f'identifier "{identifier}" and anchor apple generic '
         "and certificate 1[field.1.2.840.113635.100.6.2.6] exists "
         "and certificate leaf[field.1.2.840.113635.100.6.1.13] exists "
-        'and certificate leaf[subject.OU] = "USJ7H3X44X"'
+        f'and certificate leaf[subject.OU] = "{loopz_id.TEAM_ID}"'
     )
 
 
@@ -52,10 +53,10 @@ def main():
         staged = Path(temporary) / "payload"
         staged.mkdir()
         components = [
-            ("LoopZ.app", "com.lexasoft.loopz.editor", None),
+            ("LoopZ.app", loopz_id.BUNDLES_EDITOR, None),
             (
                 "LoopZ Engine.app",
-                "com.lexasoft.loopz.engine",
+                loopz_id.BUNDLES_ENGINE,
                 ROOT / "packaging/entitlements.engine.plist",
             ),
         ]
@@ -67,8 +68,8 @@ def main():
         identities = {}
         reused = []
         signing_components = [
-            ("LoopZ.app/Contents/Library/Helpers/LoopZSetup", "com.lexasoft.loopz.setup", None),
-            ("LoopZ.app/Contents/MacOS/LoopZLogin", "com.lexasoft.loopz.login", None),
+            ("LoopZ.app/Contents/Library/Helpers/LoopZSetup", loopz_id.BUNDLES_SETUP_HELPER, None),
+            ("LoopZ.app/Contents/MacOS/LoopZLogin", loopz_id.BUNDLES_LOGIN_ITEM, None),
             *components,
         ]
         with signing_environment(certificate, certificate_password(store)) as environment:
@@ -112,13 +113,13 @@ def main():
                 ).stderr
                 if (
                     f"Identifier={identifier}" not in data
-                    or "TeamIdentifier=USJ7H3X44X" not in data
+                    or f"TeamIdentifier={loopz_id.TEAM_ID}" not in data
                     or "runtime" not in data
                 ):
                     raise SigningError("The staged desktop pair has an unexpected signing identity")
                 identities[name] = {
                     "identifier": identifier,
-                    "team": "USJ7H3X44X",
+                    "team": loopz_id.TEAM_ID,
                     "hardenedRuntime": True,
                 }
                 if not args.distribution and name in (

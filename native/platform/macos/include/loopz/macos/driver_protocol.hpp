@@ -1,11 +1,12 @@
+#include "identities.hpp"
 #pragma once
 #include <loopz/timeline.hpp>
 
 namespace loopz {
 // Darwin process-shared ABI. Backends must define their own transport contract.
 inline constexpr uint32_t kProtocol = 1;
-inline constexpr char kService[] = "com.lexasoft.loopz.bridge";
-inline constexpr char kDeviceUID[] = "com.lexasoft.loopz.audio.feasibility.v1";
+inline constexpr char kService[] = LOOPZ_ID_MACH_SERVICES_LEGACY_AUDIO_SERVER_PLUGIN;
+inline constexpr char kDeviceUID[] = LOOPZ_ID_CORE_AUDIO_LEGACY_DEVICE_UID;
 
 struct SharedAudio {
     uint64_t magic{0x4c4f4f505a303031};

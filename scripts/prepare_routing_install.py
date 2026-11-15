@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Stage the signed routing runtime and sealed trust pins; never install or start it."""
+import loopz_identities as loopz_id
 
 import argparse
 import datetime
@@ -17,22 +18,22 @@ import uuid
 from engine_location import installed_engine_executable
 
 ROOT = Path(__file__).resolve().parents[1]
-SERVICE = "com.lexasoft.loopz.routing.bridge"
+SERVICE = loopz_id.MACH_SERVICES_ROUTING_AUDIO_SERVER_PLUGIN
 COMPONENTS = {
-    "LoopZ Engine.app": "com.lexasoft.loopz.engine",
-    "loopz-routing-broker": "com.lexasoft.loopz.routing.broker",
-    "loopz-config": "com.lexasoft.loopz.config",
-    "loopz-probe": "com.lexasoft.loopz.probe",
-    "loopz-routing-pin-check": "com.lexasoft.loopz.routing.pin-check",
-    "loopz-routing-install-check": "com.lexasoft.loopz.routing.install-check",
-    "LoopZRoutingAudio.driver": "com.lexasoft.loopz.driver.routing",
+    "LoopZ Engine.app": loopz_id.BUNDLES_ENGINE,
+    "loopz-routing-broker": loopz_id.BUNDLES_ROUTING_BROKER,
+    "loopz-config": loopz_id.BUNDLES_CONFIG,
+    "loopz-probe": loopz_id.PROBE,
+    "loopz-routing-pin-check": loopz_id.ROUTING_PIN_CHECK,
+    "loopz-routing-install-check": loopz_id.ROUTING_INSTALL_CHECK,
+    "LoopZRoutingAudio.driver": loopz_id.BUNDLES_DRIVER_ROUTING,
 }
 
 
 def component_identities(legacy_slot=False):
     result = dict(COMPONENTS)
     if legacy_slot:
-        result["LoopZRoutingAudio.driver"] = "com.lexasoft.loopz.driver"
+        result["LoopZRoutingAudio.driver"] = loopz_id.BUNDLES_DRIVER_ROUTING_MIGRATION
     return result
 
 
@@ -158,7 +159,7 @@ def stage(build, output, document, identity, keychain=None, legacy_slot=False):
         }:
             raise RuntimeError("Native bundle-pin loader disagrees with staged broker trust")
         daemon = {
-            "Label": "com.lexasoft.loopz.routing",
+            "Label": loopz_id.LAUNCHD_LABELS_ROUTING_DAEMON,
             "ProgramArguments": [
                 "/Library/Application Support/LoopZ/loopz-routing-broker",
                 "--engine-requirement",
@@ -171,7 +172,7 @@ def stage(build, output, document, identity, keychain=None, legacy_slot=False):
             "ThrottleInterval": 3,
         }
         agent = {
-            "Label": "com.lexasoft.loopz.engine",
+            "Label": loopz_id.LAUNCHD_LABELS_ENGINE_LEGACY_AGENT,
             "ProgramArguments": [
                 installed_engine_executable(),
                 "--routing-document",
@@ -182,8 +183,8 @@ def stage(build, output, document, identity, keychain=None, legacy_slot=False):
             "ProcessType": "Interactive",
             "ThrottleInterval": 3,
         }
-        (folder / "com.lexasoft.loopz.routing.plist").write_bytes(plistlib.dumps(daemon))
-        (folder / "com.lexasoft.loopz.engine.plist").write_bytes(plistlib.dumps(agent))
+        (folder / loopz_id.LAUNCHD_PLISTS_ROUTING_DAEMON).write_bytes(plistlib.dumps(daemon))
+        (folder / loopz_id.LAUNCHD_PLISTS_ENGINE_LEGACY_AGENT).write_bytes(plistlib.dumps(agent))
         manifest = {
             "schema": 1,
             "kind": "loopz-routing-migration" if legacy_slot else "loopz-routing-install",

@@ -1,5 +1,11 @@
 """Visibility acceptance distinguishes source/device enablement from mute/gain."""
 
+import sys as _fixture_sys
+from pathlib import Path as _FixturePath
+
+_fixture_sys.path.insert(0, str(_FixturePath(__file__).resolve().parents[3] / "scripts"))
+import loopz_identities as fixture_ids
+
 import copy
 from pathlib import Path
 import sys
@@ -13,7 +19,7 @@ from check_device_lifecycle import public_endpoints, same_intent
 class LifecycleExpectations(unittest.TestCase):
     def setUp(self):
         self.device = definition(2)
-        self.uid = "com.lexasoft.loopz.device." + self.device["id"]
+        self.uid = f"{fixture_ids.LEGACY_PREFIX_PREFIX}device." + self.device["id"]
 
     def endpoint(self, device):
         return public_endpoints({"devices": [device]})

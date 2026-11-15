@@ -1,3 +1,4 @@
+#include "../../../native/platform/macos/include/loopz/macos/identities.hpp"
 #include <loopz/macos/public_timing.hpp>
 #include <loopz/macos/scene_renderer.hpp>
 #include <loopz/timeline.hpp>
@@ -113,8 +114,8 @@ void independentFloors() {
     chain.bindings = {{"pass", SourceKind::VirtualDevice, "small"}};
     RouteDocument document{kRouteDocumentVersion, {small, large, chain}};
     std::map<std::string, PublicDeviceTiming> profiles{
-        {"com.lexasoft.loopz.device.small", {64, false}},
-        {"com.lexasoft.loopz.device.large", {512, false}}};
+        {"" LOOPZ_ID_LEGACY_PREFIX_PREFIX "device.small", {64, false}},
+        {"" LOOPZ_ID_LEGACY_PREFIX_PREFIX "device.large", {512, false}}};
     uint32_t queries = 0;
     PublicPassThroughTiming policy(
         timing, [&](const auto& uid) -> std::optional<PublicDeviceTiming> {
@@ -126,23 +127,23 @@ void independentFloors() {
     auto plan = planSceneTiming(document, timing, policy.floors(document));
     assert((plan.latencyFrames == std::vector<uint32_t>{192, 1088, 192}) && queries == 2);
     profiles.begin()->second = {512, true}; // "large" remains unchanged.
-    profiles["com.lexasoft.loopz.device.small"] = {256, true};
+    profiles["" LOOPZ_ID_LEGACY_PREFIX_PREFIX "device.small"] = {256, true};
     plan = planSceneTiming(document, timing, policy.floors(document));
     assert((plan.latencyFrames == std::vector<uint32_t>{576, 1088, 576}));
-    profiles["com.lexasoft.loopz.device.small"] = {32, true};
+    profiles["" LOOPZ_ID_LEGACY_PREFIX_PREFIX "device.small"] = {32, true};
     plan = planSceneTiming(document, timing, policy.floors(document));
     assert(plan.latencyFrames[0] == 576); // A running endpoint does not shrink its queue.
-    profiles["com.lexasoft.loopz.device.small"].running = false;
+    profiles["" LOOPZ_ID_LEGACY_PREFIX_PREFIX "device.small"].running = false;
     plan = planSceneTiming(document, timing, policy.floors(document));
     assert((plan.latencyFrames == std::vector<uint32_t>{160, 1088, 160}));
-    profiles.erase("com.lexasoft.loopz.device.small");
+    profiles.erase("" LOOPZ_ID_LEGACY_PREFIX_PREFIX "device.small");
     plan = planSceneTiming(document, timing, policy.floors(document));
     assert(plan.latencyFrames[0] == 1088); // Capture-free pre-publication default.
-    profiles["com.lexasoft.loopz.device.small"] = {0, false};
+    profiles["" LOOPZ_ID_LEGACY_PREFIX_PREFIX "device.small"] = {0, false};
     rejects([&] {
         (void)policy.floors(document);
     });
-    profiles["com.lexasoft.loopz.device.small"] = {32768, false};
+    profiles["" LOOPZ_ID_LEGACY_PREFIX_PREFIX "device.small"] = {32768, false};
     rejects([&] {
         (void)policy.floors(document);
     });
@@ -294,7 +295,8 @@ void unmeasuredRestartDoesNotInventALargerPeriod() {
     assert(policy.floors(document)[0].frames == 1088);
     profile = PublicDeviceTiming{64, true, 10};
     assert(policy.floors(document)[0].frames == 192);
-    profile = PublicDeviceTiming{512, true, 0, false}; // Legacy driver or a fresh unpublished clock.
+    profile =
+        PublicDeviceTiming{512, true, 0, false}; // Legacy driver or a fresh unpublished clock.
     assert(policy.floors(document)[0].frames == 1088);
     profile = PublicDeviceTiming{512, true, 11, false};
     assert(policy.floors(document)[0].frames == 1088); // The legacy boundary forgot the old period.

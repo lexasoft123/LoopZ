@@ -1,3 +1,4 @@
+#include "../include/loopz/macos/identities.hpp"
 #include "driver_bridge.h"
 /*
 See the LICENSE.txt file for this sample’s licensing information.
@@ -129,18 +130,18 @@ enum {
 //	multiple devices were supported, this state would need to be encapsulated in one or more structs
 //	so that each object's state can be tracked individually.
 //	Note also that we share a single mutex across all objects to be thread safe for the same reason.
-#define kPlugIn_BundleID "com.lexasoft.loopz.driver"
+#define kPlugIn_BundleID LOOPZ_ID_BUNDLES_DRIVER_COMBINED
 static pthread_mutex_t gPlugIn_StateMutex = PTHREAD_MUTEX_INITIALIZER;
 static UInt32 gPlugIn_RefCount = 0;
 static AudioServerPlugInHostRef gPlugIn_Host = NULL;
 static const AudioObjectPropertySelector kPlugIn_CustomPropertyID = 'PCst';
 
-#define kBox_UID "LoopZAudioBox_UID"
+#define kBox_UID LOOPZ_ID_CORE_AUDIO_LEGACY_BOX_UID
 static CFStringRef gBox_Name = NULL;
 static Boolean gBox_Acquired = true;
 
-#define kDevice_UID "com.lexasoft.loopz.audio.feasibility.v1"
-#define kDevice_ModelUID "com.lexasoft.loopz.audio.model.v1"
+#define kDevice_UID LOOPZ_ID_CORE_AUDIO_LEGACY_DEVICE_UID
+#define kDevice_ModelUID LOOPZ_ID_CORE_AUDIO_LEGACY_MODEL_UID
 static pthread_mutex_t gDevice_IOMutex = PTHREAD_MUTEX_INITIALIZER;
 static Float64 gDevice_SampleRate = 48000.0;
 static UInt64 gDevice_IOIsRunning = 0;
@@ -563,7 +564,7 @@ static OSStatus LoopZAudio_Initialize(AudioServerPlugInDriverRef inDriver,
 
     //	set the box name directly as a last resort
     if (gBox_Name == NULL) {
-        gBox_Name = CFSTR("LoopZ Audio");
+        gBox_Name = CFSTR(LOOPZ_ID_DEVICE_NAMES_AUDIO);
     }
 
     //	calculate the host ticks per frame
@@ -1902,7 +1903,7 @@ static OSStatus LoopZAudio_GetBoxPropertyData(AudioServerPlugInDriverRef inDrive
                        theAnswer = kAudioHardwareBadPropertySizeError, Done,
                        "LoopZAudio_GetBoxPropertyData: not enough space for the return value of "
                        "kAudioObjectPropertyManufacturer for the box");
-        *((CFStringRef*)outData) = CFSTR("LoopZ Audio");
+        *((CFStringRef*)outData) = CFSTR(LOOPZ_ID_DEVICE_NAMES_AUDIO);
         *outDataSize = sizeof(CFStringRef);
         break;
 
@@ -2592,7 +2593,7 @@ static OSStatus LoopZAudio_GetDevicePropertyData(AudioServerPlugInDriverRef inDr
                        theAnswer = kAudioHardwareBadPropertySizeError, Done,
                        "LoopZAudio_GetDevicePropertyData: not enough space for the return value of "
                        "kAudioObjectPropertyName for the device");
-        *((CFStringRef*)outData) = CFSTR("LoopZ Audio");
+        *((CFStringRef*)outData) = CFSTR(LOOPZ_ID_DEVICE_NAMES_AUDIO);
         *outDataSize = sizeof(CFStringRef);
         break;
 
@@ -2602,7 +2603,7 @@ static OSStatus LoopZAudio_GetDevicePropertyData(AudioServerPlugInDriverRef inDr
                        theAnswer = kAudioHardwareBadPropertySizeError, Done,
                        "LoopZAudio_GetDevicePropertyData: not enough space for the return value of "
                        "kAudioObjectPropertyManufacturer for the device");
-        *((CFStringRef*)outData) = CFSTR("LoopZ");
+        *((CFStringRef*)outData) = CFSTR(LOOPZ_ID_DEVICE_NAMES_MANUFACTURER);
         *outDataSize = sizeof(CFStringRef);
         break;
 

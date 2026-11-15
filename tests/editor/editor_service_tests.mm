@@ -1,3 +1,4 @@
+#include "../../native/platform/macos/include/loopz/macos/identities.hpp"
 #import <Foundation/Foundation.h>
 #include <loopz/macos/editor_service.hpp>
 #include <loopz/macos/engine_runtime.hpp>

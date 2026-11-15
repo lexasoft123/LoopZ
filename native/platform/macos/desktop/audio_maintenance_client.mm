@@ -1,3 +1,4 @@
+#include "../include/loopz/macos/identities.hpp"
 #include "audio_maintenance_service.hpp"
 #import <ServiceManagement/ServiceManagement.h>
 #import <CoreServices/CoreServices.h>
@@ -13,7 +14,7 @@ NSDictionary* requestAudioMaintenance(NSString* action) {
     if (![@[ @"install", @"update", @"repair", @"activate", @"status" ] containsObject:action])
         return @{@"ok" : @NO, @"detail" : @"Invalid audio maintenance action."};
     SMAppService* service =
-        [SMAppService daemonServiceWithPlistName:@"com.lexasoft.loopz.setup.plist"];
+        [SMAppService daemonServiceWithPlistName:@LOOPZ_ID_LAUNCHD_PLISTS_SETUP];
     if ([action isEqual:@"status"])
         return @{@"ok" : @YES, @"registrationStatus" : @(service.status)};
     if (LSRegisterURL((__bridge CFURLRef)NSBundle.mainBundle.bundleURL, true) != noErr)
@@ -21,11 +22,11 @@ NSDictionary* requestAudioMaintenance(NSString* action) {
             @"ok" : @NO,
             @"detail" : @"LoopZ could not register its app identity. Reopen the app and try again."
         };
-    service = [SMAppService daemonServiceWithPlistName:@"com.lexasoft.loopz.setup.plist"];
+    service = [SMAppService daemonServiceWithPlistName:@LOOPZ_ID_LAUNCHD_PLISTS_SETUP];
     NSMutableData* registrationBytes = [NSMutableData data];
     for (NSString* relative in @[
              @"Contents/Library/Helpers/LoopZSetup",
-             @"Contents/Library/LaunchDaemons/com.lexasoft.loopz.setup.plist"
+             @"Contents/Library/LaunchDaemons/" LOOPZ_ID_LAUNCHD_PLISTS_SETUP ""
          ]) {
         NSData* data = [NSData dataWithContentsOfFile:[NSBundle.mainBundle.bundlePath
                                                           stringByAppendingPathComponent:relative]];
@@ -42,7 +43,7 @@ NSDictionary* requestAudioMaintenance(NSString* action) {
     CC_SHA256(registrationBytes.bytes, static_cast<CC_LONG>(registrationBytes.length), digest);
     NSData* fingerprint = [NSData dataWithBytes:digest length:sizeof(digest)];
     NSUserDefaults* defaults = NSUserDefaults.standardUserDefaults;
-    NSString* key = @"LoopZAudioMaintenanceRegistration";
+    NSString* key = @LOOPZ_ID_DEFAULTS_AUDIO_MAINTENANCE_REGISTRATION;
     if ((service.status == SMAppServiceStatusEnabled ||
          service.status == SMAppServiceStatusRequiresApproval) &&
         ![[defaults objectForKey:key] isEqual:fingerprint]) {
@@ -97,7 +98,7 @@ NSDictionary* requestAudioMaintenance(NSString* action) {
     }
     // Resolve the service again after removal; retain no stale registration
     // object across a helper executable change.
-    service = [SMAppService daemonServiceWithPlistName:@"com.lexasoft.loopz.setup.plist"];
+    service = [SMAppService daemonServiceWithPlistName:@LOOPZ_ID_LAUNCHD_PLISTS_SETUP];
     NSError* registrationError = nil;
     if (service.status != SMAppServiceStatusEnabled &&
         service.status != SMAppServiceStatusRequiresApproval) {
@@ -146,13 +147,13 @@ NSDictionary* requestAudioMaintenance(NSString* action) {
             @"detail" : registrationError.localizedDescription
                 ?: @"Audio maintenance could not be registered. Retry the setup check."
         };
-    auto connection = xpc_connection_create_mach_service("com.lexasoft.loopz.setup", nullptr,
+    auto connection = xpc_connection_create_mach_service(LOOPZ_ID_MACH_SERVICES_SETUP, nullptr,
                                                          XPC_CONNECTION_MACH_SERVICE_PRIVILEGED);
     if (!connection)
         return @{@"ok" : @NO, @"detail" : @"The audio maintenance service could not be opened."};
     const char* requirement =
-        "anchor apple generic and identifier \"com.lexasoft.loopz.setup\" and "
-        "certificate leaf[subject.OU] = \"USJ7H3X44X\" and "
+        "anchor apple generic and identifier \"" LOOPZ_ID_BUNDLES_SETUP_HELPER "\" and "
+        "certificate leaf[subject.OU] = \"" LOOPZ_ID_TEAM_ID "\" and "
         "certificate leaf[field.1.2.840.113635.100.6.1.13] exists";
     if (xpc_connection_set_peer_code_signing_requirement(connection, requirement)) {
         xpc_connection_cancel(connection);

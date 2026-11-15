@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Deploy a signed desktop/Engine pair without changing HAL, broker or login state."""
+import loopz_identities as loopz_id
 
 import argparse
 from functools import partial
@@ -60,8 +61,8 @@ class DesktopHost(MacHost):
         for path in (SUPPORT,):
             protected_file(path, directory=True)
         for path, identifier in (
-            (CHECKER, "com.lexasoft.loopz.routing.install-check"),
-            (CONFIG, "com.lexasoft.loopz.config"),
+            (CHECKER, loopz_id.ROUTING_INSTALL_CHECK),
+            (CONFIG, loopz_id.BUNDLES_CONFIG),
         ):
             protected_file(path)
             verify_code(path, identifier, requirement(identifier), False)
@@ -105,7 +106,10 @@ class DesktopHost(MacHost):
     def require_idle(self, snapshot):
         if snapshot.get("routingDevices") or snapshot.get("routingBlockingRoutes"):
             raise RuntimeError("This desktop deployment requires a stopped, empty routing graph")
-        for label in ("com.lexasoft.loopz.engine", "com.lexasoft.loopz.session"):
+        for label in (
+            loopz_id.LAUNCHD_LABELS_ENGINE_LEGACY_AGENT,
+            loopz_id.LAUNCHD_LABELS_USER_SESSION,
+        ):
             job = self.user_command(
                 "/bin/launchctl", "print", f"{self.domain}/{label}", check=False
             )
@@ -134,11 +138,11 @@ class DesktopHost(MacHost):
             Path("/Library/Audio/Plug-Ins/HAL/LoopZRoutingAudio.driver"),
             SUPPORT / "loopz-routing-broker",
             SUPPORT / "routing-service.json",
-            Path("/Library/LaunchDaemons/com.lexasoft.loopz.routing.plist"),
+            Path(f"/Library/LaunchDaemons/{loopz_id.LAUNCHD_PLISTS_ROUTING_DAEMON}"),
             SUPPORT / "loopz-broker",
             SUPPORT / "loopz-probe",
             SUPPORT / "loopz-install-check",
-            Path("/Library/LaunchDaemons/com.lexasoft.loopz.bridge.plist"),
+            Path(f"/Library/LaunchDaemons/{loopz_id.LAUNCHD_PLISTS_LEGACY_BRIDGE}"),
             CHECKER,
             CONFIG,
         ]
@@ -149,7 +153,7 @@ class DesktopHost(MacHost):
                 "files": files(path),
                 "inode": path.stat().st_ino if path.exists() else None,
             }
-        state["routingBroker"] = job_generation("system/com.lexasoft.loopz.routing")
+        state["routingBroker"] = job_generation(f"system/{loopz_id.LAUNCHD_LABELS_ROUTING_DAEMON}")
         # Do not follow user-controlled links while running as administrator.
         support = Path(self.user.pw_dir) / "Library/Application Support/LoopZ"
         check_ancestors([support])
@@ -163,7 +167,7 @@ class DesktopHost(MacHost):
             "routes.json.backup",
             "routes.json.audio-settings.json",
             "routes.json.audio-settings.json.backup",
-            "Session/engine.plist",
+            f"Session/{loopz_id.LAUNCHD_PLISTS_USER_SESSION}",
             "Session/session.lock",
         ):
             path = support / name

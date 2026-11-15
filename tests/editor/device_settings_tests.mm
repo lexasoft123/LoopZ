@@ -1,3 +1,4 @@
+#include "../../native/platform/macos/include/loopz/macos/identities.hpp"
 #include <loopz/macos/device_settings.hpp>
 #include <loopz/macos/local_file.hpp>
 #include <loopz/route_edits.hpp>
@@ -217,7 +218,8 @@ int main() {
         for (
             const auto* invalid :
             {R"({"version":1,"buffers":[{"uid":"hardware","frames":32},{"uid":"hardware","frames":64}]})",
-             R"({"version":1,"buffers":[{"uid":"com.lexasoft.loopz.device.mix","frames":32}]})",
+             R"({"version":1,"buffers":[{"uid":")" LOOPZ_ID_LEGACY_PREFIX_PREFIX
+             R"(device.mix","frames":32}]})",
              R"({"version":true,"buffers":[]})",
              R"({"version":1,"buffers":[{"uid":"hardware","frames":true}]})"}) {
             writeLocalFileAtomic(file, invalid);

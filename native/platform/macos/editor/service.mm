@@ -1,3 +1,4 @@
+#include "../include/loopz/macos/identities.hpp"
 #include "wire.hpp"
 #include <dispatch/dispatch.h>
 #include <unistd.h>
@@ -153,7 +154,7 @@ struct EditorService::Impl {
     }
     Impl(EditorServicePolicy policy, EditorOperations handlers, const std::string& name)
         : operations(std::move(handlers)),
-          queue(dispatch_queue_create("com.lexasoft.loopz.editor.listener", DISPATCH_QUEUE_SERIAL)),
+          queue(dispatch_queue_create(LOOPZ_ID_EDITOR_LISTENER, DISPATCH_QUEUE_SERIAL)),
           state(std::make_shared<State>(std::move(policy), operations.wake)) {
         if (!queue || state->policy.clientRequirement.empty() ||
             state->policy.clientUID == UINT32_MAX || !operations.snapshot || !operations.edit ||

@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 """Routing package trust and publication checks without private keys or installation."""
 
+import sys as _fixture_sys
+from pathlib import Path as _FixturePath
+
+_fixture_sys.path.insert(0, str(_FixturePath(__file__).resolve().parents[1] / "scripts"))
+import loopz_identities as fixture_ids
+
 import json
 from pathlib import Path
 import plistlib
@@ -89,8 +95,12 @@ class RoutingStagingTests(unittest.TestCase):
                 self.output / "LoopZRoutingAudio.driver/Contents/Resources/routing-service.json"
             ).read_bytes(),
         )
-        daemon = plistlib.loads((self.output / "com.lexasoft.loopz.routing.plist").read_bytes())
-        agent = plistlib.loads((self.output / "com.lexasoft.loopz.engine.plist").read_bytes())
+        daemon = plistlib.loads(
+            (self.output / f"{fixture_ids.LEGACY_PREFIX_PREFIX}routing.plist").read_bytes()
+        )
+        agent = plistlib.loads(
+            (self.output / f"{fixture_ids.LEGACY_PREFIX_PREFIX}engine.plist").read_bytes()
+        )
         self.assertEqual(daemon["MachServices"], {staging.SERVICE: True})
         self.assertEqual(
             daemon["ProgramArguments"][-1], result["signatures"]["LoopZ Engine.app"]["requirement"]

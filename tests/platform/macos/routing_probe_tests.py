@@ -1,5 +1,11 @@
 """The recovery controller fails closed and reaps only its own diagnostic child."""
 
+import sys as _fixture_sys
+from pathlib import Path as _FixturePath
+
+_fixture_sys.path.insert(0, str(_FixturePath(__file__).resolve().parents[3] / "scripts"))
+import loopz_identities as fixture_ids
+
 import json
 from contextlib import ExitStack
 from pathlib import Path
@@ -287,7 +293,7 @@ class CleanupTests(unittest.TestCase):
             check.folder = check.build = folder
             check.document = folder / "routes.json"
             check.engine = folder / "LoopZ Engine.app/Contents/MacOS/LoopZ Engine"
-            check.target = "gui/501/com.lexasoft.loopz.background-check.fixture"
+            check.target = f"gui/501/{fixture_ids.LEGACY_PREFIX_PREFIX}background-check.fixture"
             check.metadata_path = folder / "session.json"
             check.metadata = {"cleanupRequired": True}
             check.before = {

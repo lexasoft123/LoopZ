@@ -1,5 +1,11 @@
 """Recovery coordinator and private workspace rehearsals; no system audio/jobs."""
 
+import sys as _fixture_sys
+from pathlib import Path as _FixturePath
+
+_fixture_sys.path.insert(0, str(_FixturePath(__file__).resolve().parents[1] / "scripts"))
+import loopz_identities as fixture_ids
+
 from contextlib import nullcontext, redirect_stdout, redirect_stderr
 import io
 import json
@@ -303,7 +309,7 @@ class NativeAdmissionTests(unittest.TestCase):
 
     def test_service_restoration_waits_for_authenticated_exec(self):
         host = UninstallHost.__new__(UninstallHost)
-        label = "system/com.lexasoft.loopz.routing"
+        label = f"system/{fixture_ids.LEGACY_PREFIX_PREFIX}routing"
         empty = {key: None for key in JOBS}
         ready = {**empty, label: "verified process"}
         mismatch = RuntimeError("The LoopZ job executable differs from its protected definition")
@@ -317,7 +323,7 @@ class NativeAdmissionTests(unittest.TestCase):
 
     def test_foreign_job_definition_is_never_accepted_during_restore(self):
         host = UninstallHost.__new__(UninstallHost)
-        label = "system/com.lexasoft.loopz.routing"
+        label = f"system/{fixture_ids.LEGACY_PREFIX_PREFIX}routing"
         empty = {key: None for key in JOBS}
         with (
             patch.object(host, "jobs", side_effect=[empty, RuntimeError("A foreign job")]),

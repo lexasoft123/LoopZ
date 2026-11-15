@@ -1,5 +1,11 @@
 """Private automatic recovery checks; no real launch jobs, audio or installed files."""
 
+import sys as _fixture_sys
+from pathlib import Path as _FixturePath
+
+_fixture_sys.path.insert(0, str(_FixturePath(__file__).resolve().parents[1] / "scripts"))
+import loopz_identities as fixture_ids
+
 import copy
 import ctypes
 from functools import partial
@@ -410,16 +416,14 @@ class RecoveryLifetimeTests(unittest.TestCase):
         self.assertEqual(acknowledged, [True])
 
     def test_agent_definition_is_per_update_and_does_not_enable_normal_startup(self):
-        value = agent_definition(
-            self.folder, self.state.value["token"], self.state.value["tools"]
-        )
+        value = agent_definition(self.folder, self.state.value["token"], self.state.value["tools"])
         _, permit = agent_paths(self.folder, self.state.value["token"])
         self.assertEqual(value["KeepAlive"], {"PathState": {str(permit): True}})
         self.assertEqual(
             value["ProgramArguments"][:5], ["/usr/bin/python3", "-B", "-E", "-s", "-S"]
         )
         self.assertFalse(self.host.expected_login["enabled"])
-        self.assertNotIn("com.lexasoft.loopz.session", value["Label"])
+        self.assertNotIn(f"{fixture_ids.LEGACY_PREFIX_PREFIX}session", value["Label"])
 
 
 class FrozenToolsTests(unittest.TestCase):
@@ -491,9 +495,7 @@ class FrozenToolsTests(unittest.TestCase):
 
 class VerificationCacheTests(unittest.TestCase):
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory(
-            dir="/private/tmp", prefix="loopz-code-seal-"
-        )
+        self.temporary = tempfile.TemporaryDirectory(dir="/private/tmp", prefix="loopz-code-seal-")
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name).resolve()
         self.app = self.root / "application"
@@ -536,7 +538,7 @@ class VerificationCacheTests(unittest.TestCase):
         library.setxattr.restype = ctypes.c_int
         status = library.setxattr(
             os.fsencode(self.payload),
-            b"com.lexasoft.loopz.test",
+            (b"" + fixture_ids.LEGACY_PREFIX_PREFIX.encode() + b"test"),
             b"changed",
             7,
             0,

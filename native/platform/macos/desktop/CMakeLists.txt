@@ -40,17 +40,17 @@ target_sources(loopz-desktop PRIVATE editing_actions.mm)
 loopz_macos_objc(loopz-desktop)
 target_link_libraries(loopz-desktop PRIVATE loopz_editor_service loopz_desktop_permissions loopz_desktop_setup "-framework WebKit" "-framework Security" "-framework UniformTypeIdentifiers" "-framework ServiceManagement" "-framework CoreServices")
 set_target_properties(loopz-desktop PROPERTIES OUTPUT_NAME "LoopZ"
-  MACOSX_BUNDLE_INFO_PLIST "${PROJECT_SOURCE_DIR}/packaging/desktop.plist")
+  MACOSX_BUNDLE_INFO_PLIST "${PROJECT_BINARY_DIR}/packaging/desktop.plist")
 add_dependencies(loopz-desktop loopz-interface loopz-login)
 set_property(TARGET loopz-desktop APPEND PROPERTY LINK_DEPENDS
   "${LOOPZ_INTERFACE_OUTPUT}/index.html" "${LOOPZ_INTERFACE_OUTPUT}/loopz.js" "${LOOPZ_INTERFACE_OUTPUT}/loopz.css"
   "${PROJECT_SOURCE_DIR}/branding/icon.icns"
-  "$<TARGET_FILE:loopz-login>" "${PROJECT_SOURCE_DIR}/packaging/login-agent.plist")
+  "$<TARGET_FILE:loopz-login>" "${PROJECT_BINARY_DIR}/packaging/login-agent.plist")
 add_custom_command(TARGET loopz-desktop POST_BUILD
   COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_BUNDLE_DIR:loopz-desktop>/Contents/Library/LaunchAgents"
   COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:loopz-login>" "$<TARGET_BUNDLE_DIR:loopz-desktop>/Contents/MacOS/LoopZLogin"
-  COMMAND /usr/bin/codesign --force --sign - --identifier com.lexasoft.loopz.login --timestamp=none "$<TARGET_BUNDLE_DIR:loopz-desktop>/Contents/MacOS/LoopZLogin"
-  COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${PROJECT_SOURCE_DIR}/packaging/login-agent.plist" "$<TARGET_BUNDLE_DIR:loopz-desktop>/Contents/Library/LaunchAgents/com.lexasoft.loopz.login.plist"
+  COMMAND /usr/bin/codesign --force --sign - --identifier ${LOOPZ_ID_BUNDLES_LOGIN_ITEM} --timestamp=none "$<TARGET_BUNDLE_DIR:loopz-desktop>/Contents/MacOS/LoopZLogin"
+  COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${PROJECT_BINARY_DIR}/packaging/login-agent.plist" "$<TARGET_BUNDLE_DIR:loopz-desktop>/Contents/Library/LaunchAgents/${LOOPZ_ID_LAUNCHD_PLISTS_LOGIN}"
   COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_BUNDLE_DIR:loopz-desktop>/Contents/Resources/interface"
   COMMAND "${CMAKE_COMMAND}" -E copy_if_different
     "${LOOPZ_INTERFACE_OUTPUT}/index.html" "${LOOPZ_INTERFACE_OUTPUT}/loopz.js" "${LOOPZ_INTERFACE_OUTPUT}/loopz.css"
@@ -73,12 +73,12 @@ target_link_libraries(loopz-audio-setup PRIVATE loopz_audio_maintenance)
 
 add_dependencies(loopz-desktop loopz-audio-setup)
 set_property(TARGET loopz-desktop APPEND PROPERTY LINK_DEPENDS
-  "$<TARGET_FILE:loopz-audio-setup>" "${PROJECT_SOURCE_DIR}/packaging/audio-maintenance.plist")
+  "$<TARGET_FILE:loopz-audio-setup>" "${PROJECT_BINARY_DIR}/packaging/audio-maintenance.plist")
 add_custom_command(TARGET loopz-desktop POST_BUILD
   COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_BUNDLE_DIR:loopz-desktop>/Contents/Library/Helpers"
   COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_BUNDLE_DIR:loopz-desktop>/Contents/Library/LaunchDaemons"
   COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:loopz-audio-setup>" "$<TARGET_BUNDLE_DIR:loopz-desktop>/Contents/Library/Helpers/LoopZSetup"
-  COMMAND /usr/bin/codesign --force --sign - --identifier com.lexasoft.loopz.setup --timestamp=none "$<TARGET_BUNDLE_DIR:loopz-desktop>/Contents/Library/Helpers/LoopZSetup"
-  COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${PROJECT_SOURCE_DIR}/packaging/audio-maintenance.plist" "$<TARGET_BUNDLE_DIR:loopz-desktop>/Contents/Library/LaunchDaemons/com.lexasoft.loopz.setup.plist"
+  COMMAND /usr/bin/codesign --force --sign - --identifier ${LOOPZ_ID_BUNDLES_SETUP_HELPER} --timestamp=none "$<TARGET_BUNDLE_DIR:loopz-desktop>/Contents/Library/Helpers/LoopZSetup"
+  COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${PROJECT_BINARY_DIR}/packaging/audio-maintenance.plist" "$<TARGET_BUNDLE_DIR:loopz-desktop>/Contents/Library/LaunchDaemons/${LOOPZ_ID_LAUNCHD_PLISTS_SETUP}"
   COMMAND /usr/bin/codesign --force --sign - --timestamp=none "$<TARGET_BUNDLE_DIR:loopz-desktop>"
   VERBATIM)

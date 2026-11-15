@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
 """Failure injection for privileged replacement; no system files are touched."""
+
+import sys as _fixture_sys
+from pathlib import Path as _FixturePath
+
+_fixture_sys.path.insert(0, str(_FixturePath(__file__).resolve().parents[1] / "scripts"))
+import loopz_identities as fixture_ids
 import json
 import os
 from pathlib import Path
@@ -358,7 +364,7 @@ class InstallTests(unittest.TestCase):
         driver_host.require_idle(state)
         for changed in [
             {"loopzRunning": True},
-            {"defaultInput": "com.lexasoft.loopz.audio.feasibility.v1"},
+            {"defaultInput": f"{fixture_ids.LEGACY_PREFIX_PREFIX}audio.feasibility.v1"},
             {"loopzBlockingRoutes": ["aggregate"]},
         ]:
             with self.assertRaises(RuntimeError):

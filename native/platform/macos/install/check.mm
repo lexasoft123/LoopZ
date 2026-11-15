@@ -1,3 +1,4 @@
+#include "../include/loopz/macos/identities.hpp"
 #import <Foundation/Foundation.h>
 #include <CoreAudio/CoreAudio.h>
 #include <CoreAudio/AudioServerPlugIn.h>
@@ -46,7 +47,7 @@ AudioObjectID device(NSString* text) {
                : 0;
 }
 NSDictionary* routingPlugIn() {
-    CFStringRef bundle = CFSTR("com.lexasoft.loopz.driver.routing");
+    CFStringRef bundle = CFSTR(LOOPZ_ID_BUNDLES_DRIVER_ROUTING);
     AudioObjectID object = kAudioObjectUnknown;
     UInt32 bytes = sizeof(object);
     AudioObjectPropertyAddress address{kAudioHardwarePropertyTranslateBundleIDToPlugIn,
@@ -158,7 +159,7 @@ NSDictionary* snapshot(std::string& failure) {
     NSMutableSet* busy = [NSMutableSet set];
     for (auto candidate : devices) {
         NSString* candidateUID = uid(candidate);
-        if ([candidateUID hasPrefix:@"com.lexasoft.loopz.device."]) {
+        if ([candidateUID hasPrefix:@LOOPZ_ID_CORE_AUDIO_DEVICE_UID_PREFIX]) {
             UInt32 live = 0, active = 0, inputLatency = 0;
             Float64 rate = 0;
             if (!get(candidate, kAudioDevicePropertyDeviceIsAlive, live))
@@ -230,7 +231,7 @@ NSDictionary* snapshot(std::string& failure) {
     }
     std::function<bool(NSString*, NSMutableSet*, bool)> contains =
         [&](NSString* name, NSMutableSet* visited, bool routingOnly) {
-            if (routingOnly ? [name hasPrefix:@"com.lexasoft.loopz.device."]
+            if (routingOnly ? [name hasPrefix:@LOOPZ_ID_CORE_AUDIO_DEVICE_UID_PREFIX]
                             : [name isEqualToString:@(loopz::kDeviceUID)])
                 return true;
             if ([visited containsObject:name])
@@ -383,7 +384,7 @@ int main(int argc, char** argv) {
                 return 2;
         }
         if (guardUID.empty() || guardUID == loopz::kDeviceUID ||
-            guardUID.starts_with("com.lexasoft.loopz.device.") || stopFile.empty() ||
+            guardUID.starts_with(LOOPZ_ID_CORE_AUDIO_DEVICE_UID_PREFIX) || stopFile.empty() ||
             report.empty() || !std::isfinite(seconds) || seconds < 1 || seconds > 300)
             return 2;
         const auto id = device(@(guardUID.c_str()));

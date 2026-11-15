@@ -5,6 +5,12 @@ uses --bounds-only; real LaunchServices metadata requires an interactive macOS
 user session. prepare() also builds the identical fixture for later signal tests.
 """
 
+import sys as _fixture_sys
+from pathlib import Path as _FixturePath
+
+_fixture_sys.path.insert(0, str(_FixturePath(__file__).resolve().parents[3] / "scripts"))
+import loopz_identities as fixture_ids
+
 import json
 import os
 from pathlib import Path
@@ -21,12 +27,12 @@ def prepare(executable, destination):
     destination = Path(destination)
     destination.mkdir()
     parent = destination / "Family.app"
-    bundles = [(parent, "com.lexasoft.loopz.fixture.family", True)]
+    bundles = [(parent, f"{fixture_ids.LEGACY_PREFIX_PREFIX}fixture.family", True)]
     for name in ("a", "b"):
         bundles.append(
             (
                 parent / "Contents" / "Helpers" / f"{name}.app",
-                f"com.lexasoft.loopz.fixture.family.helper.{name}",
+                f"{fixture_ids.LEGACY_PREFIX_PREFIX}fixture.family.helper.{name}",
                 False,
             )
         )

@@ -152,7 +152,7 @@ if(LOOPZ_BUILD_MACOS_BACKEND)
   set_target_properties(loopz-bundle-pin-fixture PROPERTIES
     BUNDLE TRUE BUNDLE_EXTENSION driver PREFIX "" OUTPUT_NAME "LoopZRoutingAudio"
     LIBRARY_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/pin-fixture"
-    MACOSX_BUNDLE_INFO_PLIST "${PROJECT_SOURCE_DIR}/packaging/routing-driver.plist")
+    MACOSX_BUNDLE_INFO_PLIST "${PROJECT_BINARY_DIR}/packaging/routing-driver.plist")
   add_executable(loopz-bundle-pin-runner platform/macos/bundle_pin_runner.mm)
   loopz_macos_objc(loopz-bundle-pin-runner)
   target_link_libraries(loopz-bundle-pin-runner PRIVATE "-framework Foundation")

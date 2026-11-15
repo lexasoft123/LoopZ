@@ -1,3 +1,4 @@
+#include "../include/loopz/macos/identities.hpp"
 #include "login.hpp"
 #import <ServiceManagement/ServiceManagement.h>
 #include <mutex>
@@ -6,15 +7,14 @@
 namespace loopz::macos {
 namespace {
 SMAppService* service() {
-    return [SMAppService agentServiceWithPlistName:@"com.lexasoft.loopz.login.plist"];
+    return [SMAppService agentServiceWithPlistName:@LOOPZ_ID_LAUNCHD_PLISTS_LOGIN];
 }
 bool installed() {
-    return
-        [NSBundle.mainBundle.bundlePath isEqual:@"/Applications/LoopZ.app"] &&
-        [NSFileManager.defaultManager
-            fileExistsAtPath:[NSBundle.mainBundle.bundlePath
-                                 stringByAppendingPathComponent:@"Contents/Library/LaunchAgents/"
-                                                                @"com.lexasoft.loopz.login.plist"]];
+    return [NSBundle.mainBundle.bundlePath isEqual:@"/Applications/LoopZ.app"] &&
+           [NSFileManager.defaultManager
+               fileExistsAtPath:[NSBundle.mainBundle.bundlePath
+                                    stringByAppendingPathComponent:@"Contents/Library/LaunchAgents/"
+                                    @LOOPZ_ID_LAUNCHD_PLISTS_LOGIN]];
 }
 // The editor state is polled every ~100 ms. Each SMAppService.status read makes
 // macOS look the background item up, so reuse a recent answer.

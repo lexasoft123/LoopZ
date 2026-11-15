@@ -1,5 +1,11 @@
 """Desktop package policy and rollback; every target is temporary."""
 
+import sys as _fixture_sys
+from pathlib import Path as _FixturePath
+
+_fixture_sys.path.insert(0, str(_FixturePath(__file__).resolve().parents[1] / "scripts"))
+import loopz_identities as fixture_ids
+
 import copy
 import json
 from pathlib import Path
@@ -385,7 +391,8 @@ class PackageTests(unittest.TestCase):
         helper.write_text("fixture login")
         helper.chmod(0o755)
         agent = (
-            self.stage / "LoopZ.app/Contents/Library/LaunchAgents/com.lexasoft.loopz.login.plist"
+            self.stage
+            / f"LoopZ.app/Contents/Library/LaunchAgents/{fixture_ids.LEGACY_PREFIX_PREFIX}login.plist"
         )
         agent.parent.mkdir(parents=True)
         agent.write_bytes(plistlib.dumps(install.LOGIN_AGENT))
@@ -458,7 +465,10 @@ class PackageTests(unittest.TestCase):
             self.verify()
 
     def test_auto_enabled_login_job_is_rejected_even_if_rehashed(self):
-        path = self.stage / "LoopZ.app/Contents/Library/LaunchAgents/com.lexasoft.loopz.login.plist"
+        path = (
+            self.stage
+            / f"LoopZ.app/Contents/Library/LaunchAgents/{fixture_ids.LEGACY_PREFIX_PREFIX}login.plist"
+        )
         agent = dict(install.LOGIN_AGENT, KeepAlive=True)
         path.write_bytes(plistlib.dumps(agent))
         self.refresh()

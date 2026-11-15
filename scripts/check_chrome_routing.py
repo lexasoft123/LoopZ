@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Opt-in Chrome output/app-capture checks using owned, silent virtual endpoints."""
+import loopz_identities as loopz_id
 
 import argparse
 import json
@@ -44,9 +45,7 @@ class ChromeFixture(ContinuousProbe):
             raise ValueError("Unknown Chrome operation")
         self.process.stdin.write((json.dumps({"operation": operation}) + "\n").encode())
         self.process.stdin.flush()
-        events = {
-            "start": "started", "status": "status", "stop": "stopped", "quit": "complete"
-        }
+        events = {"start": "started", "status": "status", "stop": "stopped", "quit": "complete"}
         return self.event(events[operation], 15)
 
     def close(self):
@@ -63,13 +62,12 @@ class ChromeFixture(ContinuousProbe):
 class ChromeCheck(Check):
     def __init__(self, package, build, allow_existing=False):
         engine = package.resolve() / "LoopZ Engine.app/Contents/MacOS/LoopZ Engine"
-        run(["/usr/bin/codesign", "--verify", "--strict", "-R=" + PIN, str(engine)]).check_returncode()
+        run(
+            ["/usr/bin/codesign", "--verify", "--strict", "-R=" + PIN, str(engine)]
+        ).check_returncode()
         caps = json.loads(run([str(engine), "--runtime-capabilities"]).stdout)
         permission = json.loads(run([str(engine), "--permission-status"]).stdout)
-        if (
-            caps.get("virtualInputSineProbe") != 1
-            or permission.get("microphone") != "authorized"
-        ):
+        if caps.get("virtualInputSineProbe") != 1 or permission.get("microphone") != "authorized":
             raise RuntimeError("A signed sine-input diagnostic with existing access is required")
         self.browser = None
         self.probes = []
@@ -86,14 +84,16 @@ class ChromeCheck(Check):
         self.save("routes-tested.json", json.loads(self.original))
 
     def uid(self, index):
-        return "com.lexasoft.loopz.device." + self.devices[index]["id"]
+        return loopz_id.CORE_AUDIO_DEVICE_UID_PREFIX + self.devices[index]["id"]
 
     def browser_status(self):
         state = self.browser.request("status")
         audio = state["audio"]
         if (
-            not audio["sinkMatches"] or audio["failure"]
-            or audio["state"] != "running" or audio["rate"] != 48000
+            not audio["sinkMatches"]
+            or audio["failure"]
+            or audio["state"] != "running"
+            or audio["rate"] != 48000
         ):
             raise RuntimeError("The owned browser lost its explicit virtual output")
         return state
@@ -101,10 +101,13 @@ class ChromeCheck(Check):
     def inspect_scope(self):
         state = self.browser_status()
         owned = {int(process["id"]) for process in state["processInfo"]}
-        response = run([
-            str(self.build / "loopz-application-ownership-tests"),
-            "--inspect", "com.google.Chrome",
-        ])
+        response = run(
+            [
+                str(self.build / "loopz-application-ownership-tests"),
+                "--inspect",
+                "com.google.Chrome",
+            ]
+        )
         response.check_returncode()
         selected = json.loads(response.stdout)
         self.save("chrome-latest-ownership.json", {"browser": state, "selection": selected})
@@ -112,8 +115,16 @@ class ChromeCheck(Check):
 
     def reader(self, index, frames, seconds, label):
         command = [
-            str(self.engine), "--virtual-input-check", "--read-device", self.uid(index),
-            "--signal", "sine", "--buffer-frames", str(frames), "--seconds", str(seconds),
+            str(self.engine),
+            "--virtual-input-check",
+            "--read-device",
+            self.uid(index),
+            "--signal",
+            "sine",
+            "--buffer-frames",
+            str(frames),
+            "--seconds",
+            str(seconds),
         ]
         output = (self.folder / (label + ".jsonl")).open("w")
         error = (self.folder / (label + ".stderr.log")).open("w")
@@ -127,8 +138,11 @@ class ChromeCheck(Check):
         result = json.loads(lines[-1]) if lines else None
         self.save(label + "-result.json", {"exitCode": code, "measurement": result})
         if (
-            code or not result or not result["passed"]
-            or result["markerChecked"] or result["delayMs"] is not None
+            code
+            or not result
+            or not result["passed"]
+            or result["markerChecked"]
+            or result["delayMs"] is not None
         ):
             raise RuntimeError("Chrome signal validation failed: " + label)
         return result
@@ -191,7 +205,9 @@ class ChromeCheck(Check):
                     if len(providers) != 1 or not all(
                         source["connected"] and source["complete"] for source in providers
                     ):
-                        raise RuntimeError("Shared Chrome capture did not become one complete provider")
+                        raise RuntimeError(
+                            "Shared Chrome capture did not become one complete provider"
+                        )
                     value = {
                         "epoch": snapshot["revision"]["epoch"],
                         "attempts": providers[0]["attempts"],
@@ -199,27 +215,32 @@ class ChromeCheck(Check):
                     if before is None:
                         before = value
                     elif before != value:
-                        raise RuntimeError("A healthy browser interval unexpectedly reacquired its capture")
+                        raise RuntimeError(
+                            "A healthy browser interval unexpectedly reacquired its capture"
+                        )
             time.sleep(0.5)
         if before is None:
             raise RuntimeError("No steady shared-browser interval was observed")
         measurements["application"] = self.result(first, "application")
         measurements["fanout"] = self.result(second, "fanout")
-        self.save("result.json", {
-            "passed": True,
-            "browserVersion": ready["browserVersion"],
-            "measurements": measurements,
-            "sharedProvider": before,
-            "captureScope": selected,
-            "physicalMicrophoneOpened": False,
-            "physicalOutputSelected": False,
-            "audioSamplesRecorded": False,
-            "latencyMeasured": False,
-            "limits": [
-                "Owned headless Chrome profile, 48 kHz stereo only",
-                "No browser/renderer fault or Engine replacement in this run",
-            ],
-        })
+        self.save(
+            "result.json",
+            {
+                "passed": True,
+                "browserVersion": ready["browserVersion"],
+                "measurements": measurements,
+                "sharedProvider": before,
+                "captureScope": selected,
+                "physicalMicrophoneOpened": False,
+                "physicalOutputSelected": False,
+                "audioSamplesRecorded": False,
+                "latencyMeasured": False,
+                "limits": [
+                    "Owned headless Chrome profile, 48 kHz stereo only",
+                    "No browser/renderer fault or Engine replacement in this run",
+                ],
+            },
+        )
 
     def cleanup(self):
         errors = []
@@ -256,7 +277,8 @@ def main():
     parser.add_argument("--build", type=Path, default=ROOT / "build/editor-release")
     parser.add_argument("--output-only", action="store_true")
     parser.add_argument(
-        "--allow-existing-chrome-helpers", action="store_true",
+        "--allow-existing-chrome-helpers",
+        action="store_true",
         help="Requires explicit user authorization for application capture across Chrome profiles",
     )
     options = parser.parse_args()

@@ -1,16 +1,17 @@
+#include "../include/loopz/macos/identities.hpp"
 #pragma once
 
 #include <filesystem>
 
 namespace loopz::macos {
-inline constexpr char engineBundleIdentifier[] = "com.lexasoft.loopz.engine";
-inline constexpr char engineJobLabel[] = "com.lexasoft.loopz.session";
-inline constexpr char engineControlService[] = "com.lexasoft.loopz.editor.control";
+inline constexpr char engineBundleIdentifier[] = LOOPZ_ID_BUNDLES_ENGINE;
+inline constexpr char engineJobLabel[] = LOOPZ_ID_LAUNCHD_LABELS_USER_SESSION;
+inline constexpr char engineControlService[] = LOOPZ_ID_MACH_SERVICES_EDITOR_CONTROL;
 inline constexpr char engineRequirement[] =
-    "identifier \"com.lexasoft.loopz.engine\" and anchor apple generic and "
+    "identifier \"" LOOPZ_ID_BUNDLES_ENGINE "\" and anchor apple generic and "
     "certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate "
     "leaf[field.1.2.840.113635.100.6.1.13] exists and certificate "
-    "leaf[subject.OU] = \"USJ7H3X44X\"";
+    "leaf[subject.OU] = \"" LOOPZ_ID_TEAM_ID "\"";
 
 // Migration runs only in explicitly requested privileged audio maintenance.
 inline const std::filesystem::path legacyEnginePath = "/Applications/LoopZ Engine.app";

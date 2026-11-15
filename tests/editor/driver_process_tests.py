@@ -1,5 +1,11 @@
 """Explicit private loaded-library/host recovery, never the real audio driver."""
 
+import sys as _fixture_sys
+from pathlib import Path as _FixturePath
+
+_fixture_sys.path.insert(0, str(_FixturePath(__file__).resolve().parents[2] / "scripts"))
+import loopz_identities as fixture_ids
+
 import json
 import os
 from pathlib import Path
@@ -26,8 +32,8 @@ from process_code import process_generation, same_generation
 from suite_files import SuiteFiles
 from suite_update import NAMES, BROKER
 
-HOST_ID = "com.lexasoft.loopz.driver-host-fixture"
-IMAGE_ID = "com.lexasoft.loopz.driver-image-fixture"
+HOST_ID = f"{fixture_ids.LEGACY_PREFIX_PREFIX}driver-host-fixture"
+IMAGE_ID = f"{fixture_ids.LEGACY_PREFIX_PREFIX}driver-image-fixture"
 MARKER = b"private fixture; never production routing or audio"
 
 
@@ -206,7 +212,7 @@ def run(host, original, replacement, *, crash_at=None, mixed_first=False):
             else:
                 path.mkdir()
                 (path / "payload").write_text(label + name)
-    label = "com.lexasoft.loopz.test.driver-process." + uuid.uuid4().hex
+    label = f"{fixture_ids.LEGACY_PREFIX_PREFIX}test.driver-process." + uuid.uuid4().hex
     definition = BrokerPolicy(
         program=root / "driver-host",
         definition=root / "driver-host.plist",

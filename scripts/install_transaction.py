@@ -1,5 +1,7 @@
 """File-only installation primitives, also exercised against temporary targets."""
 
+import loopz_identities as loopz_id
+
 import hashlib
 import fcntl
 from contextlib import contextmanager
@@ -15,7 +17,7 @@ NAMES = (
     "loopz-broker",
     "loopz-probe",
     "loopz-install-check",
-    "com.lexasoft.loopz.bridge.plist",
+    loopz_id.LAUNCHD_PLISTS_LEGACY_BRIDGE,
 )
 
 
@@ -37,7 +39,7 @@ def files(path):
 
 
 def verify_manifest(stage, manifest):
-    allowed = set(NAMES) | {"com.lexasoft.loopz.engine.plist"}
+    allowed = set(NAMES) | {loopz_id.LAUNCHD_PLISTS_ENGINE_LEGACY_AGENT}
     expected = manifest.get("sha256", {})
     if not expected or manifest.get("protocol") != 1:
         raise ValueError("Missing manifest hashes or incompatible transport protocol")

@@ -1,3 +1,4 @@
+#include "../include/loopz/macos/identities.hpp"
 #include "engine_location.hpp"
 #include "engine_migration.hpp"
 #include <sys/xattr.h>
@@ -36,7 +37,7 @@ thread_local fs::path support = "/Library/Application Support/LoopZ";
 thread_local fs::path driver = "/Library/Audio/Plug-Ins/HAL/LoopZAudio.driver";
 thread_local fs::path preferred = installedEngineTarget;
 thread_local fs::path engine = installedEngineTarget;
-thread_local fs::path daemon = "/Library/LaunchDaemons/com.lexasoft.loopz.routing.plist";
+thread_local fs::path daemon = "/Library/LaunchDaemons/" LOOPZ_ID_LAUNCHD_PLISTS_ROUTING_DAEMON "";
 thread_local fs::path legacy = legacyEnginePath;
 thread_local fs::path accounts = "/Users";
 thread_local AudioMaintenanceFixture* fixture = nullptr;
@@ -50,7 +51,7 @@ void checkpoint(const char* phase) {
     if (fixture && fixture->checkpoint)
         fixture->checkpoint(phase);
 }
-constexpr auto brokerLabel = "system/com.lexasoft.loopz.routing";
+constexpr auto brokerLabel = "system/" LOOPZ_ID_LAUNCHD_LABELS_ROUTING_DAEMON "";
 constexpr auto sessionName = engineJobLabel;
 void require(bool value, const char* message) {
     if (!value)
@@ -60,10 +61,11 @@ NSString* text(const fs::path& path) {
     return @(path.c_str());
 }
 NSString* pin(NSString* identifier) {
-    return [NSString stringWithFormat:@"anchor apple generic and identifier \"%@\" and "
-                                      @"certificate leaf[subject.OU] = \"USJ7H3X44X\" and "
-                                      @"certificate leaf[field.1.2.840.113635.100.6.1.13] exists",
-                                      identifier];
+    return
+        [NSString stringWithFormat:@"anchor apple generic and identifier \"%@\" and "
+                                   @"certificate leaf[subject.OU] = \"" LOOPZ_ID_TEAM_ID "\" and "
+                                   @"certificate leaf[field.1.2.840.113635.100.6.1.13] exists",
+                                   identifier];
 }
 void verify(const fs::path& path, NSString* identifier, bool apple = false) {
     if (fixture) {
@@ -369,7 +371,8 @@ bool otherAccountUsesLegacy(const fs::path& currentHome) {
             if (account.path() == currentHome)
                 continue;
             const auto job =
-                account.path() / "Library/Application Support/LoopZ/Session/engine.plist";
+                account.path() /
+                "Library/Application Support/LoopZ/Session/" LOOPZ_ID_LAUNCHD_PLISTS_USER_SESSION;
             try {
                 if (!fs::exists(fs::symlink_status(job)))
                     continue;
@@ -399,7 +402,8 @@ struct Session {
     std::string savedRoutes;
     Session(uid_t user, fs::path folder)
         : uid(user), home(std::move(folder)),
-          job(home / "Library/Application Support/LoopZ/Session/engine.plist"),
+          job(home /
+              "Library/Application Support/LoopZ/Session/" LOOPZ_ID_LAUNCHD_PLISTS_USER_SESSION),
           domain("gui/" + std::to_string(uid)), label(domain + "/" + sessionName) {}
     SessionCommandResult userCommand(std::vector<std::string> args, bool checked = true,
                                      std::chrono::milliseconds timeout = 10s) {
@@ -589,7 +593,7 @@ void requireIdle(NSDictionary* catalog, NSSet* savedDevices = nil) {
                 "preserved.");
     for (NSString* key in @[ @"defaultInput", @"defaultOutput", @"defaultSystemOutput" ])
         require([catalog[key] isKindOfClass:NSString.class] &&
-                    (![catalog[key] hasPrefix:@"com.lexasoft.loopz."] ||
+                    (![catalog[key] hasPrefix:@LOOPZ_ID_PREFIX_PREFIX] ||
                      [savedDevices containsObject:catalog[key]]),
                 "Choose a physical system audio device before updating LoopZ audio.");
     require([catalog[@"routingDevices"] isKindOfClass:NSArray.class],
@@ -705,7 +709,7 @@ void restoreAudioDefaults(NSDictionary* before, AudioCatalog& catalog, bool phys
                  {@"defaultOutput", kAudioHardwarePropertyDefaultOutputDevice},
                  {@"defaultSystemOutput", kAudioHardwarePropertyDefaultSystemOutputDevice}}};
             for (const auto& [key, selector] : selections) {
-                if (physicalOnly && [before[key] hasPrefix:@"com.lexasoft.loopz.device."])
+                if (physicalOnly && [before[key] hasPrefix:@LOOPZ_ID_CORE_AUDIO_DEVICE_UID_PREFIX])
                     continue;
                 if ([after[key] isEqual:before[key]])
                     continue;
@@ -730,7 +734,7 @@ void restoreAudioDefaults(NSDictionary* before, AudioCatalog& catalog, bool phys
             after = catalog.read();
             for (const auto& [key, selector] : selections) {
                 (void)selector;
-                if (physicalOnly && [before[key] hasPrefix:@"com.lexasoft.loopz.device."])
+                if (physicalOnly && [before[key] hasPrefix:@LOOPZ_ID_CORE_AUDIO_DEVICE_UID_PREFIX])
                     continue;
                 require([after[key] isEqual:before[key]],
                         "The original audio selection is still reconnecting.");
@@ -779,7 +783,7 @@ NSDictionary* temporaryGraph(Session& session, const fs::path& payload, const fs
     } stop{stopFile}; // Signal before the future waits, including on a failed catalog check.
     const auto model = decodeRouteDocumentJSON(json);
     const auto uid =
-        publish ? "com.lexasoft.loopz.device." + model.devices.front().id : std::string{};
+        publish ? LOOPZ_ID_CORE_AUDIO_DEVICE_UID_PREFIX + model.devices.front().id : std::string{};
     NSDictionary* visibleDevice = nil;
     bool catalogVerified = false;
     do {
@@ -834,7 +838,7 @@ NSDictionary* temporaryGraph(Session& session, const fs::path& payload, const fs
 void loadDriver() {
     if (fixture)
         return;
-    CFStringRef bundle = CFSTR("com.lexasoft.loopz.driver");
+    CFStringRef bundle = CFSTR(LOOPZ_ID_BUNDLES_DRIVER_COMBINED);
     AudioObjectID object = 0;
     UInt32 size = sizeof(object);
     AudioObjectPropertyAddress address{kAudioHardwarePropertyTranslateBundleIDToPlugIn,
@@ -848,7 +852,7 @@ std::vector<AudioInstallEntry> entries(const fs::path& payload) {
     for (const auto* name : {"loopz-routing-broker", "loopz-config", "loopz-routing-install-check",
                              "routing-service.json"})
         result.push_back({payload / name, support / name});
-    result.push_back({payload / "com.lexasoft.loopz.routing.plist", daemon});
+    result.push_back({payload / LOOPZ_ID_LAUNCHD_PLISTS_ROUTING_DAEMON, daemon});
     result.push_back({payload / "LoopZAudio.driver", driver});
     result.push_back({payload / "LoopZ Engine.app", engine});
     return result;
@@ -868,47 +872,47 @@ std::string audioValidationDocument(bool publish) {
 
 void verifyAudioPayload(const fs::path& app) {
     if (fixture) {
-        verify(app, @"com.lexasoft.loopz.editor");
+        verify(app, @LOOPZ_ID_BUNDLES_EDITOR);
         return;
     }
     (void)audioTreeDigest(app); // Bounded, no links or special files.
-    verify(app, @"com.lexasoft.loopz.editor");
+    verify(app, @LOOPZ_ID_BUNDLES_EDITOR);
     const auto payload = app / "Contents/Resources/AudioComponents";
-    verify(payload / "LoopZAudio.driver", @"com.lexasoft.loopz.driver");
+    verify(payload / "LoopZAudio.driver", @LOOPZ_ID_BUNDLES_DRIVER_COMBINED);
     verify(payload / "LoopZ Engine.app", @(engineBundleIdentifier));
-    verify(payload / "loopz-routing-broker", @"com.lexasoft.loopz.routing.broker");
-    verify(payload / "loopz-config", @"com.lexasoft.loopz.config");
-    verify(payload / "loopz-routing-install-check", @"com.lexasoft.loopz.routing.install-check");
-    verify(app / "Contents/Library/Helpers/LoopZSetup", @"com.lexasoft.loopz.setup");
+    verify(payload / "loopz-routing-broker", @LOOPZ_ID_BUNDLES_ROUTING_BROKER);
+    verify(payload / "loopz-config", @LOOPZ_ID_BUNDLES_CONFIG);
+    verify(payload / "loopz-routing-install-check", @LOOPZ_ID_ROUTING_INSTALL_CHECK);
+    verify(app / "Contents/Library/Helpers/LoopZSetup", @LOOPZ_ID_BUNDLES_SETUP_HELPER);
     NSDictionary* expectedDaemon = @{
-        @"AssociatedBundleIdentifiers" : @[ @"com.lexasoft.loopz.editor" ],
-        @"Label" : @"com.lexasoft.loopz.routing",
+        @"AssociatedBundleIdentifiers" : @[ @LOOPZ_ID_BUNDLES_EDITOR ],
+        @"Label" : @LOOPZ_ID_LAUNCHD_LABELS_ROUTING_DAEMON,
         @"ProgramArguments" : @[
             text(support / "loopz-routing-broker"), @"--engine-requirement",
             pin(@(engineBundleIdentifier))
         ],
-        @"MachServices" : @{@"com.lexasoft.loopz.routing.bridge" : @YES},
+        @"MachServices" : @{@LOOPZ_ID_MACH_SERVICES_ROUTING_AUDIO_SERVER_PLUGIN : @YES},
         @"KeepAlive" : @YES,
         @"RunAtLoad" : @YES,
         @"ProcessType" : @"Background",
         @"ThrottleInterval" : @3
     };
-    require([plist(payload / "com.lexasoft.loopz.routing.plist") isEqual:expectedDaemon],
+    require([plist(payload / LOOPZ_ID_LAUNCHD_PLISTS_ROUTING_DAEMON) isEqual:expectedDaemon],
             "The bundled audio service configuration is invalid.");
     NSDictionary* expectedMaintenance = @{
-        @"AssociatedBundleIdentifiers" : @[ @"com.lexasoft.loopz.editor" ],
-        @"Label" : @"com.lexasoft.loopz.setup",
+        @"AssociatedBundleIdentifiers" : @[ @LOOPZ_ID_BUNDLES_EDITOR ],
+        @"Label" : @LOOPZ_ID_LAUNCHD_LABELS_SETUP,
         @"BundleProgram" : @"Contents/Library/Helpers/LoopZSetup",
         @"ProgramArguments" : @[ @"LoopZSetup", @"--service" ],
-        @"MachServices" : @{@"com.lexasoft.loopz.setup" : @YES},
+        @"MachServices" : @{@LOOPZ_ID_MACH_SERVICES_SETUP : @YES},
         @"ProcessType" : @"Background"
     };
-    require([plist(app / "Contents/Library/LaunchDaemons/com.lexasoft.loopz.setup.plist")
+    require([plist(app / "Contents/Library/LaunchDaemons/" LOOPZ_ID_LAUNCHD_PLISTS_SETUP "")
                 isEqual:expectedMaintenance],
             "The bundled maintenance service configuration is invalid.");
     NSDictionary* expectedPin =
         @{@"protocol" : @2,
-          @"brokerRequirement" : pin(@"com.lexasoft.loopz.routing.broker")};
+          @"brokerRequirement" : pin(@LOOPZ_ID_BUNDLES_ROUTING_BROKER)};
     for (const auto& file :
          {payload / "routing-service.json",
           payload / "LoopZAudio.driver/Contents/Resources/routing-service.json"}) {
@@ -1080,7 +1084,7 @@ NSDictionary* maintainAudioComponents(const fs::path& app, bool allowAudioActiva
     if (session.loaded && session.expected)
         for (NSDictionary* device in session.expected[@"document"][@"devices"])
             if ([device[@"id"] isKindOfClass:NSString.class])
-                [savedDevices addObject:[@"com.lexasoft.loopz.device."
+                [savedDevices addObject:[@LOOPZ_ID_CORE_AUDIO_DEVICE_UID_PREFIX
                                             stringByAppendingString:device[@"id"]]];
     requireIdle(originalCatalog, savedDevices);
     const auto routesPath = session.home / "Library/Application Support/LoopZ/routes.json";
@@ -1264,8 +1268,8 @@ NSDictionary* maintainAudioComponents(const fs::path& app, bool allowAudioActiva
             if (!entry.source.empty() && entry.target != session.job)
                 protectAudioTree(entry.target, installOwner(), installGroup());
         if (session.expectedJob && rewriteJob) {
-            const int fd =
-                openat(jobDirectory.fd, "engine.plist", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+            const int fd = openat(jobDirectory.fd, LOOPZ_ID_LAUNCHD_PLISTS_USER_SESSION,
+                                  O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
             struct stat info{};
             const bool owned = fd >= 0 && !fstat(fd, &info) && S_ISREG(info.st_mode) &&
                                info.st_nlink == 1 && !fchown(fd, console.st_uid, user->pw_gid) &&
@@ -1502,7 +1506,7 @@ NSDictionary* maintainAudioComponents(const fs::path& app, bool activate, uid_t 
     preferred = support / "LoopZ Engine.app";
     engine = preferred;
     driver = injected.root / "HAL/LoopZAudio.driver";
-    daemon = injected.root / "LaunchDaemons/com.lexasoft.loopz.routing.plist";
+    daemon = injected.root / "LaunchDaemons/" LOOPZ_ID_LAUNCHD_PLISTS_ROUTING_DAEMON "";
     legacy = injected.root / "Applications/LoopZ Engine.app";
     accounts = injected.root / "Users";
     return maintainAudioComponents(app, activate, user);

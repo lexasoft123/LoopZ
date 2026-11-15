@@ -1,5 +1,11 @@
 """Private/mock multi-user removal tests; never run another account's app."""
 
+import sys as _fixture_sys
+from pathlib import Path as _FixturePath
+
+_fixture_sys.path.insert(0, str(_FixturePath(__file__).resolve().parents[1] / "scripts"))
+import loopz_identities as fixture_ids
+
 import copy
 import json
 from pathlib import Path
@@ -146,13 +152,13 @@ class SessionDiscoveryTests(unittest.TestCase):
             self.inspector.snapshot(501, True)
 
     def test_loaded_job_blocks_without_a_pid(self):
-        self.launchd.jobs.add("gui/501/com.lexasoft.loopz.login")
+        self.launchd.jobs.add(f"gui/501/{fixture_ids.LEGACY_PREFIX_PREFIX}login")
         result = self.inspector.snapshot(501, True)
         with self.assertRaisesRegex(RuntimeError, "Stop LoopZ jobs"):
             require_sessions_off(result)
 
     def test_unknown_job_error_fails(self):
-        self.launchd.overrides["gui/501/com.lexasoft.loopz.session"] = response(
+        self.launchd.overrides[f"gui/501/{fixture_ids.LEGACY_PREFIX_PREFIX}session"] = response(
             status=1, error="Denied"
         )
         with self.assertRaisesRegex(RuntimeError, "jobs could not"):

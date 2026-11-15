@@ -1,5 +1,7 @@
 """Verified routing-package and guarded initial-activation transaction primitives."""
 
+import loopz_identities as loopz_id
+
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
@@ -9,10 +11,10 @@ from engine_location import lazy_installed_engine_path
 from install_transaction import FileTransaction, check_ancestors, compatible_driver, files
 from prepare_routing_install import COMPONENTS, SERVICE, stable_requirement, component_identities
 
-TEAM = "USJ7H3X44X"
+TEAM = loopz_id.TEAM_ID
 SUPPORT = Path("/Library/Application Support/LoopZ")
-DAEMON = "com.lexasoft.loopz.routing.plist"
-AGENT = "com.lexasoft.loopz.engine.plist"
+DAEMON = loopz_id.LAUNCHD_PLISTS_ROUTING_DAEMON
+AGENT = loopz_id.LAUNCHD_PLISTS_ENGINE_LEGACY_AGENT
 NAMES = (*COMPONENTS, "routing-service.json", DAEMON, AGENT)
 TARGETS = {name: SUPPORT / name for name in NAMES}
 TARGETS.update(
@@ -92,7 +94,7 @@ def verify_package(stage, verify_code, expected_manifest=None, *, legacy_slot=Fa
         raise ValueError("Invalid routing document location")
     daemon = plistlib.loads((stage / DAEMON).read_bytes())
     expected = {
-        "Label": "com.lexasoft.loopz.routing",
+        "Label": loopz_id.LAUNCHD_LABELS_ROUTING_DAEMON,
         "ProgramArguments": [
             str(TARGETS["loopz-routing-broker"]),
             "--engine-requirement",
@@ -108,7 +110,7 @@ def verify_package(stage, verify_code, expected_manifest=None, *, legacy_slot=Fa
         raise ValueError("Routing root job differs from the fixed signed-component policy")
     agent = plistlib.loads((stage / AGENT).read_bytes())
     if agent != {
-        "Label": "com.lexasoft.loopz.engine",
+        "Label": loopz_id.LAUNCHD_LABELS_ENGINE_LEGACY_AGENT,
         "KeepAlive": True,
         "RunAtLoad": True,
         "ProcessType": "Interactive",
@@ -124,7 +126,7 @@ def verify_package(stage, verify_code, expected_manifest=None, *, legacy_slot=Fa
     if info.get("AudioServerPlugIn_MachServices") != [SERVICE]:
         raise ValueError("Routing driver does not declare its broker Mach service")
     if legacy_slot and (
-        info.get("CFBundleIdentifier") != "com.lexasoft.loopz.driver"
+        info.get("CFBundleIdentifier") != loopz_id.BUNDLES_DRIVER_COMBINED
         or info.get("CFBundleExecutable") != "LoopZAudio"
         or info.get("CFPlugInFactories")
         != {"F2F8AC9D-AE84-4550-955C-E35A027F56B2": "LoopZAudio_Create"}

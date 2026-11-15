@@ -1,5 +1,7 @@
 """Fixed-publisher coordinated update package policy; no service or file installation."""
 
+import loopz_identities as loopz_id
+
 import hashlib
 import json
 import os
@@ -15,7 +17,7 @@ from prepare_routing_install import stable_requirement
 from routing_install import SUPPORT, TEAM
 
 BROKER = "loopz-routing-broker"
-BROKER_IDENTIFIER = "com.lexasoft.loopz.routing.broker"
+BROKER_IDENTIFIER = loopz_id.BUNDLES_ROUTING_BROKER
 BROKER_REQUIREMENT = stable_requirement(BROKER_IDENTIFIER, TEAM)
 NAMES = (*UPDATE_NAMES, BROKER)
 TARGETS = {**UPDATE_TARGETS, BROKER: SUPPORT / BROKER}

@@ -17,6 +17,9 @@ import { persistenceScenario } from "../tests/webkit-persistence-scenarios.mjs";
 
 assert.equal(process.platform, "darwin");
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const identities = JSON.parse(
+    await readFile(join(root, "identity/loopz-identities.json"), "utf8"),
+);
 const output = resolve(
     process.argv[2] || `${root}/artifacts/webkit-persistence`,
 );
@@ -120,7 +123,7 @@ try {
     envelope.snapshot.document.devices.push(second);
     await writeFile(`${directory}/envelope.json`, JSON.stringify(envelope));
     for (const name of ["main", "isolated"]) {
-        const identifier = `com.lexasoft.loopz.fixture.preferences.${randomBytes(16).toString("hex")}`;
+        const identifier = `${identities.identifiers.FIXTURE_PREFERENCES_PREFIX}${randomBytes(16).toString("hex")}`;
         const runtimePaths = [
             join(homedir(), "Library/WebKit", identifier),
             join(homedir(), "Library/Caches", identifier),

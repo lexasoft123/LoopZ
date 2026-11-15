@@ -1,3 +1,4 @@
+#include "../../include/loopz/macos/identities.hpp"
 #include <loopz/sample_rates.hpp>
 #include "state.hpp"
 
@@ -459,21 +460,21 @@ OSStatus State::get(AudioObjectID object, const AudioObjectPropertyAddress& addr
                                          : device->object));
         return noErr;
     case kAudioObjectPropertyName:
-        text(output, plugin                    ? CFSTR("LoopZ Routing")
+        text(output, plugin                    ? CFSTR(LOOPZ_ID_DEVICE_NAMES_ROUTING_PLUGIN)
                      : endpoint                ? device->name.get()
-                     : object == device->input ? CFSTR("Mixed audio")
-                                               : CFSTR("Pass-through"));
+                     : object == device->input ? CFSTR(LOOPZ_ID_DEVICE_NAMES_MIXED_AUDIO)
+                                               : CFSTR(LOOPZ_ID_DEVICE_NAMES_PASS_THROUGH));
         return noErr;
     case kAudioObjectPropertyManufacturer:
-        text(output, CFSTR("Lexasoft"));
+        text(output, CFSTR(LOOPZ_ID_DEVICE_NAMES_ROUTING_MANUFACTURER));
         return noErr;
     }
     if (plugin) {
         if (selector == kAudioPlugInPropertyBundleID) {
 #if defined(LOOPZ_LEGACY_DRIVER_SLOT)
-            text(output, CFSTR("com.lexasoft.loopz.driver"));
+            text(output, CFSTR(LOOPZ_ID_BUNDLES_DRIVER_ROUTING_MIGRATION));
 #else
-            text(output, CFSTR("com.lexasoft.loopz.driver.routing"));
+            text(output, CFSTR(LOOPZ_ID_BUNDLES_DRIVER_ROUTING));
 #endif
         } else if (selector == kAudioPlugInPropertyResourceBundle) {
             text(output, CFSTR(""));
@@ -498,7 +499,7 @@ OSStatus State::get(AudioObjectID object, const AudioObjectPropertyAddress& addr
             text(output, device->uid.get());
             return noErr;
         case kAudioDevicePropertyModelUID:
-            text(output, CFSTR("com.lexasoft.loopz.device.model.v2"));
+            text(output, CFSTR(LOOPZ_ID_CORE_AUDIO_MODEL_UID));
             return noErr;
         case kAudioDevicePropertyNominalSampleRate:
             scalar(output, Float64(device->runtime->audio.sampleRate()));

@@ -1,5 +1,7 @@
 """Signed desktop-pair verification and file-only deployment transaction."""
 
+import loopz_identities as loopz_id
+
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
@@ -11,19 +13,19 @@ from desktop_files import DesktopFileTransaction
 from engine_location import lazy_installed_engine_path
 from install_transaction import check_ancestors, files
 
-TEAM = "USJ7H3X44X"
+TEAM = loopz_id.TEAM_ID
 NAMES = ("LoopZ.app", "LoopZ Engine.app")
 TARGETS = {
     "LoopZ.app": Path("/Applications/LoopZ.app"),
     "LoopZ Engine.app": lazy_installed_engine_path(),
 }
 IDENTIFIERS = {
-    "LoopZ.app/Contents/MacOS/LoopZLogin": "com.lexasoft.loopz.login",
-    "LoopZ.app": "com.lexasoft.loopz.editor",
-    "LoopZ Engine.app": "com.lexasoft.loopz.engine",
+    "LoopZ.app/Contents/MacOS/LoopZLogin": loopz_id.BUNDLES_LOGIN_ITEM,
+    "LoopZ.app": loopz_id.BUNDLES_EDITOR,
+    "LoopZ Engine.app": loopz_id.BUNDLES_ENGINE,
 }
 LOGIN_AGENT = {
-    "Label": "com.lexasoft.loopz.login",
+    "Label": loopz_id.LAUNCHD_LABELS_LOGIN,
     "BundleProgram": "Contents/MacOS/LoopZLogin",
     "RunAtLoad": True,
     "KeepAlive": False,
@@ -134,7 +136,7 @@ def verify_package(package, verify_code, expected_manifest=None):
             raise ValueError("A desktop executable is not executable")
     agent = plistlib.loads(
         (
-            package / "LoopZ.app/Contents/Library/LaunchAgents/com.lexasoft.loopz.login.plist"
+            package / f"LoopZ.app/Contents/Library/LaunchAgents/{loopz_id.LAUNCHD_PLISTS_LOGIN}"
         ).read_bytes()
     )
     if (

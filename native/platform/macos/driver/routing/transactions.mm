@@ -1,3 +1,4 @@
+#include "../../include/loopz/macos/identities.hpp"
 #include "state.hpp"
 #include <dispatch/dispatch.h>
 
@@ -27,10 +28,8 @@ void State::destroyControl(Control* control) noexcept {
 }
 State::ControlPtr State::makeControl() {
     ControlPtr result(new Control, destroyControl);
-    result->requests =
-        dispatch_queue_create("com.lexasoft.loopz.routing.configuration", DISPATCH_QUEUE_SERIAL);
-    auto supervision =
-        dispatch_queue_create("com.lexasoft.loopz.routing.supervision", DISPATCH_QUEUE_SERIAL);
+    result->requests = dispatch_queue_create(LOOPZ_ID_ROUTING_CONFIGURATION, DISPATCH_QUEUE_SERIAL);
+    auto supervision = dispatch_queue_create(LOOPZ_ID_ROUTING_SUPERVISION, DISPATCH_QUEUE_SERIAL);
     if (!result->requests || !supervision)
         throw std::bad_alloc();
     result->timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, supervision);

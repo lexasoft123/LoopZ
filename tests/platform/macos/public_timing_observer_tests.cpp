@@ -1,3 +1,4 @@
+#include "../../../native/platform/macos/include/loopz/macos/identities.hpp"
 #include <loopz/macos/public_timing_observer.hpp>
 
 #include <atomic>
@@ -10,7 +11,8 @@
 
 namespace {
 using namespace loopz::macos;
-const std::string a = "com.lexasoft.loopz.device.a", b = "com.lexasoft.loopz.device.b";
+const std::string a = "" LOOPZ_ID_LEGACY_PREFIX_PREFIX "device.a",
+                  b = "" LOOPZ_ID_LEGACY_PREFIX_PREFIX "device.b";
 struct Gate {
     std::binary_semaphore entered{0}, release{0}, returned{0};
     std::atomic<unsigned> reads{0};

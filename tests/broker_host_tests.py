@@ -1,5 +1,11 @@
 """Private broker file/parser/transition fixtures; no launchd or PID mutations."""
 
+import sys as _fixture_sys
+from pathlib import Path as _FixturePath
+
+_fixture_sys.path.insert(0, str(_FixturePath(__file__).resolve().parents[1] / "scripts"))
+import loopz_identities as fixture_ids
+
 import copy
 import os
 from pathlib import Path
@@ -78,11 +84,11 @@ class InspectorTests(unittest.TestCase):
             definition=self.root / "broker.plist",
             owner=os.geteuid(),
             domain=f"gui/{os.geteuid()}",
-            label="com.lexasoft.loopz.test.broker.unit",
+            label=f"{fixture_ids.LEGACY_PREFIX_PREFIX}test.broker.unit",
             arguments=("--private-fixture",),
             mach_service="",
-            identifier="com.lexasoft.loopz.broker-fixture",
-            requirement='identifier "com.lexasoft.loopz.broker-fixture"',
+            identifier=f"{fixture_ids.LEGACY_PREFIX_PREFIX}broker-fixture",
+            requirement=f'identifier "{fixture_ids.LEGACY_PREFIX_PREFIX}broker-fixture"',
         )
         self.policy.definition.write_bytes(plistlib.dumps(self.policy.plist()))
         self.generation = {
@@ -122,16 +128,17 @@ class InspectorTests(unittest.TestCase):
 
     def test_production_policy_uses_only_fixed_root_paths_and_publisher_pins(self):
         policy = BrokerPolicy()
-        self.assertEqual(policy.target, "system/com.lexasoft.loopz.routing")
+        self.assertEqual(policy.target, f"system/{fixture_ids.LEGACY_PREFIX_PREFIX}routing")
         self.assertEqual(policy.owner, 0)
         self.assertEqual(
             str(policy.program), "/Library/Application Support/LoopZ/loopz-routing-broker"
         )
         self.assertIn('certificate leaf[subject.OU] = "USJ7H3X44X"', policy.requirement)
         self.assertEqual(policy.argv[1], "--engine-requirement")
-        self.assertIn('identifier "com.lexasoft.loopz.engine"', policy.argv[2])
+        self.assertIn(f'identifier "{fixture_ids.LEGACY_PREFIX_PREFIX}engine"', policy.argv[2])
         self.assertEqual(
-            policy.plist()["MachServices"], {"com.lexasoft.loopz.routing.bridge": True}
+            policy.plist()["MachServices"],
+            {f"{fixture_ids.LEGACY_PREFIX_PREFIX}routing.bridge": True},
         )
         for pid in (True, 0, 1, -1, 0x80000000, "12345"):
             with self.assertRaises(ValueError):
@@ -312,7 +319,7 @@ class InspectorTests(unittest.TestCase):
 class RuntimeFixture:
     def __init__(self):
         self.policy = SimpleNamespace(
-            target="gui/501/com.lexasoft.loopz.test.fake",
+            target=f"gui/501/{fixture_ids.LEGACY_PREFIX_PREFIX}test.fake",
             program=Path("/private/tmp/broker-fixture"),
             domain="gui/501",
             definition=Path("/private/tmp/broker-fixture.plist"),

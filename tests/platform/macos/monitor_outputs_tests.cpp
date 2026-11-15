@@ -1,3 +1,4 @@
+#include "../../../native/platform/macos/include/loopz/macos/identities.hpp"
 #include <loopz/macos/monitor_outputs.hpp>
 #include <loopz/macos/scene_renderer.hpp>
 #include <loopz/timeline.hpp>
@@ -526,7 +527,7 @@ void partialProfileDefaultAndPendingRateChange() {
     fixture.poll(pending.get(), 1330);
     fixture.poll(pending.get(), 1730);
     assert(facts->opens == 4 && fixture.outputs.status()[0].resolvedUid == "new-default");
-    facts->inventory.defaultOutputUid = "com.lexasoft.loopz.device.recursive";
+    facts->inventory.defaultOutputUid = "" LOOPZ_ID_LEGACY_PREFIX_PREFIX "device.recursive";
     fixture.poll(pending.get(), 1740);
     fixture.outputs.retryNow(1741);
     fixture.poll(pending.get(), 1741);
@@ -592,7 +593,8 @@ void failuresDeadlineAndClockStall() {
         MonitorOutputs invalid(48000, kCapacity);
     });
     auto recursive = document(false);
-    recursive.devices[0].monitors[0].deviceSelector = "com.lexasoft.loopz.device.self";
+    recursive.devices[0].monitors[0].deviceSelector =
+        "" LOOPZ_ID_LEGACY_PREFIX_PREFIX "device.self";
     Fixture second({std::make_shared<Facts>()});
     rejects([&] {
         second.scene(recursive);

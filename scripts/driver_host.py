@@ -1,5 +1,7 @@
 """Fail-closed inspection of an isolated, Apple-signed LoopZ HAL host."""
 
+import loopz_identities as loopz_id
+
 import ctypes
 import os
 from pathlib import Path
@@ -190,7 +192,7 @@ def discover(binary, *, allowed_bundles=None, allow_other_images=False):
     return inspect(candidates[0], binary, allowed_bundles, allow_other_images=allow_other_images)
 
 
-def require_idle(snapshot, uid="com.lexasoft.loopz.audio.feasibility.v1"):
+def require_idle(snapshot, uid=loopz_id.CORE_AUDIO_LEGACY_DEVICE_UID):
     if (
         not snapshot.get("loopzVisible")
         or not snapshot.get("loopzAlive")

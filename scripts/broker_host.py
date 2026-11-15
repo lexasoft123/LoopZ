@@ -1,5 +1,7 @@
 """Fail-closed audit of the fixed LoopZ launchd broker and its resident image."""
 
+import loopz_identities as loopz_id
+
 from dataclasses import dataclass
 import hashlib
 from pathlib import Path
@@ -21,15 +23,15 @@ class BrokerPolicy:
     """Production uses these fixed defaults; fixtures use private GUI job paths."""
 
     program: Path = SUPPORT / BROKER
-    definition: Path = Path("/Library/LaunchDaemons/com.lexasoft.loopz.routing.plist")
+    definition: Path = Path(f"/Library/LaunchDaemons/{loopz_id.LAUNCHD_PLISTS_ROUTING_DAEMON}")
     domain: str = "system"
-    label: str = "com.lexasoft.loopz.routing"
+    label: str = loopz_id.LAUNCHD_LABELS_ROUTING_DAEMON
     owner: int = 0
     identifier: str = BROKER_IDENTIFIER
     requirement: str = BROKER_REQUIREMENT
     arguments: tuple = (
         "--engine-requirement",
-        stable_requirement("com.lexasoft.loopz.engine", TEAM),
+        stable_requirement(loopz_id.BUNDLES_ENGINE, TEAM),
     )
     mach_service: str = SERVICE
 

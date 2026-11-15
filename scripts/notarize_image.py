@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Submit an exact signed DMG once; resume status checks without resubmitting."""
+import loopz_identities as loopz_id
 import argparse
 import hashlib
 import json
@@ -72,7 +73,7 @@ def main():
                 "--verify",
                 "--strict",
                 "-R",
-                '=anchor apple generic and certificate leaf[subject.OU] = "USJ7H3X44X" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists',
+                f'=anchor apple generic and certificate leaf[subject.OU] = "{loopz_id.TEAM_ID}" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists',
                 str(image),
             ]
         )

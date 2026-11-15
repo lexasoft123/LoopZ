@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Stage signed local prototype artifacts; never installs or starts services."""
+import loopz_identities as loopz_id
 import argparse
 import hashlib
 import json
@@ -48,11 +49,11 @@ for name in [
     else:
         shutil.copy2(source, stage / name)
 identities = {
-    "LoopZAudio.driver": "com.lexasoft.loopz.driver",
-    "LoopZ Engine.app": "com.lexasoft.loopz.engine",
-    "loopz-broker": "com.lexasoft.loopz.broker",
-    "loopz-probe": "com.lexasoft.loopz.probe",
-    "loopz-install-check": "com.lexasoft.loopz.install-check",
+    "LoopZAudio.driver": loopz_id.BUNDLES_DRIVER_COMBINED,
+    "LoopZ Engine.app": loopz_id.BUNDLES_ENGINE,
+    "loopz-broker": loopz_id.BUNDLES_LEGACY_BROKER,
+    "loopz-probe": loopz_id.PROBE,
+    "loopz-install-check": loopz_id.INSTALL_CHECK,
 }
 for name, identifier in identities.items():
     signing_identity = args.engine_signing_identity if name == "LoopZ Engine.app" else "-"
@@ -127,7 +128,7 @@ if not designated or (certificate_engine and "cdhash" in designated[1]):
 match = re.search(r"^CDHash=([a-f0-9]+)$", details, re.M)
 if not match:
     raise SystemExit("Cannot pin helper code hash")
-requirement = f'identifier "com.lexasoft.loopz.engine" and cdhash H"{match[1]}"'
+requirement = f'identifier "{loopz_id.BUNDLES_ENGINE}" and cdhash H"{match[1]}"'
 check_details = subprocess.run(
     ["codesign", "-d", "--verbose=4", str(stage / "loopz-install-check")],
     text=True,
@@ -137,9 +138,9 @@ check_details = subprocess.run(
 check_hash = re.search(r"^CDHash=([a-f0-9]+)$", check_details, re.M)
 if not check_hash:
     raise SystemExit("Cannot pin installer checker hash")
-control_requirement = f'identifier "com.lexasoft.loopz.install-check" and cdhash H"{check_hash[1]}"'
+control_requirement = f'identifier "{loopz_id.INSTALL_CHECK}" and cdhash H"{check_hash[1]}"'
 daemon = {
-    "Label": "com.lexasoft.loopz.bridge",
+    "Label": loopz_id.LAUNCHD_LABELS_LEGACY_BRIDGE,
     "ProgramArguments": [
         "/Library/Application Support/LoopZ/loopz-broker",
         "--engine-requirement",
@@ -147,17 +148,17 @@ daemon = {
         "--control-requirement",
         control_requirement,
     ],
-    "MachServices": {"com.lexasoft.loopz.bridge": True},
+    "MachServices": {loopz_id.MACH_SERVICES_LEGACY_AUDIO_SERVER_PLUGIN: True},
     "KeepAlive": True,
     "RunAtLoad": True,
     "ProcessType": "Background",
     "ThrottleInterval": 3,
 }
-(stage / "com.lexasoft.loopz.bridge.plist").write_bytes(plistlib.dumps(daemon))
+(stage / loopz_id.LAUNCHD_PLISTS_LEGACY_BRIDGE).write_bytes(plistlib.dumps(daemon))
 # Manual bootstrap only. This prototype does not enable automatic microphone
 # capture or install a user login agent without an explicit setup action.
 agent = {
-    "Label": "com.lexasoft.loopz.engine",
+    "Label": loopz_id.LAUNCHD_LABELS_ENGINE_LEGACY_AGENT,
     "ProgramArguments": [
         installed_engine_executable(),
         *engine_args,
@@ -165,7 +166,7 @@ agent = {
     "RunAtLoad": True,
     "ProcessType": "Interactive",
 }
-(stage / "com.lexasoft.loopz.engine.plist").write_bytes(plistlib.dumps(agent))
+(stage / loopz_id.LAUNCHD_PLISTS_ENGINE_LEGACY_AGENT).write_bytes(plistlib.dumps(agent))
 hashes = {
     str(p.relative_to(stage)): hashlib.sha256(p.read_bytes()).hexdigest()
     for p in sorted(stage.rglob("*"))

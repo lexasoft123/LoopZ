@@ -1,3 +1,4 @@
+#include "../include/loopz/macos/identities.hpp"
 #include "wire.hpp"
 #include <loopz/macos/transport_message.hpp>
 #include <dispatch/dispatch.h>
@@ -342,7 +343,7 @@ struct RoutingBroker::Impl {
     dispatch_source_t timer{nullptr};
     std::shared_ptr<BrokerState> state;
     Impl(RoutingBrokerPolicy policy, bool anonymous, const std::string& name)
-        : queue(dispatch_queue_create("com.lexasoft.loopz.routing.broker", DISPATCH_QUEUE_SERIAL)) {
+        : queue(dispatch_queue_create(LOOPZ_ID_ROUTING_BROKER, DISPATCH_QUEUE_SERIAL)) {
         if (!queue || policy.helperRequirement.empty() || policy.driverRequirement.empty() ||
             !policy.consoleUser)
             throw std::invalid_argument("Invalid routing broker authentication policy");

@@ -1,3 +1,4 @@
+#include "../include/loopz/macos/identities.hpp"
 #include "engine_job.hpp"
 #include "engine_migration.hpp"
 #include "session_host.hpp"
@@ -181,8 +182,8 @@ class Host final : public SessionHost {
         };
     }
     void validateDefinition(int directory, const std::filesystem::path& engine = {}) const {
-        File file(
-            openat(directory, "engine.plist", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+        File file(openat(directory, LOOPZ_ID_LAUNCHD_PLISTS_USER_SESSION,
+                         O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
         privateFile(file, false);
         struct stat info{};
         if (fstat(file, &info) || info.st_size < 1 || info.st_size > 65536)
@@ -262,9 +263,10 @@ class Host final : public SessionHost {
                                                                     "Contents/MacOS/LoopZ Engine")
                                                                        .string())]])
             jobEngine = preferred;
-        if (![lines containsObject:[@"path = " stringByAppendingString:text((paths_.directory /
-                                                                             "engine.plist")
-                                                                                .string())]] ||
+        if (![lines containsObject:[@"path = " stringByAppendingString:
+                                                   text((paths_.directory /
+                                                         LOOPZ_ID_LAUNCHD_PLISTS_USER_SESSION)
+                                                            .string())]] ||
             ![lines containsObject:[@"program = "
                                        stringByAppendingString:text((jobEngine /
                                                                      "Contents/MacOS/LoopZ Engine")
@@ -341,7 +343,9 @@ class Host final : public SessionHost {
         if (!data)
             throw std::runtime_error("The background job could not be prepared.");
         struct stat existing{};
-        if (fstatat(directory, "engine.plist", &existing, AT_SYMLINK_NOFOLLOW) && errno == ENOENT) {
+        if (fstatat(directory, LOOPZ_ID_LAUNCHD_PLISTS_USER_SESSION, &existing,
+                    AT_SYMLINK_NOFOLLOW) &&
+            errno == ENOENT) {
             TemporaryJob temporary{
                 directory, "engine-" + std::string(NSUUID.UUID.UUIDString.UTF8String) + ".tmp"};
             File file(openat(directory, temporary.name.c_str(),
@@ -359,7 +363,8 @@ class Host final : public SessionHost {
             }
             if (fsync(file))
                 throw std::runtime_error("The background job could not be synchronized.");
-            if (linkat(directory, temporary.name.c_str(), directory, "engine.plist", 0) &&
+            if (linkat(directory, temporary.name.c_str(), directory,
+                       LOOPZ_ID_LAUNCHD_PLISTS_USER_SESSION, 0) &&
                 errno != EEXIST)
                 throw std::runtime_error("The background job could not be published.");
             // Drop the temporary hard link before validating the single-link
@@ -369,8 +374,9 @@ class Host final : public SessionHost {
                 throw std::runtime_error("The background job could not be synchronized.");
         }
         validateDefinition(directory);
-        const auto result = sessionCommand(
-            {"/bin/launchctl", "bootstrap", domain_, (paths_.directory / "engine.plist").string()});
+        const auto result =
+            sessionCommand({"/bin/launchctl", "bootstrap", domain_,
+                            (paths_.directory / LOOPZ_ID_LAUNCHD_PLISTS_USER_SESSION).string()});
         if (result.exitCode && inspect() != SessionJob::Managed)
             throw std::runtime_error("The audio engine is still starting; LoopZ will retry.");
     }
@@ -387,9 +393,10 @@ std::unique_ptr<SessionHost> makeAccountSessionHost(SessionPaths paths,
     id document = bytes ? [NSJSONSerialization JSONObjectWithData:bytes options:0 error:nil] : nil;
     const auto preferred = paths.preferredEngine.empty() ? newEnginePath : paths.preferredEngine;
     const auto legacy = paths.legacyEngine.empty() ? legacyEnginePath : paths.legacyEngine;
-    paths.engine = sessionEnginePath([document isKindOfClass:NSDictionary.class] ? document : nil,
-                                     preferred, legacy, kMigrateApplicationCaptureGraphs,
-                                     accountEngineJob(paths.directory / "engine.plist"));
+    paths.engine =
+        sessionEnginePath([document isKindOfClass:NSDictionary.class] ? document : nil, preferred,
+                          legacy, kMigrateApplicationCaptureGraphs,
+                          accountEngineJob(paths.directory / LOOPZ_ID_LAUNCHD_PLISTS_USER_SESSION));
     return makeSessionHost(std::move(paths), requirement, std::move(inspectCommand));
 }
 std::unique_ptr<SessionHost> productionSessionHost() {

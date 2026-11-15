@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Install/update LoopZ transactionally. Never restart a system audio service."""
+import loopz_identities as loopz_id
 import argparse
 import json
 import os
@@ -32,18 +33,18 @@ TARGETS = {
     "loopz-broker": Path("/Library/Application Support/LoopZ/loopz-broker"),
     "loopz-probe": Path("/Library/Application Support/LoopZ/loopz-probe"),
     "loopz-install-check": Path("/Library/Application Support/LoopZ/loopz-install-check"),
-    "com.lexasoft.loopz.bridge.plist": Path(
-        "/Library/LaunchDaemons/com.lexasoft.loopz.bridge.plist"
+    loopz_id.LAUNCHD_PLISTS_LEGACY_BRIDGE: Path(
+        f"/Library/LaunchDaemons/{loopz_id.LAUNCHD_PLISTS_LEGACY_BRIDGE}"
     ),
 }
 IDENTITIES = {
-    "LoopZAudio.driver": "com.lexasoft.loopz.driver",
-    "LoopZ Engine.app": "com.lexasoft.loopz.engine",
-    "loopz-broker": "com.lexasoft.loopz.broker",
-    "loopz-probe": "com.lexasoft.loopz.probe",
-    "loopz-install-check": "com.lexasoft.loopz.install-check",
+    "LoopZAudio.driver": loopz_id.BUNDLES_DRIVER_COMBINED,
+    "LoopZ Engine.app": loopz_id.BUNDLES_ENGINE,
+    "loopz-broker": loopz_id.BUNDLES_LEGACY_BROKER,
+    "loopz-probe": loopz_id.PROBE,
+    "loopz-install-check": loopz_id.INSTALL_CHECK,
 }
-LABEL = "system/com.lexasoft.loopz.bridge"
+LABEL = f"system/{loopz_id.LAUNCHD_LABELS_LEGACY_BRIDGE}"
 
 
 def command(*arguments, check=True, timeout=15):
@@ -69,18 +70,16 @@ def verify_package(stage):
     match = re.search(r"^CDHash=([a-f0-9]+)$", details["LoopZ Engine.app"], re.M)
     if not match:
         raise ValueError("Cannot read helper signature")
-    requirement = f'identifier "com.lexasoft.loopz.engine" and cdhash H"{match[1]}"'
+    requirement = f'identifier "{loopz_id.BUNDLES_ENGINE}" and cdhash H"{match[1]}"'
     check_hash = re.search(r"^CDHash=([a-f0-9]+)$", details["loopz-install-check"], re.M)
     if not check_hash:
         raise ValueError("Cannot read checker signature")
-    control_requirement = (
-        f'identifier "com.lexasoft.loopz.install-check" and cdhash H"{check_hash[1]}"'
-    )
+    control_requirement = f'identifier "{loopz_id.INSTALL_CHECK}" and cdhash H"{check_hash[1]}"'
     config = plistlib.loads((stage / NAMES[-1]).read_bytes())
     if (
         manifest.get("engineRequirement") != requirement
         or manifest.get("controlRequirement") != control_requirement
-        or config.get("Label") != "com.lexasoft.loopz.bridge"
+        or config.get("Label") != loopz_id.LAUNCHD_LABELS_LEGACY_BRIDGE
         or config.get("ProgramArguments")
         != [
             str(TARGETS["loopz-broker"]),
@@ -89,7 +88,7 @@ def verify_package(stage):
             "--control-requirement",
             control_requirement,
         ]
-        or config.get("MachServices") != {"com.lexasoft.loopz.bridge": True}
+        or config.get("MachServices") != {loopz_id.MACH_SERVICES_LEGACY_AUDIO_SERVER_PLUGIN: True}
     ):
         raise ValueError("Broker configuration does not match the signed helper")
     return manifest
@@ -378,7 +377,7 @@ def main():
             work = Path(temporary)
             private = work / "package"
             private.mkdir()
-            for name in [*NAMES, "manifest.json", "com.lexasoft.loopz.engine.plist"]:
+            for name in [*NAMES, "manifest.json", loopz_id.LAUNCHD_PLISTS_ENGINE_LEGACY_AGENT]:
                 source = STAGE / name
                 if source.is_dir():
                     shutil.copytree(source, private / name, symlinks=True)

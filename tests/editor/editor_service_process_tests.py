@@ -1,5 +1,12 @@
 """Signed editor/engine IPC in temporary user-domain jobs, without audio IO."""
 
+import sys as _fixture_sys
+from pathlib import Path as _FixturePath
+
+_fixture_sys.path.insert(0, str(_FixturePath(__file__).resolve().parents[2] / "scripts"))
+import loopz_identities as fixture_ids
+
+
 import json
 import os
 from pathlib import Path
@@ -14,7 +21,7 @@ import uuid
 
 
 source = Path(sys.argv[1]).resolve()
-label = f"com.lexasoft.loopz.editor-test.{uuid.uuid4().hex}"
+label = f"{fixture_ids.LEGACY_PREFIX_PREFIX}editor-test.{uuid.uuid4().hex}"
 domain = f"gui/{os.getuid()}"
 target = f"{domain}/{label}"
 

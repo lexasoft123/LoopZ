@@ -1,5 +1,7 @@
 """Verified paired-app/existing-routing-driver update; no broker or login changes."""
 
+import loopz_identities as loopz_id
+
 import hashlib
 import json
 from pathlib import Path
@@ -22,19 +24,19 @@ DRIVER = Path("/Library/Audio/Plug-Ins/HAL") / DRIVER_NAME
 BINARY = DRIVER / "Contents/MacOS/LoopZAudio"
 UPDATE_NAMES = (*NAMES, DRIVER_NAME)
 UPDATE_TARGETS = {**TARGETS, DRIVER_NAME: DRIVER}
-DRIVER_REQUIREMENT = stable_requirement("com.lexasoft.loopz.driver", TEAM)
+DRIVER_REQUIREMENT = stable_requirement(loopz_id.BUNDLES_DRIVER_COMBINED, TEAM)
 BROKER_PIN = {
     "protocol": 2,
-    "brokerRequirement": stable_requirement("com.lexasoft.loopz.routing.broker", TEAM),
+    "brokerRequirement": stable_requirement(loopz_id.BUNDLES_ROUTING_BROKER, TEAM),
 }
 
 
 def verify_driver(path, verify_code):
     bounded_files(path)
-    verify_code(path, "com.lexasoft.loopz.driver", DRIVER_REQUIREMENT, False)
+    verify_code(path, loopz_id.BUNDLES_DRIVER_COMBINED, DRIVER_REQUIREMENT, False)
     info = plistlib.loads((path / "Contents/Info.plist").read_bytes())
     expected = {
-        "CFBundleIdentifier": "com.lexasoft.loopz.driver",
+        "CFBundleIdentifier": loopz_id.BUNDLES_DRIVER_COMBINED,
         "CFBundleExecutable": "LoopZAudio",
         "CFPlugInFactories": {"F2F8AC9D-AE84-4550-955C-E35A027F56B2": "LoopZAudio_Create"},
         "CFPlugInTypes": {
@@ -100,8 +102,8 @@ class DriverUpdateHost(DesktopHost):
             uid = snapshot.get(field)
             if (
                 not isinstance(uid, str)
-                or uid.startswith("com.lexasoft.loopz.device.")
-                or uid == "com.lexasoft.loopz.audio.feasibility.v1"
+                or uid.startswith(loopz_id.CORE_AUDIO_DEVICE_UID_PREFIX)
+                or uid == loopz_id.CORE_AUDIO_LEGACY_DEVICE_UID
             ):
                 raise RuntimeError("LoopZ must not be a default device during driver replacement")
         for field in ("routingDevices", "routingBlockingRoutes", "loopzBlockingRoutes"):

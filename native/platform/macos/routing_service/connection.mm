@@ -1,3 +1,4 @@
+#include "../include/loopz/macos/identities.hpp"
 #include "connection.hpp"
 #include <dispatch/dispatch.h>
 
@@ -111,7 +112,7 @@ struct Connection::Impl {
          std::function<void(bool)> notice)
         : endpoint(std::move(target)), role(name), handler(std::move(operation)),
           availability(std::move(notice)),
-          queue(dispatch_queue_create("com.lexasoft.loopz.routing.peer", DISPATCH_QUEUE_SERIAL)) {
+          queue(dispatch_queue_create(LOOPZ_ID_ROUTING_PEER, DISPATCH_QUEUE_SERIAL)) {
         if (!queue || endpoint.serverRequirement.empty() || (role != "helper" && role != "driver"))
             throw std::invalid_argument("Invalid authenticated routing endpoint");
     }

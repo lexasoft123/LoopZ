@@ -1,3 +1,4 @@
+#include "../../include/loopz/macos/identities.hpp"
 #include <loopz/macos/audio_host_identity.hpp>
 #include "state.hpp"
 #include <loopz/macos/routing_service.hpp>
@@ -104,8 +105,7 @@ void startService() {
         // HAL controls process lifetime; do not tear down control/context state
         // while it may still invoke callbacks during process shutdown.
         auto* service = new Service;
-        service->queue =
-            dispatch_queue_create("com.lexasoft.loopz.routing.service-pin", DISPATCH_QUEUE_SERIAL);
+        service->queue = dispatch_queue_create(LOOPZ_ID_ROUTING_SERVICE_PIN, DISPATCH_QUEUE_SERIAL);
         service->timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, service->queue);
         if (!service->queue || !service->timer)
             throw std::bad_alloc();

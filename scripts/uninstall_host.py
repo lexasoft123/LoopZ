@@ -1,5 +1,7 @@
 """macOS-only adapter for the guarded removal transaction."""
 
+import loopz_identities as loopz_id
+
 import hashlib
 import json
 import os
@@ -20,31 +22,31 @@ from uninstall_policy import SUPPORT, TARGETS, require_idle
 from uninstall_sessions import SessionInspector, require_sessions_off, validate_sessions
 
 JOBS = {
-    "system/com.lexasoft.loopz.routing": (
+    f"system/{loopz_id.LAUNCHD_LABELS_ROUTING_DAEMON}": (
         TARGETS["routingDaemon"],
         TARGETS["loopz-routing-broker"],
     ),
-    "system/com.lexasoft.loopz.bridge": (TARGETS["legacyDaemon"], TARGETS["loopz-broker"]),
+    f"system/{loopz_id.LAUNCHD_LABELS_LEGACY_BRIDGE}": (
+        TARGETS["legacyDaemon"],
+        TARGETS["loopz-broker"],
+    ),
 }
 IDENTITIES = {
-    "desktop": "com.lexasoft.loopz.editor",
-    "engine": "com.lexasoft.loopz.engine",
-    "legacyEngine": "com.lexasoft.loopz.engine",
-    "driver": "com.lexasoft.loopz.driver",
-    "routingDriver": "com.lexasoft.loopz.driver.routing",
-    "loopz-routing-broker": "com.lexasoft.loopz.routing.broker",
-    "loopz-config": "com.lexasoft.loopz.config",
-    "loopz-routing-install-check": "com.lexasoft.loopz.routing.install-check",
-    "loopz-routing-pin-check": "com.lexasoft.loopz.routing.pin-check",
-    "routing/loopz-probe": "com.lexasoft.loopz.probe",
+    "desktop": loopz_id.BUNDLES_EDITOR,
+    "engine": loopz_id.BUNDLES_ENGINE,
+    "legacyEngine": loopz_id.LEGACY_ENGINE,
+    "driver": loopz_id.BUNDLES_DRIVER_COMBINED,
+    "routingDriver": loopz_id.BUNDLES_DRIVER_ROUTING,
+    "loopz-routing-broker": loopz_id.BUNDLES_ROUTING_BROKER,
+    "loopz-config": loopz_id.BUNDLES_CONFIG,
+    "loopz-routing-install-check": loopz_id.ROUTING_INSTALL_CHECK,
+    "loopz-routing-pin-check": loopz_id.ROUTING_PIN_CHECK,
+    "routing/loopz-probe": loopz_id.PROBE,
 }
 LEGACY_IDENTITIES = {
-    name: f"com.lexasoft.loopz.{suffix}"
-    for name, suffix in (
-        ("loopz-broker", "broker"),
-        ("loopz-probe", "probe"),
-        ("loopz-install-check", "install-check"),
-    )
+    "loopz-broker": loopz_id.LEGACY_BROKER,
+    "loopz-probe": loopz_id.LEGACY_PROBE,
+    "loopz-install-check": loopz_id.LEGACY_INSTALL_CHECK,
 }
 
 
@@ -168,8 +170,8 @@ class UninstallHost(DesktopHost):
                 )
         verify_code(
             TARGETS["desktop"] / "Contents/MacOS/LoopZLogin",
-            "com.lexasoft.loopz.login",
-            requirement("com.lexasoft.loopz.login"),
+            loopz_id.BUNDLES_LOGIN_ITEM,
+            requirement(loopz_id.BUNDLES_LOGIN_ITEM),
             False,
         )
         for label, (plist, program) in JOBS.items():
@@ -187,7 +189,7 @@ class UninstallHost(DesktopHost):
         pin = {
             "protocol": 2,
             "brokerRequirement": stable_requirement(
-                "com.lexasoft.loopz.routing.broker", "USJ7H3X44X"
+                loopz_id.BUNDLES_ROUTING_BROKER, loopz_id.TEAM_ID
             ),
         }
         if json.loads(TARGETS["routing-service.json"].read_text()) != pin:
@@ -237,7 +239,7 @@ class UninstallHost(DesktopHost):
             for name in (
                 "routes.json",
                 "routes.json.backup",
-                "Session/engine.plist",
+                f"Session/{loopz_id.LAUNCHD_PLISTS_USER_SESSION}",
                 "Session/session.lock",
             )
         }

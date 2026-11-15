@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Opt-in real Engine crash recovery using a temporary capture-free graph."""
+import loopz_identities as loopz_id
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -19,10 +20,10 @@ from routing_probe import ContinuousProbe, continuous_results
 ROOT = Path(__file__).resolve().parents[1]
 CHECKER = "/Library/Application Support/LoopZ/loopz-routing-install-check"
 PIN = (
-    'identifier "com.lexasoft.loopz.engine" and anchor apple generic '
+    f'identifier "{loopz_id.BUNDLES_ENGINE}" and anchor apple generic '
     "and certificate 1[field.1.2.840.113635.100.6.2.6] exists "
     "and certificate leaf[field.1.2.840.113635.100.6.1.13] exists "
-    'and certificate leaf[subject.OU] = "USJ7H3X44X"'
+    f'and certificate leaf[subject.OU] = "{loopz_id.TEAM_ID}"'
 )
 
 
@@ -154,7 +155,7 @@ class Check:
         self.document.write_text(self.original)
         self.document.chmod(0o600)
         (self.folder / "routes-tested.json").write_text(self.original)
-        self.label = "com.lexasoft.loopz.background-check." + uuid.uuid4().hex
+        self.label = loopz_id.BACKGROUND_CHECK_PREFIX + uuid.uuid4().hex
         self.domain = f"gui/{os.getuid()}"
         self.target = self.domain + "/" + self.label
         self.arguments = [
@@ -163,7 +164,7 @@ class Check:
             str(self.document),
             str(self.private / "Session"),
             self.label,
-            "com.lexasoft.loopz.editor.control",
+            loopz_id.MACH_SERVICES_EDITOR_CONTROL,
             PIN,
         ]
         self.observations = []
@@ -284,7 +285,7 @@ class Check:
     def complete(self):
         actual = catalog()
         expected = {
-            "com.lexasoft.loopz.device." + d["id"]: d["routing"]["outputChannels"]
+            loopz_id.CORE_AUDIO_DEVICE_UID_PREFIX + d["id"]: d["routing"]["outputChannels"]
             for d in self.devices
         }
         published = {d["uid"]: d["inputChannels"] for d in actual["routingDevices"]}
@@ -342,9 +343,9 @@ class Check:
             str(self.probe_engine),
             "--routing-io-check",
             "--write-device",
-            "com.lexasoft.loopz.device." + self.devices[source]["id"],
+            loopz_id.CORE_AUDIO_DEVICE_UID_PREFIX + self.devices[source]["id"],
             "--read-device",
-            "com.lexasoft.loopz.device." + self.devices[destination]["id"],
+            loopz_id.CORE_AUDIO_DEVICE_UID_PREFIX + self.devices[destination]["id"],
             "--channels",
             str(channels),
             "--buffer-frames",

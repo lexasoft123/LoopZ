@@ -4,6 +4,7 @@
 --migrate authorizes the one-time root-owned-app migration. Later updates use
 the active-routing updater as the console account. No driver or broker is replaced.
 """
+import loopz_identities as loopz_id
 
 import argparse
 import json
@@ -24,14 +25,14 @@ from install_transaction import check_ancestors
 from update_desktop import MigrationRequired, require_user_apps
 
 ROOT = Path(__file__).resolve().parent
-SESSION = "com.lexasoft.loopz.session"
+SESSION = loopz_id.LAUNCHD_LABELS_USER_SESSION
 
 
 class EmptySession:
     def __init__(self, host):
         self.host = host
         self.folder = Path(host.user.pw_dir) / "Library/Application Support/LoopZ"
-        self.job = self.folder / "Session/engine.plist"
+        self.job = self.folder / f"Session/{loopz_id.LAUNCHD_PLISTS_USER_SESSION}"
         self.label = f"gui/{host.uid}/{SESSION}"
         self.definition = None
         self.ui = []

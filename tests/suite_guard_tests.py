@@ -1,5 +1,11 @@
 """Private guard/workspace policy fixtures; normal unit mode opens no audio."""
 
+import sys as _fixture_sys
+from pathlib import Path as _FixturePath
+
+_fixture_sys.path.insert(0, str(_FixturePath(__file__).resolve().parents[1] / "scripts"))
+import loopz_identities as fixture_ids
+
 import copy
 import json
 import os
@@ -243,7 +249,7 @@ class GuardTests(unittest.TestCase):
         self.manager.clean(self.context.value["artifacts"])
 
     def test_namespace_reservation_limit_and_duplicate_guards_fail_closed(self):
-        for uid in ("", "com.lexasoft.loopz.device.test", "bad\0uid"):
+        for uid in ("", f"{fixture_ids.LEGACY_PREFIX_PREFIX}device.test", "bad\0uid"):
             with self.assertRaises(ValueError):
                 SuiteGuard(self.manager, self.context, self.work, uid)
         self.assertIsNone(self.context.value["artifacts"]["work"])

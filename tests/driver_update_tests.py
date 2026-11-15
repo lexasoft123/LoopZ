@@ -1,5 +1,11 @@
 """Existing-slot update policy, isolated-host guards and three-component rollback."""
 
+import sys as _fixture_sys
+from pathlib import Path as _FixturePath
+
+_fixture_sys.path.insert(0, str(_FixturePath(__file__).resolve().parents[1] / "scripts"))
+import loopz_identities as fixture_ids
+
 import copy
 import hashlib
 import json
@@ -37,7 +43,7 @@ class PackagePolicyTests(unittest.TestCase):
             json.dumps(update.BROKER_PIN)
         )
         self.info = {
-            "CFBundleIdentifier": "com.lexasoft.loopz.driver",
+            "CFBundleIdentifier": f"{fixture_ids.LEGACY_PREFIX_PREFIX}driver",
             "CFBundleExecutable": "LoopZAudio",
             "CFPlugInFactories": {"F2F8AC9D-AE84-4550-955C-E35A027F56B2": "LoopZAudio_Create"},
             "CFPlugInTypes": {
@@ -314,7 +320,9 @@ class HostTransitionTests(unittest.TestCase):
             "permissionRequested": False,
         }
         self.host.user_command.return_value = SimpleNamespace(stdout=json.dumps(report))
-        activation = {"publicDevice": {"uid": "com.lexasoft.loopz.device.temporary"}}
+        activation = {
+            "publicDevice": {"uid": f"{fixture_ids.LEGACY_PREFIX_PREFIX}device.temporary"}
+        }
         self.assertEqual(self.transition.validate(activation)["replacementHost"], replacement)
         self.host.user_command.return_value.stdout = json.dumps({**report, "inputOpened": True})
         with self.assertRaisesRegex(RuntimeError, "capture-free"):
@@ -345,7 +353,7 @@ class IdlePolicyTests(unittest.TestCase):
         ):
             host.require_idle(clean)
             for change in (
-                {"defaultOutput": "com.lexasoft.loopz.device.cached"},
+                {"defaultOutput": f"{fixture_ids.LEGACY_PREFIX_PREFIX}device.cached"},
                 {"routingDevices": [{}]},
                 {"routingBlockingRoutes": [{}]},
                 {"loopzVisible": True},

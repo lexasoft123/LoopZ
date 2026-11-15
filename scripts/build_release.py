@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Build a signed, self-contained DMG. Python is a build tool, never shipped."""
+import loopz_identities as loopz_id
 import argparse
 from datetime import datetime, timezone
 import hashlib
@@ -16,7 +17,7 @@ from distribution_signing import require_distribution_signature
 from stage_signed import ROOT, certificate_password, signing_environment
 
 VERSION = "0.2.4"
-TEAM = "USJ7H3X44X"
+TEAM = loopz_id.TEAM_ID
 
 
 def run(args, **kwargs):
@@ -98,12 +99,12 @@ def build(build_dir, output, config):
         for name in ("loopz-routing-broker", "loopz-config", "loopz-routing-install-check"):
             shutil.copy2(build_dir / name, audio / name)
         broker_requirement = (
-            'anchor apple generic and identifier "com.lexasoft.loopz.routing.broker" and '
+            f'anchor apple generic and identifier "{loopz_id.BUNDLES_ROUTING_BROKER}" and '
             f'certificate leaf[subject.OU] = "{TEAM}" and '
             "certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
         )
         engine_requirement = (
-            'anchor apple generic and identifier "com.lexasoft.loopz.engine" and '
+            f'anchor apple generic and identifier "{loopz_id.BUNDLES_ENGINE}" and '
             f'certificate leaf[subject.OU] = "{TEAM}" and '
             "certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
         )
@@ -113,33 +114,33 @@ def build(build_dir, output, config):
         resources.mkdir(exist_ok=True)
         (resources / "routing-service.json").write_text(pin)
         daemon = {
-            "AssociatedBundleIdentifiers": ["com.lexasoft.loopz.editor"],
-            "Label": "com.lexasoft.loopz.routing",
+            "AssociatedBundleIdentifiers": [loopz_id.BUNDLES_EDITOR],
+            "Label": loopz_id.LAUNCHD_LABELS_ROUTING_DAEMON,
             "ProgramArguments": [
                 "/Library/Application Support/LoopZ/loopz-routing-broker",
                 "--engine-requirement",
                 engine_requirement,
             ],
-            "MachServices": {"com.lexasoft.loopz.routing.bridge": True},
+            "MachServices": {loopz_id.MACH_SERVICES_ROUTING_AUDIO_SERVER_PLUGIN: True},
             "KeepAlive": True,
             "RunAtLoad": True,
             "ProcessType": "Background",
             "ThrottleInterval": 3,
         }
-        (audio / "com.lexasoft.loopz.routing.plist").write_bytes(plistlib.dumps(daemon))
+        (audio / loopz_id.LAUNCHD_PLISTS_ROUTING_DAEMON).write_bytes(plistlib.dumps(daemon))
         components = {
-            helper: "com.lexasoft.loopz.setup",
-            app / "Contents/MacOS/LoopZLogin": "com.lexasoft.loopz.login",
-            audio / "LoopZ Engine.app": "com.lexasoft.loopz.engine",
-            audio / "LoopZAudio.driver": "com.lexasoft.loopz.driver",
-            audio / "loopz-routing-broker": "com.lexasoft.loopz.routing.broker",
-            audio / "loopz-config": "com.lexasoft.loopz.config",
-            audio / "loopz-routing-install-check": "com.lexasoft.loopz.routing.install-check",
+            helper: loopz_id.BUNDLES_SETUP_HELPER,
+            app / "Contents/MacOS/LoopZLogin": loopz_id.BUNDLES_LOGIN_ITEM,
+            audio / "LoopZ Engine.app": loopz_id.BUNDLES_ENGINE,
+            audio / "LoopZAudio.driver": loopz_id.BUNDLES_DRIVER_COMBINED,
+            audio / "loopz-routing-broker": loopz_id.BUNDLES_ROUTING_BROKER,
+            audio / "loopz-config": loopz_id.BUNDLES_CONFIG,
+            audio / "loopz-routing-install-check": loopz_id.ROUTING_INSTALL_CHECK,
         }
         with signing_environment(certificate, certificate_password(password_store)) as environment:
             for path, identifier in components.items():
                 sign(path, identifier, environment, engine=identifier.endswith(".engine"))
-            sign(app, "com.lexasoft.loopz.editor", environment)
+            sign(app, loopz_id.BUNDLES_EDITOR, environment)
             # Read-only end-to-end payload validation. No admin prompt or installation.
             run([helper, "--verify-payload"])
             (image / "Applications").symlink_to("/Applications")
