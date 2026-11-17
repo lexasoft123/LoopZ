@@ -1,4 +1,4 @@
-#include "../include/loopz/macos/identities.hpp"
+#include "../include/loopz/macos/identity_recognition.hpp"
 #import <Foundation/Foundation.h>
 #include <CoreAudio/CoreAudio.h>
 #include <CoreAudio/AudioServerPlugIn.h>
@@ -117,7 +117,8 @@ NSDictionary* snapshot(std::string& failure) {
         !get(kAudioObjectSystemObject, kAudioHardwarePropertyDefaultSystemOutputDevice, system) ||
         !uid(output))
         return unavailable("audio defaults");
-    auto virtualDevice = device(@(loopz::kDeviceUID));
+    auto virtualDevice = device(@LOOPZ_ID_LEGACY_AUDIO_FEASIBILITY_V1)
+                             ?: device(@LOOPZ_ID_TARGET_CORE_AUDIO_LEGACY_DEVICE_UID);
     UInt32 alive = 0, running = 0;
     if (virtualDevice &&
         (!get(virtualDevice, kAudioDevicePropertyDeviceIsAlive, alive) ||
@@ -159,7 +160,7 @@ NSDictionary* snapshot(std::string& failure) {
     NSMutableSet* busy = [NSMutableSet set];
     for (auto candidate : devices) {
         NSString* candidateUID = uid(candidate);
-        if ([candidateUID hasPrefix:@LOOPZ_ID_CORE_AUDIO_DEVICE_UID_PREFIX]) {
+        if (loopz_identity::hasLoopZDevicePrefix(candidateUID)) {
             UInt32 live = 0, active = 0, inputLatency = 0;
             Float64 rate = 0;
             if (!get(candidate, kAudioDevicePropertyDeviceIsAlive, live))
@@ -231,8 +232,8 @@ NSDictionary* snapshot(std::string& failure) {
     }
     std::function<bool(NSString*, NSMutableSet*, bool)> contains =
         [&](NSString* name, NSMutableSet* visited, bool routingOnly) {
-            if (routingOnly ? [name hasPrefix:@LOOPZ_ID_CORE_AUDIO_DEVICE_UID_PREFIX]
-                            : [name isEqualToString:@(loopz::kDeviceUID)])
+            if (routingOnly ? loopz_identity::hasLoopZDevicePrefix(name)
+                            : loopz_identity::isSingleDeviceUid(name))
                 return true;
             if ([visited containsObject:name])
                 return false;
@@ -383,8 +384,7 @@ int main(int argc, char** argv) {
             else
                 return 2;
         }
-        if (guardUID.empty() || guardUID == loopz::kDeviceUID ||
-            guardUID.starts_with(LOOPZ_ID_CORE_AUDIO_DEVICE_UID_PREFIX) || stopFile.empty() ||
+        if (guardUID.empty() || loopz_identity::isLoopZDeviceUid(guardUID) || stopFile.empty() ||
             report.empty() || !std::isfinite(seconds) || seconds < 1 || seconds > 300)
             return 2;
         const auto id = device(@(guardUID.c_str()));

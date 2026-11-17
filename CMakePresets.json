@@ -1,0 +1,37 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 28, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "release",
+      "displayName": "Release (current identities)",
+      "binaryDir": "${sourceDir}/build/release",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "LOOPZ_IDENTITY_SET": "current" }
+    },
+    {
+      "name": "target-identities",
+      "displayName": "Release with the io.s-dev.loopz* identity set (flip-proof tests only)",
+      "binaryDir": "${sourceDir}/build/target",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "LOOPZ_IDENTITY_SET": "target" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "release", "configurePreset": "release", "jobs": 4 },
+    { "name": "target-identities", "configurePreset": "target-identities", "jobs": 4 }
+  ],
+  "testPresets": [
+    {
+      "name": "release",
+      "configurePreset": "release",
+      "output": { "outputOnFailure": true },
+      "execution": { "jobs": 2 }
+    },
+    {
+      "name": "target-identities",
+      "configurePreset": "target-identities",
+      "environment": { "LOOPZ_IDENTITY_SET": "target" },
+      "output": { "outputOnFailure": true },
+      "execution": { "jobs": 2 }
+    }
+  ]
+}

@@ -309,7 +309,7 @@ class NativeAdmissionTests(unittest.TestCase):
 
     def test_service_restoration_waits_for_authenticated_exec(self):
         host = UninstallHost.__new__(UninstallHost)
-        label = f"system/{fixture_ids.LEGACY_PREFIX_PREFIX}routing"
+        label = f"system/{fixture_ids.LAUNCHD_LABELS_ROUTING_DAEMON}"
         empty = {key: None for key in JOBS}
         ready = {**empty, label: "verified process"}
         mismatch = RuntimeError("The LoopZ job executable differs from its protected definition")
@@ -323,7 +323,7 @@ class NativeAdmissionTests(unittest.TestCase):
 
     def test_foreign_job_definition_is_never_accepted_during_restore(self):
         host = UninstallHost.__new__(UninstallHost)
-        label = f"system/{fixture_ids.LEGACY_PREFIX_PREFIX}routing"
+        label = f"system/{fixture_ids.LAUNCHD_LABELS_ROUTING_DAEMON}"
         empty = {key: None for key in JOBS}
         with (
             patch.object(host, "jobs", side_effect=[empty, RuntimeError("A foreign job")]),

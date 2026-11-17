@@ -1,4 +1,4 @@
-#include "../include/loopz/macos/identities.hpp"
+#include "../include/loopz/macos/identity_recognition.hpp"
 #include <loopz/sample_rates.hpp>
 #import <Foundation/Foundation.h>
 #include <CoreAudio/CoreAudio.h>
@@ -59,7 +59,7 @@ class ProbeSignals {
 };
 #endif
 bool loopzRoutingDevice(AudioDeviceID device, const std::string& uid) {
-    if (!uid.starts_with(LOOPZ_ID_CORE_AUDIO_DEVICE_UID_PREFIX))
+    if (!loopz_identity::hasLoopZDevicePrefix(uid))
         return false;
     CFStringRef model = nullptr;
     UInt32 bytes = sizeof(model), transport = 0;
@@ -69,8 +69,8 @@ bool loopzRoutingDevice(AudioDeviceID device, const std::string& uid) {
     if (AudioObjectGetPropertyData(device, &address, 0, nullptr, &bytes, &model) ||
         bytes != sizeof(model) || !model)
         return false;
-    const bool match = CFGetTypeID(model) == CFStringGetTypeID() &&
-                       CFEqual(model, CFSTR(LOOPZ_ID_CORE_AUDIO_MODEL_UID));
+    const bool match =
+        CFGetTypeID(model) == CFStringGetTypeID() && loopz_identity::isLoopZModelUid(model);
     CFRelease(model);
     if (!match)
         return false;
@@ -431,14 +431,14 @@ static int runProbe(int argc, char** argv, bool virtualInputOnly = false, uint32
             period.prepare(deviceUID, bufferFrames);
             device = period.device;
         }
-        if ((sendTone || rateRequested) && deviceUID != loopz::kDeviceUID &&
+        if ((sendTone || rateRequested) && !loopz_identity::isSingleDeviceUid(deviceUID) &&
             !loopzRoutingDevice(device, deviceUID)) {
             std::fprintf(stderr,
                          "Playback and rate tests require a verified LoopZ virtual device\n");
             return 2;
         }
         if (timingRequested) {
-            if (deviceUID != loopz::kDeviceUID)
+            if (!loopz_identity::isSingleDeviceUid(deviceUID))
                 return 2;
             address.mSelector = 0x4c5a746d;
             unsigned period = 0, queue = 0, source = 0;

@@ -56,7 +56,9 @@ class DriverInspector:
     ):
         self.policy = policy or DriverPolicy()
         self.run, self.generation, self.dynamic_code = run, generation, dynamic_code
-        self.verify_bundle = verify_bundle or (lambda path: verify_driver(path, verify_code))
+        self.verify_bundle = verify_bundle or (
+            lambda path: verify_driver(path, verify_code, installed=True)
+        )
         self.candidates = candidates or self.discover_pids
 
     def allowed_bundle(self, path):

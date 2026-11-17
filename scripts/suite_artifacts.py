@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import re
+from loopz_recognition import id_prefix_pattern
 from process_record import validate_process
 
 
@@ -52,7 +53,7 @@ def validate_artifacts(artifacts, owner):
         or set(probe) != {"label", "folder"}
         or not isinstance(probe["label"], str)
         or not re.fullmatch(
-            r"com\.lexasoft\.loopz\.suite\.validation\.[a-f0-9]{32}", probe["label"]
+            id_prefix_pattern() + r"suite\.validation\.[a-f0-9]{32}", probe["label"]
         )
         or not isinstance(probe["folder"], str)
         or not re.fullmatch(r"validation-[a-f0-9]{32}", probe["folder"])

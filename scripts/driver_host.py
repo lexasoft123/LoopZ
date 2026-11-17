@@ -1,6 +1,7 @@
 """Fail-closed inspection of an isolated, Apple-signed LoopZ HAL host."""
 
 import loopz_identities as loopz_id
+from loopz_recognition import canonical_loopz_uid
 
 import ctypes
 import os
@@ -200,7 +201,8 @@ def require_idle(snapshot, uid=loopz_id.CORE_AUDIO_LEGACY_DEVICE_UID):
     ):
         raise RuntimeError("LoopZ must be visible, alive and idle for this experiment")
     if any(
-        snapshot.get(key) == uid for key in ["defaultInput", "defaultOutput", "defaultSystemOutput"]
+        canonical_loopz_uid(snapshot.get(key)) == canonical_loopz_uid(uid)
+        for key in ["defaultInput", "defaultOutput", "defaultSystemOutput"]
     ):
         raise RuntimeError("LoopZ is a default device; targeted reload refused")
     if "loopzBlockingRoutes" not in snapshot or snapshot["loopzBlockingRoutes"]:

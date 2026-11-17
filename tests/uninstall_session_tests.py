@@ -152,13 +152,13 @@ class SessionDiscoveryTests(unittest.TestCase):
             self.inspector.snapshot(501, True)
 
     def test_loaded_job_blocks_without_a_pid(self):
-        self.launchd.jobs.add(f"gui/501/{fixture_ids.LEGACY_PREFIX_PREFIX}login")
+        self.launchd.jobs.add(f"gui/501/{fixture_ids.LAUNCHD_LABELS_LOGIN}")
         result = self.inspector.snapshot(501, True)
         with self.assertRaisesRegex(RuntimeError, "Stop LoopZ jobs"):
             require_sessions_off(result)
 
     def test_unknown_job_error_fails(self):
-        self.launchd.overrides[f"gui/501/{fixture_ids.LEGACY_PREFIX_PREFIX}session"] = response(
+        self.launchd.overrides[f"gui/501/{fixture_ids.LAUNCHD_LABELS_USER_SESSION}"] = response(
             status=1, error="Denied"
         )
         with self.assertRaisesRegex(RuntimeError, "jobs could not"):

@@ -15,7 +15,7 @@ from desktop_install import requirement
 from install_desktop import DesktopHost
 from install_local import verify_code as verify_legacy_code
 from install_routing import MacHost, command, executable, verify_code
-from prepare_routing_install import stable_requirement
+from prepare_routing_install import peer_requirement
 from uninstall_driver import DriverRemoval
 from uninstall_files import RemovalFiles, open_directory
 from uninstall_policy import SUPPORT, TARGETS, require_idle
@@ -26,7 +26,7 @@ JOBS = {
         TARGETS["routingDaemon"],
         TARGETS["loopz-routing-broker"],
     ),
-    f"system/{loopz_id.LAUNCHD_LABELS_LEGACY_BRIDGE}": (
+    f"system/{loopz_id.LEGACY_BRIDGE}": (
         TARGETS["legacyDaemon"],
         TARGETS["loopz-broker"],
     ),
@@ -48,6 +48,19 @@ LEGACY_IDENTITIES = {
     "loopz-probe": loopz_id.LEGACY_PROBE,
     "loopz-install-check": loopz_id.LEGACY_INSTALL_CHECK,
 }
+
+
+def installed_pin_valid(value):
+    """The routing trust pin must be the fresh dual policy or the exact P1 com-only one."""
+    return value in (
+        {
+            "protocol": 2,
+            "brokerRequirement": peer_requirement(
+                loopz_id.BUNDLES_ROUTING_BROKER, loopz_id.TEAM_ID
+            ),
+        },
+        {"protocol": 2, "brokerRequirement": loopz_id.P1_BROKER_REQUIREMENT},
+    )
 
 
 class UninstallHost(DesktopHost):
@@ -186,13 +199,7 @@ class UninstallHost(DesktopHost):
                 or value.get("Program")
             ):
                 raise RuntimeError("A foreign daemon definition occupies a LoopZ path")
-        pin = {
-            "protocol": 2,
-            "brokerRequirement": stable_requirement(
-                loopz_id.BUNDLES_ROUTING_BROKER, loopz_id.TEAM_ID
-            ),
-        }
-        if json.loads(TARGETS["routing-service.json"].read_text()) != pin:
+        if not installed_pin_valid(json.loads(TARGETS["routing-service.json"].read_text())):
             raise RuntimeError(
                 "Routing trust configuration differs from the installed publisher policy"
             )

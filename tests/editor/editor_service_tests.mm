@@ -603,10 +603,11 @@ void authenticationAndMalformedRequests(const std::string& requirement) {
         auto other = EditorService::anonymous(bad, operations);
         rejected(endpoint(*other, requirement));
     }
-    assert(productionEditorPolicy().clientRequirement.find("com.lexasoft.loopz.editor") !=
-           std::string::npos);
-    assert(productionEditorEndpoint().serverRequirement.find("com.lexasoft.loopz.engine") !=
-           std::string::npos);
+    // Production pins accept the active identity and its legacy generation.
+    for (const char* editor : {LOOPZ_ID_BUNDLES_EDITOR, LOOPZ_ID_LEGACY_EDITOR})
+        assert(productionEditorPolicy().clientRequirement.find(editor) != std::string::npos);
+    for (const char* engine : {LOOPZ_ID_BUNDLES_ENGINE, LOOPZ_ID_LEGACY_ENGINE})
+        assert(productionEditorEndpoint().serverRequirement.find(engine) != std::string::npos);
     assert(productionEditorEndpoint().serverUID == geteuid());
     RawPeer peer(endpoint(*service, requirement));
     for (unsigned index = 0; index < 5; ++index) {

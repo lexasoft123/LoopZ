@@ -392,7 +392,7 @@ class PackageTests(unittest.TestCase):
         helper.chmod(0o755)
         agent = (
             self.stage
-            / f"LoopZ.app/Contents/Library/LaunchAgents/{fixture_ids.LEGACY_PREFIX_PREFIX}login.plist"
+            / f"LoopZ.app/Contents/Library/LaunchAgents/{fixture_ids.LAUNCHD_PLISTS_LOGIN}"
         )
         agent.parent.mkdir(parents=True)
         agent.write_bytes(plistlib.dumps(install.LOGIN_AGENT))
@@ -467,7 +467,7 @@ class PackageTests(unittest.TestCase):
     def test_auto_enabled_login_job_is_rejected_even_if_rehashed(self):
         path = (
             self.stage
-            / f"LoopZ.app/Contents/Library/LaunchAgents/{fixture_ids.LEGACY_PREFIX_PREFIX}login.plist"
+            / f"LoopZ.app/Contents/Library/LaunchAgents/{fixture_ids.LAUNCHD_PLISTS_LOGIN}"
         )
         agent = dict(install.LOGIN_AGENT, KeepAlive=True)
         path.write_bytes(plistlib.dumps(agent))

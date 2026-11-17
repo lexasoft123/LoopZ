@@ -1,4 +1,4 @@
-#include "../include/loopz/macos/identities.hpp"
+#include "../include/loopz/macos/identity_recognition.hpp"
 #include "wire.hpp"
 #include <dispatch/dispatch.h>
 #include <unistd.h>
@@ -10,8 +10,8 @@ namespace loopz::macos {
 namespace {
 constexpr int64_t kReplyTimeout = 3 * NSEC_PER_SEC;
 std::string productionRequirement(const char* identifier) {
-    return "identifier \"" + std::string(identifier) +
-           "\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists"
+    return loopz_identity::pinClause(identifier) +
+           " and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists"
            " and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
            " and certificate leaf[subject.OU] = \"" LOOPZ_ID_TEAM_ID "\"";
 }

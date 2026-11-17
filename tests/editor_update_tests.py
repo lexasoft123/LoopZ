@@ -273,7 +273,7 @@ class NativeHostPolicyTests(unittest.TestCase):
             return_value=ENGINE_EXECUTABLE,
         ):
             result = editor_update.session_generations(host, ENGINE_TARGET)
-        self.assertIn("123", result[f"{fixture_ids.LEGACY_PREFIX_PREFIX}session"])
+        self.assertIn("123", result[f"{fixture_ids.LAUNCHD_LABELS_USER_SESSION}"])
         self.assertTrue(all("bootout" not in call and "bootstrap" not in call for call in calls))
 
     def test_validation_does_not_publish_device_or_open_output(self):

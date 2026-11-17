@@ -1,6 +1,7 @@
 """Fixed macOS product inventory and removal admission policy."""
 
 import loopz_identities as loopz_id
+from loopz_recognition import is_loopz_bundle_id
 
 import hashlib
 import json
@@ -17,7 +18,7 @@ TARGETS = {
     "driver": Path("/Library/Audio/Plug-Ins/HAL/LoopZAudio.driver"),
     "routingDriver": Path("/Library/Audio/Plug-Ins/HAL/LoopZRoutingAudio.driver"),
     "routingDaemon": Path(f"/Library/LaunchDaemons/{loopz_id.LAUNCHD_PLISTS_ROUTING_DAEMON}"),
-    "legacyDaemon": Path(f"/Library/LaunchDaemons/{loopz_id.LAUNCHD_PLISTS_LEGACY_BRIDGE}"),
+    "legacyDaemon": Path(f"/Library/LaunchDaemons/{loopz_id.LEGACY_BRIDGE_PLIST}"),
 }
 for _name in (
     "loopz-routing-broker",
@@ -49,7 +50,7 @@ def digest(plan):
 def require_idle(catalog):
     for key in DEFAULTS:
         uid = catalog.get(key)
-        if not isinstance(uid, str) or uid.startswith(loopz_id.PREFIX_PREFIX):
+        if not isinstance(uid, str) or is_loopz_bundle_id(uid):
             raise RuntimeError("Choose non-LoopZ audio defaults before removal")
     for key in ("routingDevices", "routingBlockingRoutes", "loopzBlockingRoutes"):
         if catalog.get(key) != []:

@@ -17,10 +17,9 @@ void serveAudioMaintenance() {
     auto work = dispatch_queue_create(LOOPZ_ID_SETUP_WORK, DISPATCH_QUEUE_SERIAL);
     auto listener = xpc_connection_create_mach_service(LOOPZ_ID_MACH_SERVICES_SETUP, queue,
                                                        XPC_CONNECTION_MACH_SERVICE_LISTENER);
-    const char* requirement =
-        "anchor apple generic and identifier \"" LOOPZ_ID_BUNDLES_EDITOR "\" and "
-        "certificate leaf[subject.OU] = \"" LOOPZ_ID_TEAM_ID "\" and "
-        "certificate leaf[field.1.2.840.113635.100.6.1.13] exists";
+    const char* requirement = "anchor apple generic and " LOOPZ_ID_PIN_BUNDLES_EDITOR " and "
+                              "certificate leaf[subject.OU] = \"" LOOPZ_ID_TEAM_ID "\" and "
+                              "certificate leaf[field.1.2.840.113635.100.6.1.13] exists";
     if (!listener)
         throw std::runtime_error("Audio maintenance could not verify its app identity.");
     const auto busy = std::make_shared<std::atomic<bool>>(false);

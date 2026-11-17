@@ -21,9 +21,7 @@ with tempfile.TemporaryDirectory(prefix="loopz-desktop-seal-") as temporary:
     executable = app / "Contents/MacOS/LoopZ"
     helper = app / "Contents/MacOS/LoopZLogin"
     definition = plistlib.loads(
-        (
-            app / f"Contents/Library/LaunchAgents/{fixture_ids.LEGACY_PREFIX_PREFIX}login.plist"
-        ).read_bytes()
+        (app / f"Contents/Library/LaunchAgents/{fixture_ids.LAUNCHD_PLISTS_LOGIN}").read_bytes()
     )
     assert definition["BundleProgram"] == "Contents/MacOS/LoopZLogin"
     assert definition["RunAtLoad"] is True and definition["KeepAlive"] is False

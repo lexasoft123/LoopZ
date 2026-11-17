@@ -1,4 +1,4 @@
-#include "include/loopz/macos/identities.hpp"
+#include "include/loopz/macos/identity_recognition.hpp"
 #include <loopz/macos/capture_sources.hpp>
 #include <loopz/macos/capture.hpp>
 #include <loopz/macos/application_routes.hpp>
@@ -26,7 +26,7 @@ void silence(RoutingOutput output, uint32_t frames) noexcept {
             std::fill_n(plane, std::min(frames, output.capacityFrames), 0);
 }
 bool ownedUID(const std::string& uid) {
-    return uid == kDeviceUID || uid.starts_with(LOOPZ_ID_CORE_AUDIO_DEVICE_UID_PREFIX);
+    return loopz_identity::isLoopZDeviceUid(uid);
 }
 AudioObjectPropertyAddress
 property(AudioObjectPropertySelector selector,
@@ -556,7 +556,7 @@ SourceRegistry::Factory captureSourceFactory(CaptureSourceOptions options) {
             selector.find('\0') != std::string::npos || !channels || channels > 64)
             throw std::invalid_argument("Invalid capture source identity or channel count");
         if (kind == SourceKind::Application) {
-            if (channels != 2 || selector == LOOPZ_ID_BUNDLES_ENGINE)
+            if (channels != 2 || loopz_identity::isEngineBundleId(selector))
                 throw std::invalid_argument("Invalid or recursive application capture");
             return std::make_shared<ApplicationSource>(selector, options);
         }

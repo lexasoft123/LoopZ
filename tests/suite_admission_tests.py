@@ -121,7 +121,7 @@ class AdmissionTests(unittest.TestCase):
             ),
             (
                 lambda: self.host.launchd.jobs.add(
-                    f"gui/501/{fixture_ids.LEGACY_PREFIX_PREFIX}session"
+                    f"gui/501/{fixture_ids.LAUNCHD_LABELS_USER_SESSION}"
                 ),
                 lambda: self.host.launchd.jobs.clear(),
             ),

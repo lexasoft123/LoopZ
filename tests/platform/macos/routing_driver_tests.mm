@@ -2347,8 +2347,8 @@ int main(int argc, char** argv) {
         assert((*driver)->GetPropertyData(driver, kAudioObjectPlugInObject, 0, &bundleAddress, 0,
                                           nullptr, sizeof(bundle), &bytes, &bundle) == noErr);
         assert(bytes == sizeof(bundle) && bundle);
-        assert(CFEqual(bundle, legacySlot ? CFSTR("com.lexasoft.loopz.driver")
-                                          : CFSTR("com.lexasoft.loopz.driver.routing")));
+        assert(CFEqual(bundle, legacySlot ? CFSTR(LOOPZ_ID_BUNDLES_DRIVER_COMBINED)
+                                          : CFSTR(LOOPZ_ID_BUNDLES_DRIVER_ROUTING)));
         CFRelease(bundle);
         assert(devices().empty());
         publicationAndIO();

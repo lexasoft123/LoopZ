@@ -1,3 +1,4 @@
+#include "../../native/platform/macos/include/loopz/macos/identities.hpp"
 #include "../../native/platform/macos/desktop/desktop.hpp"
 #include "webkit_page_visibility.hpp"
 
@@ -69,9 +70,16 @@ static bool printJSON(NSDictionary* value) {
 int main(int argc, const char* argv[]) {
     @autoreleasepool {
         NSString* identifier = NSBundle.mainBundle.bundleIdentifier;
+        // Either identity generation's fixture prefix (generated; never hand-written).
         NSRegularExpression* pattern = [NSRegularExpression
             regularExpressionWithPattern:
-                @"^com\\.lexasoft\\.loopz\\.fixture\\.preferences\\.[a-f0-9]{32}$"
+                [NSString
+                    stringWithFormat:
+                        @"^(?:%@|%@)[a-f0-9]{32}$",
+                        [NSRegularExpression
+                            escapedPatternForString:@LOOPZ_ID_TARGET_FIXTURE_PREFERENCES_PREFIX],
+                        [NSRegularExpression
+                            escapedPatternForString:@LOOPZ_ID_LEGACY_FIXTURE_PREFERENCES_PREFIX]]
                                  options:0
                                    error:nil];
         if (!identifier || ![pattern numberOfMatchesInString:identifier

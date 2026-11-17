@@ -1,4 +1,4 @@
-#include "../../native/platform/macos/include/loopz/macos/identities.hpp"
+#include "../../native/platform/macos/include/loopz/macos/identity_recognition.hpp"
 #include <loopz/macos/device_inventory.hpp>
 #include <loopz/macos/driver_protocol.hpp>
 #include <cassert>
@@ -106,8 +106,7 @@ int main(int argc, char** argv) {
             assert([actual[@"devicesFresh"] boolValue]);
             size_t expected = 0;
             for (const auto& device : reference.devices) {
-                if (device.uid == loopz::kDeviceUID ||
-                    device.uid.starts_with("" LOOPZ_ID_LEGACY_PREFIX_PREFIX "device.") ||
+                if (loopz_identity::isLoopZDeviceUid(device.uid) ||
                     (!device.inputChannels && !device.outputChannels))
                     continue;
                 ++expected;

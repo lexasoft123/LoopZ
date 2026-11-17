@@ -1,4 +1,4 @@
-#include "../include/loopz/macos/identities.hpp"
+#include "../include/loopz/macos/identity_recognition.hpp"
 #include "engine_location.hpp"
 #include "engine_migration.hpp"
 #include <sys/xattr.h>
@@ -62,10 +62,10 @@ NSString* text(const fs::path& path) {
 }
 NSString* pin(NSString* identifier) {
     return
-        [NSString stringWithFormat:@"anchor apple generic and identifier \"%@\" and "
+        [NSString stringWithFormat:@"anchor apple generic and %@ and "
                                    @"certificate leaf[subject.OU] = \"" LOOPZ_ID_TEAM_ID "\" and "
                                    @"certificate leaf[field.1.2.840.113635.100.6.1.13] exists",
-                                   identifier];
+                                   @(loopz_identity::pinClause(identifier.UTF8String).c_str())];
 }
 void verify(const fs::path& path, NSString* identifier, bool apple = false) {
     if (fixture) {
@@ -592,10 +592,11 @@ void requireIdle(NSDictionary* catalog, NSSet* savedDevices = nil) {
                 "Quit apps using LoopZ as an audio device, then try again. Your saved mix is "
                 "preserved.");
     for (NSString* key in @[ @"defaultInput", @"defaultOutput", @"defaultSystemOutput" ])
-        require([catalog[key] isKindOfClass:NSString.class] &&
-                    (![catalog[key] hasPrefix:@LOOPZ_ID_PREFIX_PREFIX] ||
-                     [savedDevices containsObject:catalog[key]]),
-                "Choose a physical system audio device before updating LoopZ audio.");
+        require(
+            [catalog[key] isKindOfClass:NSString.class] &&
+                (!loopz_identity::isLoopZBundleId(catalog[key]) ||
+                 [savedDevices containsObject:loopz_identity::canonicalDeviceUid(catalog[key])]),
+            "Choose a physical system audio device before updating LoopZ audio.");
     require([catalog[@"routingDevices"] isKindOfClass:NSArray.class],
             "The audio device catalog could not be checked.");
     for (NSDictionary* device in catalog[@"routingDevices"])
@@ -709,7 +710,7 @@ void restoreAudioDefaults(NSDictionary* before, AudioCatalog& catalog, bool phys
                  {@"defaultOutput", kAudioHardwarePropertyDefaultOutputDevice},
                  {@"defaultSystemOutput", kAudioHardwarePropertyDefaultSystemOutputDevice}}};
             for (const auto& [key, selector] : selections) {
-                if (physicalOnly && [before[key] hasPrefix:@LOOPZ_ID_CORE_AUDIO_DEVICE_UID_PREFIX])
+                if (physicalOnly && loopz_identity::hasLoopZDevicePrefix(before[key]))
                     continue;
                 if ([after[key] isEqual:before[key]])
                     continue;
@@ -734,7 +735,7 @@ void restoreAudioDefaults(NSDictionary* before, AudioCatalog& catalog, bool phys
             after = catalog.read();
             for (const auto& [key, selector] : selections) {
                 (void)selector;
-                if (physicalOnly && [before[key] hasPrefix:@LOOPZ_ID_CORE_AUDIO_DEVICE_UID_PREFIX])
+                if (physicalOnly && loopz_identity::hasLoopZDevicePrefix(before[key]))
                     continue;
                 require([after[key] isEqual:before[key]],
                         "The original audio selection is still reconnecting.");

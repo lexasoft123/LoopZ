@@ -17,9 +17,13 @@ import { persistenceScenario } from "../tests/webkit-persistence-scenarios.mjs";
 
 assert.equal(process.platform, "darwin");
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-const identities = JSON.parse(
+const identitySource = JSON.parse(
     await readFile(join(root, "identity/loopz-identities.json"), "utf8"),
 );
+// Same selector as the generated bindings: current by default, target for flip-proof runs.
+const identitySet =
+    process.env.LOOPZ_IDENTITY_SET === "target" ? "target" : "current";
+const identities = identitySource[identitySet];
 const output = resolve(
     process.argv[2] || `${root}/artifacts/webkit-persistence`,
 );
@@ -96,6 +100,8 @@ try {
     await run("/usr/bin/clang++", [
         "-std=c++20",
         "-fobjc-arc",
+        // The fixture is compiled with the same identity set that names its bundles.
+        ...(identitySet === "target" ? ["-DLOOPZ_IDENTITY_SET_TARGET=1"] : []),
         "-I",
         `${root}/native/include`,
         "-I",

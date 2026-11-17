@@ -19,7 +19,7 @@ from check_device_lifecycle import public_endpoints, same_intent
 class LifecycleExpectations(unittest.TestCase):
     def setUp(self):
         self.device = definition(2)
-        self.uid = f"{fixture_ids.LEGACY_PREFIX_PREFIX}device." + self.device["id"]
+        self.uid = fixture_ids.CORE_AUDIO_DEVICE_UID_PREFIX + self.device["id"]
 
     def endpoint(self, device):
         return public_endpoints({"devices": [device]})

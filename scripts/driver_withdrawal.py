@@ -1,6 +1,7 @@
 """Withdraw published devices without editing the user's saved routing intent."""
 
 import loopz_identities as loopz_id
+from loopz_recognition import is_loopz_bundle_id
 
 import json
 from pathlib import Path
@@ -20,7 +21,7 @@ def withdraw_devices(session):
             raise RuntimeError("A client is still using LoopZ; devices were not withdrawn")
     for key in ("defaultInput", "defaultOutput", "defaultSystemOutput"):
         uid = catalog.get(key)
-        if not isinstance(uid, str) or uid.startswith(loopz_id.PREFIX_PREFIX):
+        if not isinstance(uid, str) or is_loopz_bundle_id(uid):
             raise RuntimeError("LoopZ must not be a default device during replacement")
     if not catalog.get("routingDevices"):
         return

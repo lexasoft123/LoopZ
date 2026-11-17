@@ -1,6 +1,7 @@
 """Verified paired-app/existing-routing-driver update; no broker or login changes."""
 
 import loopz_identities as loopz_id
+from loopz_recognition import is_loopz_device_uid
 
 import hashlib
 import json
@@ -16,7 +17,7 @@ import driver_host
 from desktop_install import NAMES, TARGETS, bounded_files, verify_package
 from install_desktop import DesktopHost, protected_file
 from install_transaction import blocked_signals, files
-from prepare_routing_install import SERVICE, stable_requirement
+from prepare_routing_install import SERVICE, peer_requirement, stable_requirement
 from routing_install import TEAM
 
 DRIVER_NAME = "LoopZAudio.driver"
@@ -27,11 +28,18 @@ UPDATE_TARGETS = {**TARGETS, DRIVER_NAME: DRIVER}
 DRIVER_REQUIREMENT = stable_requirement(loopz_id.BUNDLES_DRIVER_COMBINED, TEAM)
 BROKER_PIN = {
     "protocol": 2,
-    "brokerRequirement": stable_requirement(loopz_id.BUNDLES_ROUTING_BROKER, TEAM),
+    "brokerRequirement": peer_requirement(loopz_id.BUNDLES_ROUTING_BROKER, TEAM),
 }
+# The exact com-only policy that P1/pre-P2 installers wrote; an installed driver may carry it.
+P1_BROKER_PIN = {"protocol": 2, "brokerRequirement": loopz_id.P1_BROKER_REQUIREMENT}
 
 
-def verify_driver(path, verify_code):
+def broker_pin_matches(value, installed):
+    """Fresh output must carry the dual pin; an installed driver may carry the frozen P1 pin."""
+    return value == BROKER_PIN or (installed and value == P1_BROKER_PIN)
+
+
+def verify_driver(path, verify_code, installed=False):
     bounded_files(path)
     verify_code(path, loopz_id.BUNDLES_DRIVER_COMBINED, DRIVER_REQUIREMENT, False)
     info = plistlib.loads((path / "Contents/Info.plist").read_bytes())
@@ -46,7 +54,8 @@ def verify_driver(path, verify_code):
     }
     if any(info.get(key) != value for key, value in expected.items()):
         raise ValueError("Driver update must preserve the installed routing slot identity")
-    if json.loads((path / "Contents/Resources/routing-service.json").read_text()) != BROKER_PIN:
+    pin = json.loads((path / "Contents/Resources/routing-service.json").read_text())
+    if not broker_pin_matches(pin, installed):
         raise ValueError("Driver update must retain the fixed routing broker trust pin")
 
 
@@ -100,11 +109,7 @@ class DriverUpdateHost(DesktopHost):
         super().require_idle(snapshot)
         for field in ("defaultInput", "defaultOutput", "defaultSystemOutput"):
             uid = snapshot.get(field)
-            if (
-                not isinstance(uid, str)
-                or uid.startswith(loopz_id.CORE_AUDIO_DEVICE_UID_PREFIX)
-                or uid == loopz_id.CORE_AUDIO_LEGACY_DEVICE_UID
-            ):
+            if not isinstance(uid, str) or is_loopz_device_uid(uid):
                 raise RuntimeError("LoopZ must not be a default device during driver replacement")
         for field in ("routingDevices", "routingBlockingRoutes", "loopzBlockingRoutes"):
             if field not in snapshot or snapshot[field]:
@@ -135,7 +140,7 @@ class DriverUpdateHost(DesktopHost):
                 or info.st_mode & 0o022
             ):
                 raise RuntimeError("Installed driver files must be protected and root-owned")
-        verify_driver(DRIVER, verify_code)
+        verify_driver(DRIVER, verify_code, installed=True)
 
     def validate_apps(self):
         result = super().validate_apps()

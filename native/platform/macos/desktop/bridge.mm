@@ -1,4 +1,4 @@
-#include "../include/loopz/macos/identities.hpp"
+#include "../include/loopz/macos/identity_recognition.hpp"
 #include "desktop.hpp"
 #include "release_updates.hpp"
 #include "audio_maintenance_service.hpp"
@@ -24,7 +24,7 @@ NSString* text(const std::string& value) {
                ?: @"Unavailable";
 }
 bool ownApp(NSString* identifier) {
-    return [identifier hasPrefix:@LOOPZ_ID_PREFIX_PREFIX];
+    return loopz_identity::isLoopZBundleId(identifier);
 }
 id parsed(const std::string& json) {
     id value = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json.data()

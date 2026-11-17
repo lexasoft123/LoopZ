@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#include <loopz/macos/identity_recognition.hpp>
 #include <loopz/macos/bridge.hpp>
 #include "connections.hpp"
 #include "routing_main.hpp"
@@ -159,7 +160,7 @@ int main(int argc, char** argv) {
         std::signal(SIGTERM, stop);
         std::signal(SIGUSR1, requestCheckpoint);
         if (options.contains("--monitor-muted") &&
-            options["--monitor-muted"] == loopz::kDeviceUID) {
+            loopz_identity::isSingleDeviceUid(options["--monitor-muted"])) {
             std::fprintf(stderr, "Monitoring to LoopZ would create a routing cycle\n");
             return 2;
         }

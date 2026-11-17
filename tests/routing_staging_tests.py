@@ -50,9 +50,7 @@ class RoutingStagingTests(unittest.TestCase):
             pin = json.loads((path / "Contents/Resources/routing-service.json").read_text())
             self.assertEqual(
                 pin["brokerRequirement"],
-                staging.stable_requirement(
-                    staging.COMPONENTS["loopz-routing-broker"], "TESTTEAM01"
-                ),
+                staging.peer_requirement(staging.COMPONENTS["loopz-routing-broker"], "TESTTEAM01"),
             )
         self.signed.append(path.name)
         return {
@@ -96,14 +94,17 @@ class RoutingStagingTests(unittest.TestCase):
             ).read_bytes(),
         )
         daemon = plistlib.loads(
-            (self.output / f"{fixture_ids.LEGACY_PREFIX_PREFIX}routing.plist").read_bytes()
+            (self.output / f"{fixture_ids.LAUNCHD_PLISTS_ROUTING_DAEMON}").read_bytes()
         )
         agent = plistlib.loads(
-            (self.output / f"{fixture_ids.LEGACY_PREFIX_PREFIX}engine.plist").read_bytes()
+            (self.output / f"{fixture_ids.LAUNCHD_PLISTS_ENGINE_LEGACY_AGENT}").read_bytes()
         )
         self.assertEqual(daemon["MachServices"], {staging.SERVICE: True})
+        # The broker pins the Engine under either identity generation; the signed package itself
+        # is still verified with the exact active requirement.
         self.assertEqual(
-            daemon["ProgramArguments"][-1], result["signatures"]["LoopZ Engine.app"]["requirement"]
+            daemon["ProgramArguments"][-1],
+            staging.peer_requirement(staging.COMPONENTS["LoopZ Engine.app"], "TESTTEAM01"),
         )
         self.assertEqual(agent["ProgramArguments"][-2:], ["--routing-document", str(self.document)])
         self.assertTrue(agent["KeepAlive"])

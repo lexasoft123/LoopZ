@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Opt-in real Engine crash recovery using a temporary capture-free graph."""
 import loopz_identities as loopz_id
+from loopz_recognition import pin_clause
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -20,7 +21,7 @@ from routing_probe import ContinuousProbe, continuous_results
 ROOT = Path(__file__).resolve().parents[1]
 CHECKER = "/Library/Application Support/LoopZ/loopz-routing-install-check"
 PIN = (
-    f'identifier "{loopz_id.BUNDLES_ENGINE}" and anchor apple generic '
+    f"{pin_clause(loopz_id.BUNDLES_ENGINE)} and anchor apple generic "
     "and certificate 1[field.1.2.840.113635.100.6.2.6] exists "
     "and certificate leaf[field.1.2.840.113635.100.6.1.13] exists "
     f'and certificate leaf[subject.OU] = "{loopz_id.TEAM_ID}"'

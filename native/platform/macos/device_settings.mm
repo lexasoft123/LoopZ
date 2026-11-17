@@ -1,4 +1,4 @@
-#include "include/loopz/macos/identities.hpp"
+#include "include/loopz/macos/identity_recognition.hpp"
 #include <loopz/macos/device_settings.hpp>
 #include <loopz/macos/device_inventory.hpp>
 #include <loopz/macos/driver_protocol.hpp>
@@ -19,8 +19,8 @@ struct UnsupportedSettings : std::runtime_error {
 };
 void validate(const std::string& uid, uint32_t frames) {
     if (uid.empty() || uid.size() > 4096 || uid.find('\0') != std::string::npos ||
-        uid == kDeviceUID || uid.starts_with(LOOPZ_ID_CORE_AUDIO_DEVICE_UID_PREFIX) || !frames ||
-        frames > 4096 || (frames & (frames - 1)))
+        loopz_identity::isLoopZDeviceUid(uid) || !frames || frames > 4096 ||
+        (frames & (frames - 1)))
         throw std::invalid_argument("Invalid saved device buffer");
 }
 id parsed(std::string_view bytes) {
@@ -120,8 +120,7 @@ struct DeviceSettings::Impl {
         Preferences result;
         for (const auto& [selector, input] : routingSelectors) {
             const auto uid = resolve(selector, input);
-            if (!uid.empty() && uid != kDeviceUID &&
-                !uid.starts_with(LOOPZ_ID_CORE_AUDIO_DEVICE_UID_PREFIX))
+            if (!uid.empty() && !loopz_identity::isLoopZDeviceUid(uid))
                 result[uid] = routingFrames;
         }
         return result;
@@ -307,8 +306,7 @@ std::string DeviceSettings::snapshot(uint64_t now) {
     std::set<std::string> seen;
     for (const auto& [selector, input] : self.routingSelectors) {
         const auto uid = self.resolve(selector, input);
-        if (uid.empty() || uid == kDeviceUID ||
-            uid.starts_with(LOOPZ_ID_CORE_AUDIO_DEVICE_UID_PREFIX) || !seen.insert(uid).second)
+        if (uid.empty() || loopz_identity::isLoopZDeviceUid(uid) || !seen.insert(uid).second)
             continue;
         [targets addObject:@(uid.c_str())];
     }
@@ -347,8 +345,7 @@ std::string DeviceSettings::apply(std::string_view json) {
             targets.insert(self.resolve(selector, input));
         for (NSDictionary* device in self.latest[@"devices"]) {
             const std::string uid = [device[@"uid"] UTF8String];
-            if (targets.contains(uid) && uid != kDeviceUID &&
-                !uid.starts_with(LOOPZ_ID_CORE_AUDIO_DEVICE_UID_PREFIX))
+            if (targets.contains(uid) && !loopz_identity::isLoopZDeviceUid(uid))
                 self.inventory.validateBufferFrames(uid, [device[@"bufferFrames"] unsignedIntValue],
                                                     request.frames);
         }

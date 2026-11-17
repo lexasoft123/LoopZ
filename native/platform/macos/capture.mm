@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#include <loopz/macos/identity_recognition.hpp>
 #import <AppKit/AppKit.h>
 #import <CoreAudio/CoreAudio.h>
 #import <CoreAudio/AudioHardwareTapping.h>
@@ -853,7 +854,7 @@ bool Capture::startMicrophone(const std::string& uid, std::string& error) {
     // Explicitly reject our own virtual input as a capture source.
     CFStringRef actualUID = nullptr;
     const bool selfCapture = get(device, kAudioDevicePropertyDeviceUID, actualUID) && actualUID &&
-                             [(__bridge NSString*)actualUID isEqualToString:@(kDeviceUID)];
+                             loopz_identity::isSingleDeviceUid((__bridge NSString*)actualUID);
     if (actualUID)
         CFRelease(actualUID);
     if (selfCapture) {

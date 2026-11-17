@@ -423,7 +423,7 @@ class RecoveryLifetimeTests(unittest.TestCase):
             value["ProgramArguments"][:5], ["/usr/bin/python3", "-B", "-E", "-s", "-S"]
         )
         self.assertFalse(self.host.expected_login["enabled"])
-        self.assertNotIn(f"{fixture_ids.LEGACY_PREFIX_PREFIX}session", value["Label"])
+        self.assertNotIn(f"{fixture_ids.LAUNCHD_LABELS_USER_SESSION}", value["Label"])
 
 
 class FrozenToolsTests(unittest.TestCase):

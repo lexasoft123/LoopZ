@@ -1,4 +1,4 @@
-#include "include/loopz/macos/identities.hpp"
+#include "include/loopz/macos/identity_recognition.hpp"
 #include <loopz/macos/application_ownership.hpp>
 #import <AppKit/AppKit.h>
 #include <libproc.h>
@@ -103,7 +103,7 @@ std::optional<AudioProcessAttribution> ApplicationOwnership::inspect(uint64_t ob
                                                                      std::string application) {
     // Expanding a selected parent's cohort must not pull LoopZ's renderer
     // into its own tap, including another Engine process of the same identity.
-    if (pid == getpid() || application == LOOPZ_ID_BUNDLES_ENGINE)
+    if (pid == getpid() || loopz_identity::isEngineBundleId(application))
         return std::nullopt;
     const auto value = impl_->observe(pid);
     if (!value)

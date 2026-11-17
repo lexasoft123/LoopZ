@@ -151,10 +151,9 @@ NSDictionary* requestAudioMaintenance(NSString* action) {
                                                          XPC_CONNECTION_MACH_SERVICE_PRIVILEGED);
     if (!connection)
         return @{@"ok" : @NO, @"detail" : @"The audio maintenance service could not be opened."};
-    const char* requirement =
-        "anchor apple generic and identifier \"" LOOPZ_ID_BUNDLES_SETUP_HELPER "\" and "
-        "certificate leaf[subject.OU] = \"" LOOPZ_ID_TEAM_ID "\" and "
-        "certificate leaf[field.1.2.840.113635.100.6.1.13] exists";
+    const char* requirement = "anchor apple generic and " LOOPZ_ID_PIN_BUNDLES_SETUP_HELPER " and "
+                              "certificate leaf[subject.OU] = \"" LOOPZ_ID_TEAM_ID "\" and "
+                              "certificate leaf[field.1.2.840.113635.100.6.1.13] exists";
     if (xpc_connection_set_peer_code_signing_requirement(connection, requirement)) {
         xpc_connection_cancel(connection);
         return @{

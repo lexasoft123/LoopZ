@@ -202,6 +202,34 @@ class RemovalFileTests(RemovalFixture, unittest.TestCase):
         self.transaction.close()
         self.assertEqual(saved.read_bytes(), b"original broker")
 
+    def test_installed_routing_pin_accepts_fresh_and_exact_p1_policy_only(self):
+        old = {
+            "protocol": 2,
+            "brokerRequirement": 'anchor apple generic and identifier "com.lexasoft.loopz.routing.broker" '
+            'and certificate leaf[subject.OU] = "USJ7H3X44X" and '
+            "certificate leaf[field.1.2.840.113635.100.6.1.13] exists",
+        }
+        fresh = {
+            "protocol": 2,
+            "brokerRequirement": uninstall_host.peer_requirement(
+                fixture_ids.BUNDLES_ROUTING_BROKER, fixture_ids.TEAM_ID
+            ),
+        }
+        self.assertTrue(uninstall_host.installed_pin_valid(old))
+        self.assertTrue(uninstall_host.installed_pin_valid(fresh))
+        for tampered in (
+            {**old, "brokerRequirement": old["brokerRequirement"].replace("broker", "daemon")},
+            {
+                **old,
+                "brokerRequirement": old["brokerRequirement"].replace("USJ7H3X44X", "AAAAAAAAAA"),
+            },
+            {**old, "protocol": 1},
+            {**old, "extra": True},
+            {"protocol": 2, "brokerRequirement": "anchor apple"},
+            {},
+        ):
+            self.assertFalse(uninstall_host.installed_pin_valid(tampered), tampered)
+
     def test_nonoverlapping_absolute_paths_required(self):
         for targets in (
             {},

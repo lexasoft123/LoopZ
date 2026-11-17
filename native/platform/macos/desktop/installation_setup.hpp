@@ -44,5 +44,7 @@ InstallationProbe makeProductionInstallationProbe(ProductionInstallationPaths pa
                                                   InstallationDaemonCheck daemon,
                                                   InstallationDigest digest);
 InstallationProbe productionInstallationProbe();
+// Pure policy check of a parsed routing-daemon job: the fresh policy or the exact P1 com-only one.
+bool routingDaemonDefinitionValid(id value);
 NSDictionary* installationJSON(const InstallationSnapshot& snapshot);
 } // namespace loopz::macos

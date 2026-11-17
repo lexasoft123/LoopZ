@@ -36,7 +36,7 @@ PRESERVED = {
     "legacyBroker": SUPPORT / "loopz-broker",
     "legacyProbe": SUPPORT / "loopz-probe",
     "legacyChecker": SUPPORT / "loopz-install-check",
-    "legacyDaemon": Path(f"/Library/LaunchDaemons/{loopz_id.LAUNCHD_PLISTS_LEGACY_BRIDGE}"),
+    "legacyDaemon": Path(f"/Library/LaunchDaemons/{loopz_id.LEGACY_BRIDGE_PLIST}"),
     "routingProbe": SUPPORT / "routing/loopz-probe",
     "routingAgent": SUPPORT / f"routing/{loopz_id.LAUNCHD_PLISTS_ENGINE_LEGACY_AGENT}",
     "desktopReceipt": SUPPORT / "desktop-install-result.json",

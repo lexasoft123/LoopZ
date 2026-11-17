@@ -288,9 +288,9 @@ struct MaintenanceFixture : Fixture {
         fs::create_directories(root / "Users");
         for (const auto* name :
              {"loopz-routing-broker", "loopz-config", "loopz-routing-install-check",
-              "routing-service.json", "" LOOPZ_ID_LEGACY_PREFIX_PREFIX "routing.plist"}) {
+              "routing-service.json", LOOPZ_ID_LAUNCHD_PLISTS_ROUTING_DAEMON}) {
             put(payload / name, "new-component");
-            put(name == std::string("" LOOPZ_ID_LEGACY_PREFIX_PREFIX "routing.plist")
+            put(name == std::string(LOOPZ_ID_LAUNCHD_PLISTS_ROUTING_DAEMON)
                     ? root / "LaunchDaemons" / name
                     : support / name,
                 "old-component");

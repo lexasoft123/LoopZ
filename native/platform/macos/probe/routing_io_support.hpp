@@ -1,4 +1,4 @@
-#include "../include/loopz/macos/identities.hpp"
+#include "../include/loopz/macos/identity_recognition.hpp"
 #pragma once
 
 #include <loopz/probe_signal.hpp>
@@ -8,7 +8,7 @@
 
 namespace loopz::macos::diagnostic {
 inline AudioObjectID requireRoutingDevice(const std::string& uid) {
-    if (!uid.starts_with(LOOPZ_ID_CORE_AUDIO_DEVICE_UID_PREFIX))
+    if (!loopz_identity::hasLoopZDevicePrefix(uid))
         throw std::invalid_argument("IO checks require a LoopZ routing device");
     CFStringRef text = (__bridge CFStringRef) @(uid.c_str());
     AudioObjectID device = 0;
@@ -25,7 +25,7 @@ inline AudioObjectID requireRoutingDevice(const std::string& uid) {
     address.mSelector = kAudioDevicePropertyModelUID;
     if (AudioObjectGetPropertyData(device, &address, 0, nullptr, &bytes, &model) || !model)
         throw std::invalid_argument("The routing device identity could not be verified");
-    const bool matched = CFEqual(model, CFSTR(LOOPZ_ID_CORE_AUDIO_MODEL_UID));
+    const bool matched = loopz_identity::isLoopZModelUid(model);
     CFRelease(model);
     UInt32 transport = 0;
     bytes = sizeof(transport);

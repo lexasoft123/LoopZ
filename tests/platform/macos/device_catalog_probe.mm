@@ -1,4 +1,4 @@
-#include "../../../native/platform/macos/include/loopz/macos/identities.hpp"
+#include "../../../native/platform/macos/include/loopz/macos/identity_recognition.hpp"
 #include "../../../native/platform/macos/probe/routing_io_support.hpp"
 #include <set>
 
@@ -82,8 +82,8 @@ int main(int argc, char** argv) {
             std::set<std::string> uids;
             for (int index = 1; index < argc; ++index) {
                 const std::string uid = argv[index];
-                if (!uid.starts_with("" LOOPZ_ID_LEGACY_PREFIX_PREFIX "device.") ||
-                    uid.size() > 128 || !uids.insert(uid).second)
+                if (!loopz_identity::hasLoopZDevicePrefix(uid) || uid.size() > 128 ||
+                    !uids.insert(uid).second)
                     throw std::invalid_argument("Only distinct LoopZ routing UIDs are accepted");
             }
             NSMutableArray* devices = [NSMutableArray array];

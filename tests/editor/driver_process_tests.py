@@ -5,6 +5,7 @@ from pathlib import Path as _FixturePath
 
 _fixture_sys.path.insert(0, str(_FixturePath(__file__).resolve().parents[2] / "scripts"))
 import loopz_identities as fixture_ids
+from loopz_recognition import id_prefix_pattern as fixture_prefix_pattern
 
 import json
 import os
@@ -54,7 +55,7 @@ def private_policy(root):
     if root.is_symlink() or info.st_uid != os.geteuid() or info.st_mode & 0o077:
         raise RuntimeError("Unprotected private driver workspace")
     label = plistlib.loads((root / "driver-host.plist").read_bytes())["Label"]
-    if not re.fullmatch(r"com\.lexasoft\.loopz\.test\.driver-process\.[a-f0-9]{32}", label):
+    if not re.fullmatch(fixture_prefix_pattern() + r"test\.driver-process\.[a-f0-9]{32}", label):
         raise RuntimeError("A non-fixture job cannot be controlled by this test")
     policy = BrokerPolicy(
         program=root / "driver-host",

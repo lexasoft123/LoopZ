@@ -1,4 +1,4 @@
-#include "../include/loopz/macos/identities.hpp"
+#include "../include/loopz/macos/identity_recognition.hpp"
 #include "engine_location.hpp"
 #include "engine_migration.hpp"
 #include <pwd.h>
@@ -19,8 +19,8 @@ NSString* text(const std::string& value) {
                ?: @"";
 }
 std::string requirement(const std::string& identifier) {
-    return "anchor apple generic and identifier \"" + identifier +
-           "\" and certificate leaf[subject.OU] = \"" LOOPZ_ID_TEAM_ID "\" and "
+    return "anchor apple generic and " + loopz_identity::pinClause(identifier) +
+           " and certificate leaf[subject.OU] = \"" LOOPZ_ID_TEAM_ID "\" and "
            "certificate leaf[field.1.2.840.113635.100.6.1.13] exists";
 }
 bool protectedEntry(const fs::path& path) {
@@ -76,16 +76,19 @@ NSData* codeDigest(const fs::path& path) {
     id hash = values[(__bridge NSString*)kSecCodeInfoUnique];
     return [hash isKindOfClass:NSData.class] ? hash : nil;
 }
+bool daemonValue(id value);
 bool daemonDefinition(const fs::path& path) {
     if (!protectedTree(path) || fs::file_size(path) > 65536)
         return false;
     NSData* data = [NSData dataWithContentsOfURL:[NSURL fileURLWithPath:text(path.string())]];
     if (!data)
         return false;
-    id value = [NSPropertyListSerialization propertyListWithData:data
-                                                         options:NSPropertyListImmutable
-                                                          format:nil
-                                                           error:nil];
+    return daemonValue([NSPropertyListSerialization propertyListWithData:data
+                                                                 options:NSPropertyListImmutable
+                                                                  format:nil
+                                                                   error:nil]);
+}
+bool daemonValue(id value) {
     NSDictionary* expected = @{
         @"AssociatedBundleIdentifiers" : @[ @LOOPZ_ID_BUNDLES_EDITOR ],
         @"Label" : @LOOPZ_ID_LAUNCHD_LABELS_ROUTING_DAEMON,
@@ -99,10 +102,24 @@ bool daemonDefinition(const fs::path& path) {
         @"ProcessType" : @"Background",
         @"ThrottleInterval" : @3
     };
-    NSMutableDictionary* legacy = [expected mutableCopy];
-    [legacy removeObjectForKey:@"AssociatedBundleIdentifiers"];
-    return [value isKindOfClass:NSDictionary.class] &&
-           ([value isEqual:expected] || [value isEqual:legacy]);
+    if (![value isKindOfClass:NSDictionary.class])
+        return false;
+    // Fresh policy first; also the exact com-only Engine requirement that P1/pre-P2 installers
+    // wrote (an installed daemon of exactly that form stays valid), each with or without the
+    // associated-bundle key that older installers omitted.
+    for (NSString* pin in
+         @[ text(requirement(engineBundleIdentifier)), @LOOPZ_ID_P1_ENGINE_REQUIREMENT ]) {
+        NSMutableDictionary* candidate = [expected mutableCopy];
+        candidate[@"ProgramArguments"] = @[
+            @"/Library/Application Support/LoopZ/loopz-routing-broker", @"--engine-requirement", pin
+        ];
+        if ([value isEqual:candidate])
+            return true;
+        [candidate removeObjectForKey:@"AssociatedBundleIdentifiers"];
+        if ([value isEqual:candidate])
+            return true;
+    }
+    return false;
 }
 InstallationComponent entry(const fs::path& path, bool directory, const char* missing,
                             const char* invalid) {
@@ -144,8 +161,10 @@ bool legacyOnlyDriver(const fs::path& bundle) {
                                                                  error:nil]
                    : nil;
     return [info isKindOfClass:NSDictionary.class] &&
-           [info[@"AudioServerPlugIn_MachServices"]
-               isEqual:@[ @LOOPZ_ID_MACH_SERVICES_LEGACY_AUDIO_SERVER_PLUGIN ]];
+           ([info[@"AudioServerPlugIn_MachServices"]
+                isEqual:@[ @LOOPZ_ID_TARGET_MACH_SERVICES_LEGACY_AUDIO_SERVER_PLUGIN ]] ||
+            // A driver of either generation names its own legacy-slot service.
+            [info[@"AudioServerPlugIn_MachServices"] isEqual:@[ @LOOPZ_ID_LEGACY_BRIDGE ]]);
 }
 NSString* stateName(InstallationState state) {
     switch (state) {
@@ -163,6 +182,9 @@ NSString* stateName(InstallationState state) {
     return @"unknown";
 }
 } // namespace
+bool routingDaemonDefinitionValid(id value) {
+    return daemonValue(value);
+}
 InstallationProbe makeInstallationProbe(InstallationPaths paths, InstallationCodeCheck code,
                                         InstallationDaemonCheck daemon) {
     if (!code || !daemon)

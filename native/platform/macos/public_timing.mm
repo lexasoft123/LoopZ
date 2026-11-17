@@ -1,4 +1,4 @@
-#include "include/loopz/macos/identities.hpp"
+#include "include/loopz/macos/identity_recognition.hpp"
 #include <loopz/macos/public_timing.hpp>
 #include <loopz/macos/public_timing_observer.hpp>
 #include <loopz/macos/driver_timing.hpp>
@@ -39,7 +39,7 @@ bool validateIdentity(uint32_t device) {
         AudioObjectGetPropertyData(device, &address, 0, nullptr, &bytes, &model);
     const bool ours = !modelStatus && bytes == sizeof(model) && model &&
                       CFGetTypeID(model) == CFStringGetTypeID() &&
-                      CFEqual(model, CFSTR(LOOPZ_ID_CORE_AUDIO_MODEL_UID));
+                      loopz_identity::isLoopZModelUid(model);
     if (model)
         CFRelease(model);
     UInt32 transport = 0;

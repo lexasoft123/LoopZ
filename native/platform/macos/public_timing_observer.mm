@@ -1,4 +1,4 @@
-#include "include/loopz/macos/identities.hpp"
+#include "include/loopz/macos/identity_recognition.hpp"
 #include <loopz/macos/public_timing_observer.hpp>
 #import <Foundation/Foundation.h>
 
@@ -45,7 +45,7 @@ PublicTimingObserver::snapshot(std::span<const std::string> uids, uint64_t nowNs
     std::sort(targets.begin(), targets.end());
     targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
     if (targets.size() > 512 || std::any_of(targets.begin(), targets.end(), [](const auto& uid) {
-            return !uid.starts_with(LOOPZ_ID_CORE_AUDIO_DEVICE_UID_PREFIX) || uid.size() > 4096 ||
+            return !loopz_identity::hasLoopZDevicePrefix(uid) || uid.size() > 4096 ||
                    uid.find('\0') != std::string::npos;
         }))
         throw std::invalid_argument("Public timing observation requires bounded LoopZ identities");

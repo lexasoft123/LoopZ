@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build a signed, self-contained DMG. Python is a build tool, never shipped."""
 import loopz_identities as loopz_id
+from loopz_recognition import pin_clause
 import argparse
 from datetime import datetime, timezone
 import hashlib
@@ -99,12 +100,12 @@ def build(build_dir, output, config):
         for name in ("loopz-routing-broker", "loopz-config", "loopz-routing-install-check"):
             shutil.copy2(build_dir / name, audio / name)
         broker_requirement = (
-            f'anchor apple generic and identifier "{loopz_id.BUNDLES_ROUTING_BROKER}" and '
+            f"anchor apple generic and {pin_clause(loopz_id.BUNDLES_ROUTING_BROKER)} and "
             f'certificate leaf[subject.OU] = "{TEAM}" and '
             "certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
         )
         engine_requirement = (
-            f'anchor apple generic and identifier "{loopz_id.BUNDLES_ENGINE}" and '
+            f"anchor apple generic and {pin_clause(loopz_id.BUNDLES_ENGINE)} and "
             f'certificate leaf[subject.OU] = "{TEAM}" and '
             "certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
         )

@@ -9,6 +9,7 @@ from pathlib import Path as _FixturePath
 
 _fixture_sys.path.insert(0, str(_FixturePath(__file__).resolve().parents[2] / "scripts"))
 import loopz_identities as fixture_ids
+from loopz_recognition import id_prefix_pattern as fixture_prefix_pattern
 
 import hashlib
 import json
@@ -84,7 +85,7 @@ def abrupt_worker(root):
     if root.is_symlink() or info.st_uid != os.geteuid() or info.st_mode & 0o077:
         raise RuntimeError("Private worker workspace is not protected")
     label = plistlib.loads((root / "broker.plist").read_bytes())["Label"]
-    if not re.fullmatch(r"com\.lexasoft\.loopz\.test\.broker-process\.[a-f0-9]{32}", label):
+    if not re.fullmatch(fixture_prefix_pattern() + r"test\.broker-process\.[a-f0-9]{32}", label):
         raise RuntimeError("Worker cannot control a non-fixture job")
     policy = fixture_policy(root, label)
     inspector = BrokerInspector(policy, static_code=verify_fixture_code)

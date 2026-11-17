@@ -1,6 +1,7 @@
 """Signed desktop-pair verification and file-only deployment transaction."""
 
 import loopz_identities as loopz_id
+from loopz_recognition import pin_clause
 
 import hashlib
 import json
@@ -36,6 +37,17 @@ LOGIN_AGENT = {
 def requirement(identifier):
     return (
         f'identifier "{identifier}" and anchor apple generic '
+        "and certificate 1[field.1.2.840.113635.100.6.2.6] exists "
+        "and certificate leaf[field.1.2.840.113635.100.6.1.13] exists "
+        f'and certificate leaf[subject.OU] = "{TEAM}"'
+    )
+
+
+def peer_requirement(identifier):
+    """Requirement for a running or installed peer that may be signed under either identity
+    generation. Freshly built output is still verified with the exact `requirement`."""
+    return (
+        f"{pin_clause(identifier)} and anchor apple generic "
         "and certificate 1[field.1.2.840.113635.100.6.2.6] exists "
         "and certificate leaf[field.1.2.840.113635.100.6.1.13] exists "
         f'and certificate leaf[subject.OU] = "{TEAM}"'

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Stage the signed routing runtime and sealed trust pins; never install or start it."""
 import loopz_identities as loopz_id
+from loopz_recognition import pin_clause
 
 import argparse
 import datetime
@@ -49,6 +50,17 @@ def stable_requirement(identifier, team):
         raise RuntimeError("Invalid Apple signing team")
     return (
         f'anchor apple generic and identifier "{identifier}" and '
+        f'certificate leaf[subject.OU] = "{team}" and '
+        "certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
+    )
+
+
+def peer_requirement(identifier, team):
+    """Pin for a peer that may be signed under either identity generation (update in progress)."""
+    if not re.fullmatch(r"[A-Z0-9]{10}", team):
+        raise RuntimeError("Invalid Apple signing team")
+    return (
+        f"anchor apple generic and {pin_clause(identifier)} and "
         f'certificate leaf[subject.OU] = "{team}" and '
         "certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
     )
@@ -131,7 +143,10 @@ def stage(build, output, document, identity, keychain=None, legacy_slot=False):
             raise RuntimeError("Routing components have different signing teams")
         pin = {
             "protocol": 2,
-            "brokerRequirement": signatures["loopz-routing-broker"]["requirement"],
+            # The pin must also accept a peer still signed under the other identity generation.
+            "brokerRequirement": peer_requirement(
+                components["loopz-routing-broker"], teams.copy().pop()
+            ),
         }
         pin_bytes = (json.dumps(pin, indent=2) + "\n").encode()
         driver = folder / "LoopZRoutingAudio.driver"
@@ -163,7 +178,7 @@ def stage(build, output, document, identity, keychain=None, legacy_slot=False):
             "ProgramArguments": [
                 "/Library/Application Support/LoopZ/loopz-routing-broker",
                 "--engine-requirement",
-                signatures["LoopZ Engine.app"]["requirement"],
+                peer_requirement(components["LoopZ Engine.app"], teams.copy().pop()),
             ],
             "MachServices": {SERVICE: True},
             "KeepAlive": True,

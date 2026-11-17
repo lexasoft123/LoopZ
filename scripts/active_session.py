@@ -12,7 +12,7 @@ import signal
 import subprocess
 import time
 
-from desktop_install import IDENTIFIERS, TARGETS, requirement
+from desktop_install import IDENTIFIERS, TARGETS, peer_requirement, requirement
 from app_update_admission import app_update_pending
 from install_routing import command, verify_code
 from install_transaction import check_ancestors
@@ -211,7 +211,7 @@ class RoutingSession:
             return {"loaded": True, "process": None}
         if process["executable"] != str(TARGETS[ENGINE] / "Contents/MacOS/LoopZ Engine"):
             raise RuntimeError("The Engine job is running a different executable")
-        require_process_code(process["pid"], requirement(IDENTIFIERS[ENGINE]))
+        require_process_code(process["pid"], peer_requirement(IDENTIFIERS[ENGINE]))
         if not same_generation(process_generation(process["pid"], self.host.uid), process):
             raise RuntimeError("The Engine generation changed during inspection")
         return {"loaded": True, "process": process}
@@ -272,7 +272,7 @@ class RoutingSession:
             process = process_generation(int(value), self.host.uid)
             if process["executable"] != str(TARGETS[EDITOR] / "Contents/MacOS/LoopZ"):
                 raise RuntimeError("A different executable uses the desktop process name")
-            require_process_code(process["pid"], requirement(IDENTIFIERS[EDITOR]))
+            require_process_code(process["pid"], peer_requirement(IDENTIFIERS[EDITOR]))
             verified.append(process)
         for process in verified:
             if not same_generation(process, process_generation(process["pid"], self.host.uid)):

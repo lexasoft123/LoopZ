@@ -240,6 +240,14 @@ void unopenedSources() {
         createCaptureSource(SourceKind::InputDevice,
                             "" LOOPZ_ID_LEGACY_PREFIX_PREFIX "device.saved-device", 2);
     });
+    // A saved UID of either generation is the same LoopZ device and is refused as a source.
+    rejects([] {
+        createCaptureSource(SourceKind::InputDevice,
+                            LOOPZ_ID_CORE_AUDIO_DEVICE_UID_PREFIX "saved-device", 2);
+    });
+    rejects([] {
+        createCaptureSource(SourceKind::Application, LOOPZ_ID_BUNDLES_ENGINE, 2);
+    });
     rejects([] {
         createCaptureSource(SourceKind::Application, "" LOOPZ_ID_LEGACY_PREFIX_PREFIX "engine", 2);
     });

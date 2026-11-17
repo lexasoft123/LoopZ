@@ -66,9 +66,9 @@ def main(binary, runner):
                 target.write_text(json.dumps(valid))
                 pin.unlink()
                 pin.symlink_to(target)
-            identifier = f"{fixture_ids.LEGACY_PREFIX_PREFIX}driver.routing"
+            identifier = fixture_ids.BUNDLES_DRIVER_ROUTING
             if mode == "legacy-valid":
-                identifier = f"{fixture_ids.LEGACY_PREFIX_PREFIX}driver"
+                identifier = fixture_ids.BUNDLES_DRIVER_COMBINED
             if mode == "identity":
                 identifier = f"{fixture_ids.LEGACY_PREFIX_PREFIX}bundle-pin-test.wrong"
             subprocess.run(
@@ -114,7 +114,7 @@ def main(binary, runner):
             checks.append({"name": name, "stage": report["stage"]})
         info = plistlib.loads((source / "Contents/Info.plist").read_bytes())
         assert info["AudioServerPlugIn_MachServices"] == [
-            f"{fixture_ids.LEGACY_PREFIX_PREFIX}routing.bridge"
+            fixture_ids.MACH_SERVICES_ROUTING_AUDIO_SERVER_PLUGIN
         ]
     print(
         json.dumps(

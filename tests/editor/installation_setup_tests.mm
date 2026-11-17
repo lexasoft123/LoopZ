@@ -1,4 +1,4 @@
-#include "../../native/platform/macos/include/loopz/macos/identities.hpp"
+#include "../../native/platform/macos/include/loopz/macos/identity_recognition.hpp"
 #include "../../native/platform/macos/desktop/installation_setup.hpp"
 #include "../../native/platform/macos/desktop/engine_job.hpp"
 #include "../../native/platform/macos/desktop/engine_migration.hpp"
@@ -64,10 +64,10 @@ void validSlotsAndIdentityRoles() {
     auto result = fixture.probe()();
     for (const auto& component : result.components)
         assert(component.state == InstallationState::Installed);
-    assert((fixture.checks == std::vector<std::pair<std::string, bool>>{
-                                  {"com.lexasoft.loopz.engine", false},
-                                  {"com.lexasoft.loopz.driver", true},
-                                  {"com.lexasoft.loopz.routing.broker", true}}));
+    assert((fixture.checks ==
+            std::vector<std::pair<std::string, bool>>{{LOOPZ_ID_BUNDLES_ENGINE, false},
+                                                      {LOOPZ_ID_BUNDLES_DRIVER_COMBINED, true},
+                                                      {LOOPZ_ID_BUNDLES_ROUTING_BROKER, true}}));
     fs::rename(fixture.paths.legacyDriver, fixture.paths.routingDriver);
     fixture.checks.clear();
     result = fixture.probe()();
@@ -330,6 +330,52 @@ void productionRecoveryStates() {
     assert(result.maintenanceUnavailableReason == "separate-driver");
 }
 } // namespace
+// An installed routing daemon written by P1/pre-P2 installers (exact com-only Engine pin) stays
+// valid; the fresh dual policy is valid; a tampered pin or extra key is not.
+void installedP1DaemonPolicyIsAcceptedButTamperingIsNot() {
+    NSString* fresh =
+        @(("anchor apple generic and " + loopz_identity::pinClause(LOOPZ_ID_BUNDLES_ENGINE) +
+           " and certificate leaf[subject.OU] = \"" LOOPZ_ID_TEAM_ID "\" and "
+           "certificate leaf[field.1.2.840.113635.100.6.1.13] exists")
+              .c_str());
+    NSString* old = @LOOPZ_ID_P1_ENGINE_REQUIREMENT;
+    assert(
+        [old isEqualToString:@"anchor apple generic and identifier \"com.lexasoft.loopz.engine\" "
+                             @"and certificate leaf[subject.OU] = \"USJ7H3X44X\" and "
+                             @"certificate leaf[field.1.2.840.113635.100.6.1.13] exists"]);
+    auto job = [](NSString* pin, bool associated) {
+        NSMutableDictionary* value = [@{
+            @"Label" : @LOOPZ_ID_LAUNCHD_LABELS_ROUTING_DAEMON,
+            @"ProgramArguments" : @[
+                @"/Library/Application Support/LoopZ/loopz-routing-broker", @"--engine-requirement",
+                pin
+            ],
+            @"MachServices" : @{@LOOPZ_ID_MACH_SERVICES_ROUTING_AUDIO_SERVER_PLUGIN : @YES},
+            @"KeepAlive" : @YES,
+            @"RunAtLoad" : @YES,
+            @"ProcessType" : @"Background",
+            @"ThrottleInterval" : @3
+        } mutableCopy];
+        if (associated)
+            value[@"AssociatedBundleIdentifiers"] = @[ @LOOPZ_ID_BUNDLES_EDITOR ];
+        return value;
+    };
+    for (bool associated : {true, false}) {
+        assert(routingDaemonDefinitionValid(job(fresh, associated)));
+        assert(routingDaemonDefinitionValid(job(old, associated)));
+        assert(!routingDaemonDefinitionValid(job(
+            [old stringByReplacingOccurrencesOfString:@"engine" withString:@"other"], associated)));
+        assert(!routingDaemonDefinitionValid(
+            job([old stringByReplacingOccurrencesOfString:@"USJ7H3X44X" withString:@"AAAAAAAAAA"],
+                associated)));
+        assert(!routingDaemonDefinitionValid(job(@"anchor apple", associated)));
+    }
+    auto extra = job(old, true);
+    extra[@"EnvironmentVariables"] = @{@"X" : @"1"};
+    assert(!routingDaemonDefinitionValid(extra));
+    assert(!routingDaemonDefinitionValid(@"not a dictionary"));
+    assert(!routingDaemonDefinitionValid(nil));
+}
 int main(int argc, char** argv) {
     @autoreleasepool {
         if (argc == 2 && std::string_view(argv[1]) == "--installed") {
@@ -342,6 +388,7 @@ int main(int argc, char** argv) {
             std::putchar('\n');
             return 0;
         }
+        installedP1DaemonPolicyIsAcceptedButTamperingIsNot();
         knownOldJobIsNotForeign();
         productionRecoveryStates();
         missingAndUninspected();

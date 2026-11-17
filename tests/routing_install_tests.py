@@ -344,9 +344,9 @@ class PackageTests(unittest.TestCase):
         self.rewrite_manifest(lambda value: value.update(kind="loopz-routing-migration"))
         self.rewrite_manifest(
             lambda value: value["signatures"]["LoopZRoutingAudio.driver"].update(
-                identifier=f"{fixture_ids.LEGACY_PREFIX_PREFIX}driver",
+                identifier=fixture_ids.BUNDLES_DRIVER_COMBINED,
                 requirement=staging.stable_requirement(
-                    f"{fixture_ids.LEGACY_PREFIX_PREFIX}driver", install.TEAM
+                    fixture_ids.BUNDLES_DRIVER_COMBINED, install.TEAM
                 ),
             )
         )

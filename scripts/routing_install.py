@@ -9,7 +9,13 @@ import plistlib
 
 from engine_location import lazy_installed_engine_path
 from install_transaction import FileTransaction, check_ancestors, compatible_driver, files
-from prepare_routing_install import COMPONENTS, SERVICE, stable_requirement, component_identities
+from prepare_routing_install import (
+    COMPONENTS,
+    SERVICE,
+    component_identities,
+    peer_requirement,
+    stable_requirement,
+)
 
 TEAM = loopz_id.TEAM_ID
 SUPPORT = Path("/Library/Application Support/LoopZ")
@@ -86,7 +92,7 @@ def verify_package(stage, verify_code, expected_manifest=None, *, legacy_slot=Fa
         raise ValueError("Helper and driver broker trust pins differ")
     if json.loads(pin_bytes) != {
         "protocol": 2,
-        "brokerRequirement": stable_requirement(COMPONENTS["loopz-routing-broker"], TEAM),
+        "brokerRequirement": peer_requirement(COMPONENTS["loopz-routing-broker"], TEAM),
     }:
         raise ValueError("Routing broker pin does not match the expected publisher")
     document = manifest.get("documentPath")
@@ -98,7 +104,7 @@ def verify_package(stage, verify_code, expected_manifest=None, *, legacy_slot=Fa
         "ProgramArguments": [
             str(TARGETS["loopz-routing-broker"]),
             "--engine-requirement",
-            stable_requirement(COMPONENTS["LoopZ Engine.app"], TEAM),
+            peer_requirement(COMPONENTS["LoopZ Engine.app"], TEAM),
         ],
         "MachServices": {SERVICE: True},
         "KeepAlive": True,

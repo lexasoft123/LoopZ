@@ -7,8 +7,8 @@ namespace loopz::macos {
 inline constexpr char engineBundleIdentifier[] = LOOPZ_ID_BUNDLES_ENGINE;
 inline constexpr char engineJobLabel[] = LOOPZ_ID_LAUNCHD_LABELS_USER_SESSION;
 inline constexpr char engineControlService[] = LOOPZ_ID_MACH_SERVICES_EDITOR_CONTROL;
-inline constexpr char engineRequirement[] =
-    "identifier \"" LOOPZ_ID_BUNDLES_ENGINE "\" and anchor apple generic and "
+inline constexpr char engineRequirement[] = LOOPZ_ID_PIN_BUNDLES_ENGINE
+    " and anchor apple generic and "
     "certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate "
     "leaf[field.1.2.840.113635.100.6.1.13] exists and certificate "
     "leaf[subject.OU] = \"" LOOPZ_ID_TEAM_ID "\"";
