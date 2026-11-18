@@ -567,9 +567,9 @@
         "Эту схему с отдельным драйвером маршрутизации нельзя обслуживать в приложении. Обратитесь в поддержку перед изменением аудиокомпонентов.",
         "此独立路由驱动布局无法在应用内维护。更改音频组件前请联系支持。"
     ],
-    "Engine migration is pending consent verification. Your saved mixes keep using the current Engine.": [
-        "Перенос Engine ожидает проверки разрешений. Сохранённые миксы продолжают использовать текущий Engine.",
-        "Engine 迁移正在等待权限验证。您保存的混音将继续使用当前 Engine。"
+    "LoopZ keeps using the current audio engine for this setup. You do not need to do anything.": [
+        "Для этой настройки LoopZ продолжает использовать текущий аудиодвижок. Ничего делать не нужно.",
+        "LoopZ 会继续为此配置使用当前音频引擎。您无需进行任何操作。"
     ],
     "Install the driver and background service once. Allow LoopZ in System Settings → General → Login Items & Extensions if asked. macOS may request a password.": [
         "Установите драйвер и фоновую службу один раз. При необходимости разрешите LoopZ в «Системные настройки → Основные → Объекты входа и расширения». macOS может запросить пароль.",
@@ -602,5 +602,42 @@
     "The audio helper is still stopping. Retry shortly.": [
         "Помощник настройки звука ещё останавливается. Повторите попытку чуть позже.",
         "音频助手仍在停止。请稍后重试。"
+    ],
+    "The audio update could not finish and was undone. Your previous audio components are still installed. Choose Repair audio to try again.": [
+        "Обновление аудио не завершилось и было отменено. Предыдущие аудиокомпоненты остались на месте. Выберите «Восстановить аудио», чтобы повторить попытку.",
+        "音频更新未能完成，已撤销。原有音频组件仍然保留。请选择“修复音频”以重试。"
+    ],
+    "Input and output devices could not be refreshed. Reconnect the device or retry audio connection.": [
+        "Не удалось обновить список устройств ввода и вывода. Переподключите устройство или повторите подключение аудио.",
+        "无法刷新输入和输出设备。请重新连接设备或重试音频连接。"
+    ],
+    "Audio setup details": ["Сведения о настройке аудио", "音频设置详情"],
+    "Application capture keeps the current Engine location until migration can preserve its macOS permissions.": [
+        "Для захвата звука приложений сохраняется текущее расположение Engine, пока перенос не сможет сохранить разрешения macOS.",
+        "在迁移能够保留 macOS 权限之前，应用音频捕获将继续使用当前 Engine 位置。"
+    ],
+    "Some audio devices could not be refreshed. Retrying automatically.": [
+        "Не удалось обновить сведения о некоторых аудиоустройствах. Попытка будет повторена автоматически.",
+        "部分音频设备无法刷新。正在自动重试。"
+    ],
+    "The audio update still needs activation. Choose Finish audio setup to complete it. Sound in other apps pauses briefly, then your saved mixes and audio selections are restored.": [
+        "Для завершения обновления аудио требуется активация. Выберите «Завершить настройку звука». Звук в других приложениях ненадолго прервётся, затем сохранённые миксы и выбранные аудиоустройства будут восстановлены.",
+        "音频更新仍需激活。请选择“完成音频设置”。其他应用的声音将短暂停止，随后恢复保存的混音和音频设备选择。"
+    ],
+    "The audio components were not replaced. Choose Repair audio to try again.": [
+        "Аудиокомпоненты не были заменены. Выберите «Восстановить аудио», чтобы повторить попытку.",
+        "音频组件未被替换。请选择“修复音频”以重试。"
+    ],
+    "The audio update was undone because an audio permission changed. Open System Settings > Privacy & Security, check LoopZ permissions, then choose Repair audio.": [
+        "Обновление аудио отменено из-за изменения разрешений. Откройте «Системные настройки > Конфиденциальность и безопасность», проверьте разрешения LoopZ, затем выберите «Восстановить аудио».",
+        "音频更新因权限发生变化而撤销。请打开“系统设置 > 隐私与安全性”，检查 LoopZ 权限，然后选择“修复音频”。"
+    ],
+    "Audio maintenance could not finish. Choose Repair audio to try again.": [
+        "Не удалось завершить обслуживание аудио. Выберите «Восстановить аудио», чтобы повторить попытку.",
+        "音频维护未能完成。请选择“修复音频”以重试。"
+    ],
+    "Waiting to retry the saved hardware buffer": [
+        "Ожидание повторной попытки применить сохранённый размер аппаратного буфера",
+        "正在等待重试已保存的硬件缓冲区设置"
     ]
 }

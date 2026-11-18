@@ -369,6 +369,99 @@ bool hardwareIntentRestored(NSDictionary* current, NSDictionary* previous) {
     };
     return [preferences(after) isEqual:preferences(before)];
 }
+NSString* diagnosticText(id value, NSUInteger bound = 2048) {
+    if (![value isKindOfClass:NSString.class])
+        return @"";
+    return audioMaintenanceBoundedString(value, bound);
+}
+std::string diagnosticJSON(NSDictionary* value) {
+    NSMutableDictionary* bounded = [value mutableCopy];
+    NSMutableArray* sources = [value[@"sources"] mutableCopy];
+    NSData* data = nil;
+    do {
+        if (sources)
+            bounded[@"sources"] = sources;
+        data = [NSJSONSerialization dataWithJSONObject:bounded
+                                               options:NSJSONWritingSortedKeys
+                                                 error:nil];
+        if (data.length <= 24576 || !sources.count)
+            break;
+        [sources removeLastObject];
+        bounded[@"sourcesTruncated"] = @YES;
+    } while (true);
+    // Leave room for JSON string escaping and result fields in the 64 KiB XPC reply.
+    return data ? std::string(static_cast<const char*>(data.bytes), data.length)
+                : "diagnostic-encoding-failed";
+}
+bool validRestoreStatus(NSDictionary* state, bool requireSources = true) {
+    if (![state isKindOfClass:NSDictionary.class])
+        return false;
+    id runtime = state[@"runtime"], document = state[@"document"];
+    if (![runtime isKindOfClass:NSDictionary.class] ||
+        ![document isKindOfClass:NSDictionary.class] ||
+        ![document[@"devices"] isKindOfClass:NSArray.class] ||
+        (requireSources && ![runtime[@"sources"] isKindOfClass:NSArray.class]) ||
+        (runtime[@"sources"] && ![runtime[@"sources"] isKindOfClass:NSArray.class]))
+        return false;
+    for (id device in document[@"devices"])
+        if (![device isKindOfClass:NSDictionary.class])
+            return false;
+    for (id source in runtime[@"sources"])
+        if (![source isKindOfClass:NSDictionary.class])
+            return false;
+    if (runtime[@"permissions"] && ![runtime[@"permissions"] isKindOfClass:NSDictionary.class])
+        return false;
+    if (runtime[@"hardware"]) {
+        id hardware = runtime[@"hardware"];
+        if (![hardware isKindOfClass:NSDictionary.class] ||
+            (hardware[@"bufferPreferences"] &&
+             ![hardware[@"bufferPreferences"] isKindOfClass:NSArray.class]))
+            return false;
+        for (id preference in hardware[@"bufferPreferences"])
+            if (![preference isKindOfClass:NSDictionary.class])
+                return false;
+    }
+    return true;
+}
+NSDictionary* restorationDiagnostic(NSDictionary* state, NSDictionary* expected,
+                                    bool applicationCapture) {
+    if (!validRestoreStatus(state) || !validRestoreStatus(expected, false))
+        throw std::runtime_error("Malformed routing-status response: invalid restoration fields.");
+    NSDictionary* checks = @{
+        @"document" : @(
+            [normalizedIntent(state[@"document"]) isEqual:normalizedIntent(expected[@"document"])]),
+        @"started" : @([state[@"runtime"][@"started"] isEqual:@YES]),
+        @"hardwareIntentRestored" : @(hardwareIntentRestored(state, expected)),
+        @"applicationCaptureRestored" : @(!applicationCapture || applicationCaptureRestored(state)),
+        @"runtime.restored" : @(![expected[@"runtime"][@"restored"] isEqual:@YES] ||
+                                [state[@"runtime"][@"restored"] isEqual:@YES])
+    };
+    NSMutableArray* failed = [NSMutableArray array];
+    for (NSString* key in checks)
+        if (![checks[key] boolValue])
+            [failed addObject:key];
+    NSMutableArray* sources = [NSMutableArray array];
+    for (NSDictionary* source in state[@"runtime"][@"sources"]) {
+        if (sources.count >= 128)
+            break;
+        if (![@[ @"application", @"input-device" ] containsObject:source[@"kind"]])
+            continue;
+        NSMutableDictionary* item = [NSMutableDictionary dictionary];
+        for (NSString* key in @[ @"kind", @"device", @"source", @"selector", @"error" ])
+            item[key] = diagnosticText(source[key]);
+        for (NSString* key in @[ @"demanded", @"connected", @"complete" ])
+            item[key] = @([source[key] isEqual:@YES]);
+        [sources addObject:item];
+    }
+    return @{
+        @"failedChecks" : failed,
+        @"checks" : checks,
+        @"sources" : sources,
+        @"applicationCaptureVerificationRequired" : @(applicationCapture),
+        @"documentError" : diagnosticText(state[@"runtime"][@"documentError"]),
+        @"controlError" : diagnosticText(state[@"runtime"][@"controlError"])
+    };
+}
 bool otherAccountUsesLegacy(const fs::path& currentHome) {
     try {
         if (!fs::exists(accounts))
@@ -583,6 +676,7 @@ struct Session {
             return;
         }
         const auto end = std::chrono::steady_clock::now() + (fixture ? 20ms : 25s);
+        std::string lastDiagnostic = "routing-status-not-observed";
         while (std::chrono::steady_clock::now() < end) {
             try {
                 const auto result = userCommand(
@@ -590,29 +684,40 @@ struct Session {
                     3s);
                 if (!result.exitCode) {
                     NSDictionary* state = dictionary(result.output);
+                    NSDictionary* diagnostic =
+                        restorationDiagnostic(state, expected, applicationCapture);
+                    lastDiagnostic = diagnosticJSON(diagnostic);
                     if (consent)
                         requireMigrationConsent(consent, state[@"runtime"][@"permissions"]);
                     if (applicationCapture)
                         requireApplicationCaptureConsent(state);
-                    if ([normalizedIntent(state[@"document"])
-                            isEqual:normalizedIntent(expected[@"document"])] &&
-                        [state[@"runtime"][@"started"] isEqual:@YES] &&
-                        hardwareIntentRestored(state, expected) &&
-                        (!applicationCapture || applicationCaptureRestored(state)) &&
-                        (![expected[@"runtime"][@"restored"] isEqual:@YES] ||
-                         [state[@"runtime"][@"restored"] isEqual:@YES])) {
+                    if ([diagnostic[@"failedChecks"] count] == 0) {
                         paused = false;
                         return;
                     }
+                } else {
+                    lastDiagnostic = diagnosticJSON(@{
+                        @"failedChecks" : @[ @"routing-status" ],
+                        @"statusExitCode" : @(result.exitCode),
+                        @"statusOutput" :
+                            diagnosticText(audioMaintenanceDiagnosticText(result.output))
+                    });
                 }
-            } catch (const EngineConsentLost&) {
+            } catch (EngineConsentLost& consentError) {
+                consentError.diagnostic =
+                    std::string(consentError.what()) + "\nRestore diagnostic: " + lastDiagnostic;
                 throw;
-            } catch (...) {
+            } catch (const std::exception& error) {
+                lastDiagnostic = diagnosticJSON(@{
+                    @"failedChecks" : @[ @"routing-status-query" ],
+                    @"error" : diagnosticText(audioMaintenanceDiagnosticText(error.what()))
+                });
             }
             std::this_thread::sleep_for(fixture ? 1ms : 100ms);
         }
-        throw std::runtime_error(
-            "The saved audio graph is still reconnecting. Use Repair audio to retry.");
+        throw std::runtime_error("The saved audio graph is still reconnecting. Use Repair audio to "
+                                 "retry.\nRestore diagnostic: " +
+                                 lastDiagnostic);
     }
 };
 void requireIdle(NSDictionary* catalog, NSSet* savedDevices = nil) {
@@ -1445,6 +1550,8 @@ NSDictionary* maintainAudioComponents(const fs::path& app, bool allowAudioActiva
             return withIdentityDeferral(@{
                 @"ok" : @YES,
                 @"activationRequired" : @YES,
+                @"code" : @"audio-activation-required",
+                @"componentsReplaced" : @(!retireLegacy || !legacyEnginePresent(legacy)),
                 @"validationPending" : @YES,
                 @"savedGraphPreserved" : @YES,
                 @"coreAudioPreserved" : @YES,
@@ -1519,6 +1626,8 @@ NSDictionary* maintainAudioComponents(const fs::path& app, bool allowAudioActiva
         fs::remove(context);
         return withIdentityDeferral(@{
             @"ok" : @YES,
+            @"code" : @"audio-components-verified",
+            @"componentsReplaced" : @YES,
             @"migrationPending" : @(pendingMigration),
             @"mode" : @"native-audio-maintenance",
             @"recoveredInterruptedUpdate" : @(recovered),
@@ -1589,6 +1698,16 @@ NSDictionary* maintainAudioComponents(const fs::path& app, bool allowAudioActiva
                 throw std::runtime_error("Audio maintenance could not finish.");
             throw std::runtime_error("Audio repair could not finish. Recovery files were retained; "
                                      "choose Repair audio again.");
+        }
+        if (rollbackCompleted) {
+            try {
+                std::rethrow_exception(error);
+            } catch (EngineConsentLost& consent) {
+                consent.rollbackCompleted = true;
+                throw; // Preserve the specific permission-loss diagnosis.
+            } catch (const std::exception& cause) {
+                throw AudioMaintenanceRolledBack(cause.what());
+            }
         }
         std::rethrow_exception(error);
     }

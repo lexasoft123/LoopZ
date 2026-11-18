@@ -8,8 +8,10 @@ export function AudioSetup({ state, transport, refresh }) {
     const [helperUnavailable, setHelperUnavailable] = useState(false);
     const [busy, setBusy] = useState(false);
     const [detail, setDetail] = useState("");
+    const [diagnostic, setDiagnostic] = useState("");
     const [approvalRequired, setApprovalRequired] = useState(false);
     const [pendingActivation, setPendingActivation] = useState(false);
+    const [retainedForActivation, setRetainedForActivation] = useState(false);
     const waiter = useRef(0);
     const mounted = useRef(true);
     useEffect(() => {
@@ -64,6 +66,9 @@ export function AudioSetup({ state, transport, refresh }) {
           : update
             ? "update"
             : "repair";
+    const retainedActivation =
+        retainedForActivation ||
+        (needsActivation && state.installation?.updateAvailable === true);
     const available = state.installation?.maintenanceAvailable !== false;
     const labels = {
         install: "Install audio components",
@@ -103,12 +108,14 @@ export function AudioSetup({ state, transport, refresh }) {
         setApprovalRequired(false);
         setBusy(true);
         setDetail("");
+        setDiagnostic("");
         try {
             const result = await transport({
                 version: 1,
                 operation: "audio-setup",
                 action: choice,
             });
+            setDiagnostic(result?.diagnostic || "");
             const approval = result?.code === "approval-required";
             setHelperUnavailable(result?.code === "helper-unavailable");
             setApprovalRequired(approval);
@@ -122,17 +129,29 @@ export function AudioSetup({ state, transport, refresh }) {
                         : result?.detail ||
                               t("Audio maintenance could not finish."),
                 );
+            if (
+                result.componentsReplaced === false &&
+                !result.activationRequired
+            )
+                throw Error(
+                    "The audio components were not replaced. Choose Repair audio to try again.",
+                );
             setPendingActivation(result.activationRequired === true);
+            setRetainedForActivation(
+                result.activationRequired === true &&
+                    result.componentsReplaced === false,
+            );
             setDetail(
                 result.activationRequired
                     ? ""
                     : t(
                           result.migrationPending
-                              ? "Engine migration is pending consent verification. Your saved mixes keep using the current Engine."
+                              ? "LoopZ keeps using the current audio engine for this setup. You do not need to do anything."
                               : "Audio components verified. Reconnecting your saved mixes…",
                       ),
             );
-            await transport({ version: 1, operation: "retry-session" });
+            if (result.componentsReplaced !== false)
+                await transport({ version: 1, operation: "retry-session" });
             await refresh();
         } catch (error) {
             setDetail(t(error.message));
@@ -161,7 +180,9 @@ export function AudioSetup({ state, transport, refresh }) {
                 <p>
                     {t(
                         needsActivation
-                            ? "Audio components are installed. Choose Finish audio setup to activate the driver. Sound in other apps pauses briefly, then your saved mixes and audio selections are restored."
+                            ? retainedActivation
+                                ? "The audio update still needs activation. Choose Finish audio setup to complete it. Sound in other apps pauses briefly, then your saved mixes and audio selections are restored."
+                                : "Audio components are installed. Choose Finish audio setup to activate the driver. Sound in other apps pauses briefly, then your saved mixes and audio selections are restored."
                             : fresh
                               ? "Install the driver and background service once. Allow LoopZ in System Settings → General → Login Items & Extensions if asked. macOS may request a password."
                               : "Maintenance briefly stops LoopZ routing, then restores your saved mixes. Close apps using LoopZ audio before continuing. Allow LoopZ in System Settings → General → Login Items & Extensions if asked. macOS may request a password.",
@@ -177,14 +198,38 @@ export function AudioSetup({ state, transport, refresh }) {
                         )}
                     </p>
                 )}
-                {state.installation?.migrationPending && !detail && (
-                    <p role="status">
-                        {t(
-                            "Engine migration is pending consent verification. Your saved mixes keep using the current Engine.",
-                        )}
-                    </p>
-                )}
+                {state.installation?.migrationPending &&
+                    !detail &&
+                    !needsActivation && (
+                        <p role="status">
+                            {t(
+                                "LoopZ keeps using the current audio engine for this setup. You do not need to do anything.",
+                            )}
+                        </p>
+                    )}
                 {detail && <p role="status">{detail}</p>}
+                {(diagnostic || state.installation?.migrationPending) && (
+                    <details>
+                        <summary>{t("Audio setup details")}</summary>
+                        {state.installation?.migrationPending && (
+                            <p>
+                                {t(
+                                    "Application capture keeps the current Engine location until migration can preserve its macOS permissions.",
+                                )}
+                            </p>
+                        )}
+                        {diagnostic && (
+                            <pre
+                                style={{
+                                    whiteSpace: "pre-wrap",
+                                    overflowWrap: "anywhere",
+                                }}
+                            >
+                                {diagnostic}
+                            </pre>
+                        )}
+                    </details>
+                )}
             </div>
             <div className="lz-setting-actions">
                 {waiting && !needsActivation && (

@@ -2,6 +2,7 @@
 #include <loopz/macos/audio_host_identity.hpp>
 #include "../../native/platform/macos/desktop/maintenance_files.hpp"
 #include "../../native/platform/macos/desktop/audio_maintenance.hpp"
+#include "../../native/platform/macos/desktop/audio_maintenance_service.hpp"
 #include "../../native/platform/macos/desktop/audio_maintenance_testing.hpp"
 #include "../../native/platform/macos/desktop/engine_migration.hpp"
 #include "../../native/platform/macos/desktop/identity_migration.hpp"
@@ -304,6 +305,7 @@ struct MaintenanceFixture : Fixture {
     NSString* baseline{@"not-determined"};
     NSString* currentDefault{@"physical-out"};
     bool statusFailsAfterBootstrap{false}, bootstrapFails{false};
+    NSDictionary* statusAfterBootstrap{nil};
     int defaultsRestored{}, statusQueries{};
     int stops{}, bootstraps{}, activations{}, permissionQueries{}, capabilityQueries{};
     bool applications;
@@ -422,6 +424,8 @@ struct MaintenanceFixture : Fixture {
             ++statusQueries;
             if (statusFailsAfterBootstrap && bootstraps)
                 return {1, "routing status unavailable"};
+            if (statusAfterBootstrap && bootstraps)
+                return {0, json(statusAfterBootstrap)};
             NSData* bytes = [NSData dataWithContentsOfFile:@(routes.c_str())];
             NSDictionary* document = [NSJSONSerialization JSONObjectWithData:bytes
                                                                      options:0
@@ -433,6 +437,13 @@ struct MaintenanceFixture : Fixture {
                         @"started" : @YES,
                         @"restored" : @YES,
                         @"optionalTiming" : NSNull.null,
+                        @"hardware" : @{
+                            @"routingBufferFrames" : @128,
+                            @"bufferPreferences" : @[
+                                @{@"uid" : @"physical-in",
+                                  @"frames" : @512}
+                            ]
+                        },
                         @"permissions" : @{
                             @"microphone" : consentLost && newJob() ? @"not-determined" : baseline
                         },
@@ -1785,6 +1796,234 @@ void maintenanceEntryPointRegressions() {
         assert([f.run()[@"ok"] isEqual:@YES] && f.newJob() && f.loaded);
         assert(!fs::exists(f.legacy));
     }
+    // Legacy application-capture + physical-input setup: verification timeout
+    // rolls every component back and returns a distinct actionable wire result.
+    // The following Repair must replace the payload while retaining the old path.
+    {
+        MaintenanceFixture f(true);
+        NSData* bytes = [NSData dataWithContentsOfFile:@(f.routes.c_str())];
+        auto document = decodeRouteDocumentJSON(
+            std::string(static_cast<const char*>(bytes.bytes), bytes.length));
+        loopz::SourceRouting input;
+        input.id = "input";
+        document.devices[0].routing.sources.push_back(input);
+        document.devices[0].bindings.push_back(
+            {"input", loopz::SourceKind::InputDevice, "physical-in"});
+        put(f.routes, encodeRouteDocumentJSON(document));
+        const auto routes = audioTreeDigest(f.routes), job = audioTreeDigest(f.job);
+        const auto engine = audioTreeDigest(f.legacy), driver = audioTreeDigest(f.installedDriver);
+        f.baseline = @"authorized"; // Preserve an existing microphone grant too.
+        f.statusFailsAfterBootstrap = true;
+        NSDictionary* result = nil;
+        try {
+            f.run();
+        } catch (const AudioMaintenanceRolledBack& error) {
+            result = error.result(); // Same serializer used by the privileged service.
+        }
+        assert([result[@"ok"] isEqual:@NO]);
+        assert([result[@"code"] isEqual:@"audio-update-rolled-back"]);
+        assert([result[@"componentsReplaced"] isEqual:@NO]);
+        assert([result[@"recoveryAction"] isEqual:@"repair-audio"]);
+        assert([result[@"detail"] containsString:@"previous audio components"]);
+        assert([result[@"detail"] containsString:@"Repair audio"]);
+        assert([result[@"diagnostic"] containsString:@"reconnecting"]);
+        assert(audioTreeDigest(f.legacy) == engine && audioTreeDigest(f.installedDriver) == driver);
+        for (const auto* name :
+             {"loopz-routing-broker", "loopz-config", "loopz-routing-install-check"})
+            assert(get(f.support / name) == "old-component");
+        assert(audioTreeDigest(f.routes) == routes && audioTreeDigest(f.job) == job);
+        assert(!fs::exists(f.support / "activation-required.plist"));
+        f.statusFailsAfterBootstrap = false;
+        result = f.run();
+        assert([result[@"ok"] isEqual:@YES] && [result[@"componentsReplaced"] isEqual:@YES]);
+        assert([result[@"code"] isEqual:@"audio-components-verified"]);
+        assert(get(f.legacy / "Contents/MacOS/LoopZ Engine") == "new-engine");
+        assert(get(f.installedDriver / "binary") == "new-driver");
+        for (const auto* name :
+             {"loopz-routing-broker", "loopz-config", "loopz-routing-install-check"})
+            assert(get(f.support / name) == "new-component");
+        assert(audioTreeDigest(f.routes) == routes && audioTreeDigest(f.job) == job && f.loaded);
+    }
+    // The exact XPC response mapper must never claim rollback for an exception
+    // from an earlier identity/consent phase that did not complete file recovery.
+    {
+        EngineConsentLost consent("fixture consent preflight");
+        auto* result = audioMaintenanceFailureResult(consent);
+        assert([result[@"code"] isEqual:@"audio-maintenance-failed"] &&
+               !result[@"componentsReplaced"]);
+        consent.rollbackCompleted = true;
+        result = audioMaintenanceFailureResult(consent);
+        assert([result[@"code"] isEqual:@"audio-update-rolled-back"] &&
+               [result[@"componentsReplaced"] isEqual:@NO]);
+        assert([audioMaintenanceFailureResult(std::runtime_error("fixture failure"))[@"ok"]
+            isEqual:@NO]);
+    }
+    for (NSString* failedCheck in @[
+             @"document", @"started", @"hardwareIntentRestored", @"applicationCaptureRestored",
+             @"runtime.restored"
+         ]) {
+        MaintenanceFixture f(true);
+        f.adapters.migrateApplicationCapture = true;
+        const auto initial = f.execute({"fixture", "--routing-status"});
+        NSData* data = [NSData dataWithBytes:initial.output.data() length:initial.output.size()];
+        NSMutableDictionary* after = [[NSJSONSerialization JSONObjectWithData:data
+                                                                      options:0
+                                                                        error:nil] mutableCopy];
+        NSMutableDictionary* runtime = [after[@"runtime"] mutableCopy];
+        after[@"runtime"] = runtime;
+        runtime[@"sources"] = @[
+            @{
+                @"kind" : @"application",
+                @"source" : @"app",
+                @"selector" : @"Transcribe",
+                @"demanded" : @YES,
+                @"connected" : @(![failedCheck isEqual:@"applicationCaptureRestored"]),
+                @"complete" : @(![failedCheck isEqual:@"applicationCaptureRestored"]),
+                @"error" : @"application capture warming up"
+            },
+            @{
+                @"kind" : @"input-device",
+                @"source" : @"input",
+                @"selector" : @"physical-in",
+                @"demanded" : @YES,
+                @"connected" : @NO,
+                @"complete" : @NO,
+                @"error" : @"USB interface initialising"
+            }
+        ];
+        if ([failedCheck isEqual:@"document"])
+            after[@"document"] = @{@"devices" : @[]};
+        else if ([failedCheck isEqual:@"started"])
+            runtime[@"started"] = @NO;
+        else if ([failedCheck isEqual:@"runtime.restored"])
+            runtime[@"restored"] = @NO;
+        else if ([failedCheck isEqual:@"hardwareIntentRestored"])
+            runtime[@"hardware"] = @{@"routingBufferFrames" : @256};
+        f.statusAfterBootstrap = after;
+        NSDictionary* result = nil;
+        try {
+            f.run();
+        } catch (const std::exception& error) {
+            result = audioMaintenanceFailureResult(error);
+        }
+        assert([result[@"code"] isEqual:@"audio-update-rolled-back"]);
+        NSString* diagnostic = result[@"diagnostic"];
+        const auto marker = [diagnostic rangeOfString:@"Restore diagnostic: "];
+        assert(marker.location != NSNotFound);
+        NSData* encoded = [[diagnostic substringFromIndex:marker.location + marker.length]
+            dataUsingEncoding:NSUTF8StringEncoding];
+        NSDictionary* observed = [NSJSONSerialization JSONObjectWithData:encoded
+                                                                 options:0
+                                                                   error:nil];
+        assert([observed[@"failedChecks"] containsObject:failedCheck]);
+        assert([observed[@"checks"][failedCheck] isEqual:@NO]);
+        assert([observed[@"sources"] count] == 2);
+        assert([observed[@"sources"][0][@"error"] isEqual:@"application capture warming up"]);
+        assert([observed[@"sources"][1][@"selector"] isEqual:@"physical-in"]);
+        assert([observed[@"sources"][1][@"connected"] isEqual:@NO]);
+        assert([observed[@"sources"][1][@"error"] isEqual:@"USB interface initialising"]);
+        assert(get(f.installedDriver / "binary") == "old-driver");
+    }
+    {
+        MaintenanceFixture f(true);
+        const auto initial = f.execute({"fixture", "--routing-status"});
+        NSData* data = [NSData dataWithBytes:initial.output.data() length:initial.output.size()];
+        NSMutableDictionary* after = [[NSJSONSerialization JSONObjectWithData:data
+                                                                      options:0
+                                                                        error:nil] mutableCopy];
+        NSMutableDictionary* runtime = [after[@"runtime"] mutableCopy];
+        after[@"runtime"] = runtime;
+        runtime[@"restored"] = @NO;
+        NSMutableArray* sources = [NSMutableArray array];
+        NSString* large = [@"\"\n" stringByPaddingToLength:4096
+                                                withString:@"\"\n"
+                                           startingAtIndex:0];
+        for (unsigned i = 0; i < 256; ++i)
+            [sources addObject:@{@"kind" : @"input-device", @"error" : large, @"selector" : large}];
+        runtime[@"sources"] = sources;
+        f.statusAfterBootstrap = after;
+        NSDictionary* result = nil;
+        try {
+            f.run();
+        } catch (const std::exception& error) {
+            result = audioMaintenanceFailureResult(error);
+        }
+        assert([result[@"code"] isEqual:@"audio-update-rolled-back"]);
+        assert([result[@"diagnostic"] containsString:@"sourcesTruncated"]);
+        NSData* encoded = [NSJSONSerialization dataWithJSONObject:result options:0 error:nil];
+        assert(encoded.length < 65536); // The real XPC client rejects larger replies.
+    }
+    {
+        const std::string emoji = "\xf0\x9f\x98\x80";
+        auto* unicode = audioMaintenanceDiagnosticText(std::string(24575, 'a') + emoji + "tail");
+        assert(![unicode containsString:@"invalid UTF-8"]);
+        assert([NSJSONSerialization dataWithJSONObject:@{@"diagnostic" : unicode}
+                                               options:0
+                                                 error:nil]);
+        auto* unicodeResult = audioMaintenanceFailureResult(
+            std::runtime_error(std::string(2047, 'a') + emoji + "tail"));
+        assert([NSJSONSerialization dataWithJSONObject:unicodeResult options:0 error:nil]);
+        assert([unicodeResult[@"detail"] length] <= 2048);
+        const std::string badBytes("bad\xff"
+                                   "diagnostic",
+                                   14);
+        auto* result = audioMaintenanceFailureResult(AudioMaintenanceRolledBack(badBytes));
+        assert([result[@"diagnostic"] containsString:@"invalid UTF-8"]);
+        result = audioMaintenanceFailureResult(std::runtime_error(badBytes));
+        assert([result[@"detail"] containsString:@"invalid UTF-8"]);
+        const std::string longCause =
+            std::string("Failed /Users/private/secret-file: ") + std::string(200000, '\x01');
+        result = audioMaintenanceFailureResult(AudioMaintenanceRolledBack(longCause));
+        assert(![result[@"diagnostic"] containsString:@"/Users/private"]);
+        assert([result[@"diagnostic"] containsString:@"[path]"]);
+        assert([NSJSONSerialization dataWithJSONObject:result options:0 error:nil].length < 65536);
+        result = audioMaintenanceFailureResult(
+            std::runtime_error("reconnecting\nRestore diagnostic: {\"error\":\"private detail\"}"));
+        assert(![result[@"detail"] containsString:@"private detail"] &&
+               [result[@"diagnostic"] containsString:@"private detail"]);
+        EngineConsentLost lost("microphone permission lost");
+        lost.rollbackCompleted = true;
+        assert(
+            [audioMaintenanceFailureResult(lost)[@"detail"] containsString:@"Privacy & Security"]);
+    }
+    for (id malformed : @[ NSNull.null, @"not an array", @[ NSNull.null, @"not a source" ] ]) {
+        MaintenanceFixture f(true);
+        const auto initial = f.execute({"fixture", "--routing-status"});
+        NSData* data = [NSData dataWithBytes:initial.output.data() length:initial.output.size()];
+        NSMutableDictionary* state = [[NSJSONSerialization JSONObjectWithData:data
+                                                                      options:0
+                                                                        error:nil] mutableCopy];
+        NSMutableDictionary* runtime = [state[@"runtime"] mutableCopy];
+        runtime[@"sources"] = malformed;
+        state[@"runtime"] = runtime;
+        f.statusAfterBootstrap = state;
+        NSDictionary* result = nil;
+        try {
+            f.run();
+        } catch (const std::exception& error) {
+            result = audioMaintenanceFailureResult(error);
+        }
+        assert([result[@"code"] isEqual:@"audio-update-rolled-back"]);
+        assert([result[@"diagnostic"] containsString:@"Malformed routing-status"]);
+    }
+    for (bool querySucceeded : {false, true}) {
+        MaintenanceFixture f(true);
+        f.adapters.command = [&](const auto& args, bool) {
+            if (f.bootstraps && args.back() == "--routing-status")
+                return SessionCommandResult{querySucceeded ? 0 : 1, std::string("invalid\xff", 8)};
+            return f.execute(args);
+        };
+        NSDictionary* result = nil;
+        try {
+            f.run();
+        } catch (const std::exception& error) {
+            result = audioMaintenanceFailureResult(error);
+        }
+        assert([result[@"code"] isEqual:@"audio-update-rolled-back"]);
+        assert([result[@"diagnostic"] containsString:querySucceeded
+                                                         ? @"verification response is invalid"
+                                                         : @"invalid UTF-8"]);
+    }
     // A grant lost by both old and new identities must not trap rollback or the
     // next Repair. Defaults and stale-context cleanup still complete.
     {
@@ -1799,7 +2038,8 @@ void maintenanceEntryPointRegressions() {
         bool lost = false;
         try {
             f.run();
-        } catch (const EngineConsentLost&) {
+        } catch (const EngineConsentLost& consent) {
+            assert(consent.rollbackCompleted);
             lost = true;
         }
         assert(lost && !f.newJob() && f.defaultsRestored > 0);

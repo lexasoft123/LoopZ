@@ -318,10 +318,7 @@ int routingMain(int argc, char** argv) {
                 @autoreleasepool {
                     if (events) {
                         const auto changed = events->poll(hostNowNs() / 1000000);
-                        if (includes(changed, RecoveryEvent::AudioServiceReset))
-                            runtime.audioServiceReset();
-                        else if (changed != RecoveryEvent::None)
-                            runtime.retryNow();
+                        runtime.recover(changed);
                     }
                     if (retrying) {
                         retrying = 0;

@@ -111,6 +111,15 @@ if(LOOPZ_BUILD_MACOS_BACKEND)
   loopz_test_target(loopz-desktop-inventory-tests)
   target_link_libraries(loopz-desktop-inventory-tests PRIVATE loopz_device_inventory)
   add_test(NAME loopz-desktop-inventory COMMAND loopz-desktop-inventory-tests)
+  add_executable(loopz-device-notification-tests device_inventory_notifications_tests.mm)
+  loopz_macos_objc(loopz-device-notification-tests)
+  loopz_test_target(loopz-device-notification-tests)
+  target_include_directories(loopz-device-notification-tests PRIVATE
+    "${PROJECT_SOURCE_DIR}/native/include"
+    "${PROJECT_SOURCE_DIR}/native/platform/macos/include"
+    "${PROJECT_SOURCE_DIR}/vendor/zcore/zcore/include")
+  target_link_libraries(loopz-device-notification-tests PRIVATE loopz_device_settings "-framework Foundation")
+  add_test(NAME loopz-device-notifications COMMAND loopz-device-notification-tests)
   add_executable(loopz-device-settings-tests device_settings_tests.mm)
   loopz_macos_objc(loopz-device-settings-tests)
   loopz_test_target(loopz-device-settings-tests)

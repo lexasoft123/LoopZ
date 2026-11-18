@@ -5,6 +5,9 @@
 
 namespace loopz::macos {
 struct RecoveryEventBackend;
+// Notification-driven reconciliation keeps metadata and write backoff intact.
+// Explicit retry/wake/reset must rebuild stale HAL state and listeners.
+enum class InventoryRefresh { Observe, Force };
 enum class RecoveryEvent : uint32_t {
     None = 0,
     Wake = 1,

@@ -1,6 +1,7 @@
 #include "../include/loopz/macos/identities.hpp"
 #include "audio_maintenance_service.hpp"
 #include "audio_maintenance.hpp"
+#include "engine_migration.hpp"
 #include <xpc/xpc.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -10,6 +11,32 @@
 #include <stdexcept>
 
 namespace loopz::macos {
+NSDictionary* audioMaintenanceFailureResult(const std::exception& error) {
+    if (const auto* rolledBack = dynamic_cast<const AudioMaintenanceRolledBack*>(&error))
+        return rolledBack->result();
+    if (const auto* consent = dynamic_cast<const EngineConsentLost*>(&error);
+        consent && consent->rollbackCompleted) {
+        const std::string_view diagnostic =
+            consent->diagnostic.empty()
+                ? std::string_view(consent->what(), ::strnlen(consent->what(), 24577))
+                : std::string_view(consent->diagnostic);
+        return AudioMaintenanceRolledBack(diagnostic, true).result();
+    }
+    const std::string_view cause(error.what(), ::strnlen(error.what(), 24577));
+    NSString* safe = audioMaintenanceDiagnosticText(cause);
+    const bool restoration = cause.find("Restore diagnostic:") != std::string::npos;
+    NSString* detail =
+        restoration ? @"Audio maintenance could not finish. Choose Repair audio to try again."
+                    : audioMaintenanceBoundedString(safe, 2048);
+    return @{
+        @"ok" : @NO,
+        @"code" : @"audio-maintenance-failed",
+        @"detail" : detail.length
+            ? detail
+            : @"Audio maintenance could not finish. Choose Repair audio to try again.",
+        @"diagnostic" : safe
+    };
+}
 void serveAudioMaintenance() {
     if (geteuid() != 0)
         throw std::runtime_error("Audio maintenance needs administrator authorization.");
@@ -77,7 +104,7 @@ void serveAudioMaintenance() {
                         respond(maintainAudioComponents("/Applications/LoopZ.app", activate,
                                                         console.st_uid));
                     } catch (const std::exception& error) {
-                        respond(@{@"ok" : @NO, @"detail" : @(error.what())});
+                        respond(audioMaintenanceFailureResult(error));
                     }
                     // Exit only after the reply is sent. The next request loads the
                     // helper from the current signed app, including after updates.

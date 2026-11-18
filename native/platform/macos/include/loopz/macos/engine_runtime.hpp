@@ -1,6 +1,7 @@
 #pragma once
 
 #include <loopz/macos/monitor_outputs.hpp>
+#include <loopz/macos/device_settings.hpp>
 #include <loopz/macos/render_thread.hpp>
 #include <loopz/macos/editor_controller.hpp>
 #include <loopz/macos/public_timing.hpp>
@@ -29,6 +30,10 @@ struct EngineRuntimeOptions {
     // Verified private stream timing, with conservative history until known.
     bool automaticApplicationTiming{true};
     PublicPassThroughTiming::Probe publicTimingProbe;
+    // Native-only fixture injection, never populated from an IPC request.
+    DeviceSettings::Provider deviceInventoryProvider;
+    DeviceSettings::Writer deviceBufferWriter;
+    std::function<uint64_t()> deviceSettingsClock;
 };
 struct EngineRuntimeStatus {
     bool started{false}, restored{false};
@@ -55,7 +60,8 @@ class EngineRuntime {
     void start();
     void stop() noexcept;
     void poll();
-    void retryNow();
+    void retryNow(InventoryRefresh refresh = InventoryRefresh::Force);
+    void recover(RecoveryEvent events);
     // A fully restored, all-disabled graph has no live meters. Its status may
     // be reused until the next maintenance tick or any control operation.
     // Read only on the same serialized control owner as poll()/editor calls.

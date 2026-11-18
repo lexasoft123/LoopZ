@@ -399,7 +399,7 @@ try {
     await settings();
     await page
         .getByText(
-            "Engine migration is pending consent verification. Your saved mixes keep using the current Engine.",
+            "LoopZ keeps using the current audio engine for this setup. You do not need to do anything.",
             { exact: true },
         )
         .waitFor();
@@ -476,6 +476,179 @@ try {
             path: `../artifacts/audio-maintenance/activation-${locale}.png`,
             animations: "disabled",
         });
+    }
+    const rollbackMessage =
+        "The audio update could not finish and was undone. Your previous audio components are still installed. Choose Repair audio to try again.";
+    for (const [locale, index] of [
+        ["en", -1],
+        ["ru", 0],
+        ["zh-CN", 1],
+    ]) {
+        const localized = (key) =>
+            index < 0 ? key : copy[key]?.[index] || key;
+        await page.evaluate(
+            (value) => localStorage.setItem("loopz-language", value),
+            locale,
+        );
+        fixture.installation.activationRequired = false;
+        fixture.installation.migrationPending = true;
+        outcome = {
+            ok: false,
+            code: "audio-update-rolled-back",
+            componentsReplaced: false,
+            recoveryAction: "repair-audio",
+            detail: rollbackMessage,
+            diagnostic: "fixture: saved graph reconnecting after promotion",
+        };
+        await page.goto(url);
+        await page
+            .getByRole("button", { name: localized("Settings"), exact: true })
+            .click();
+        await page
+            .getByText(
+                localized(
+                    "LoopZ keeps using the current audio engine for this setup. You do not need to do anything.",
+                ),
+                { exact: true },
+            )
+            .waitFor();
+        assert.equal(await page.locator("details[open]").count(), 0);
+        const retries = calls.filter(
+            (request) => request.operation === "retry-session",
+        ).length;
+        await page
+            .getByRole("button", {
+                name: localized("Repair audio"),
+                exact: true,
+            })
+            .click();
+        await page
+            .getByText(localized(rollbackMessage), { exact: true })
+            .waitFor();
+        assert.equal(
+            calls.filter((request) => request.operation === "retry-session")
+                .length,
+            retries,
+        );
+        await page
+            .getByText(localized("Audio setup details"), { exact: true })
+            .click();
+        await page.getByText(outcome.diagnostic, { exact: true }).waitFor();
+        await page.getByRole("dialog").screenshot({
+            path: `../artifacts/audio-maintenance/rollback-${locale}.png`,
+            animations: "disabled",
+        });
+        const retainedMessage =
+            "The audio update still needs activation. Choose Finish audio setup to complete it. Sound in other apps pauses briefly, then your saved mixes and audio selections are restored.";
+        outcome = {
+            ok: true,
+            activationRequired: true,
+            componentsReplaced: false,
+        };
+        await page
+            .getByRole("button", {
+                name: localized("Repair audio"),
+                exact: true,
+            })
+            .click();
+        await page
+            .getByText(localized(retainedMessage), { exact: true })
+            .waitFor();
+        assert.equal(
+            await page
+                .getByText(
+                    localized(
+                        "LoopZ keeps using the current audio engine for this setup. You do not need to do anything.",
+                    ),
+                    { exact: true },
+                )
+                .count(),
+            0,
+        );
+        assert.equal(
+            calls.filter((request) => request.operation === "retry-session")
+                .length,
+            retries,
+        );
+        await page
+            .getByRole("button", {
+                name: localized("Finish audio setup"),
+                exact: true,
+            })
+            .waitFor();
+        await page.getByRole("dialog").screenshot({
+            path: `../artifacts/audio-maintenance/retained-${locale}.png`,
+            animations: "disabled",
+        });
+        // A fresh settings view must recover retained-update wording from the
+        // activation marker plus the manifest's still-available update.
+        fixture.installation.activationRequired = true;
+        fixture.installation.updateAvailable = true;
+        await page.goto(url);
+        await page
+            .getByRole("button", { name: localized("Settings"), exact: true })
+            .click();
+        await page
+            .getByText(localized(retainedMessage), { exact: true })
+            .waitFor();
+        fixture.installation.updateAvailable = false;
+        outcome = { ok: true, componentsReplaced: true };
+        await page
+            .getByRole("button", {
+                name: localized("Finish audio setup"),
+                exact: true,
+            })
+            .click();
+        await page
+            .getByText(
+                localized(
+                    "Audio components verified. Reconnecting your saved mixes…",
+                ),
+                { exact: true },
+            )
+            .waitFor();
+        assert.equal(
+            calls.filter((request) => request.operation === "retry-session")
+                .length,
+            retries + 1,
+        );
+        outcome = { ok: true, componentsReplaced: false };
+        await page
+            .getByRole("button", {
+                name: localized("Repair audio"),
+                exact: true,
+            })
+            .click();
+        await page
+            .getByText(
+                localized(
+                    "The audio components were not replaced. Choose Repair audio to try again.",
+                ),
+                { exact: true },
+            )
+            .waitFor();
+        assert.equal(
+            calls.filter((request) => request.operation === "retry-session")
+                .length,
+            retries + 1,
+        );
+        const permissionMessage =
+            "The audio update was undone because an audio permission changed. Open System Settings > Privacy & Security, check LoopZ permissions, then choose Repair audio.";
+        outcome = {
+            ok: false,
+            code: "audio-update-rolled-back",
+            detail: permissionMessage,
+            diagnostic: "microphone permission lost",
+        };
+        await page
+            .getByRole("button", {
+                name: localized("Repair audio"),
+                exact: true,
+            })
+            .click();
+        await page
+            .getByText(localized(permissionMessage), { exact: true })
+            .waitFor();
     }
     console.log(
         "PASS: native maintenance actions, approval, update, repair and explicit audio activation UI",

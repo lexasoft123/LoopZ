@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { build } from "esbuild";
+import copy from "../src/locales/copy.json" with { type: "json" };
 import { installationCondition } from "../src/installation.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -12,7 +13,7 @@ try {
     const output = join(temporary, "render.mjs");
     await build({
         stdin: {
-            contents: `import React from 'react'; import {renderToStaticMarkup} from 'react-dom/server'; import {AudioSetup} from './src/AudioSetup.jsx'; export function render(state) { return renderToStaticMarkup(React.createElement(AudioSetup,{state})); }`,
+            contents: `import React from 'react'; import {renderToStaticMarkup} from 'react-dom/server'; import {AudioSetup} from './src/AudioSetup.jsx'; import {setLanguage} from './src/i18n.js'; export function render(state, language = 'en') { setLanguage(language); return renderToStaticMarkup(React.createElement(AudioSetup,{state})); }`,
             resolveDir: new URL("..", import.meta.url).pathname,
             loader: "jsx",
         },
@@ -122,9 +123,39 @@ try {
         assert.equal(installationCondition(healthy), null);
         assert.match(
             render(healthy),
-            /Engine migration is pending consent verification/,
+            /LoopZ keeps using the current audio engine for this setup. You do not need to do anything/,
         );
         assert.match(render(healthy), /role="status"/);
+    });
+    test("retained Engine guidance and technical detail are translated and collapsed", () => {
+        const main =
+            "LoopZ keeps using the current audio engine for this setup. You do not need to do anything.";
+        const diagnostic =
+            "Application capture keeps the current Engine location until migration can preserve its macOS permissions.";
+        for (const [language, index] of [
+            ["en", -1],
+            ["ru", 0],
+            ["zh-CN", 1],
+        ]) {
+            const html = render(state({ migrationPending: true }), language);
+            assert.ok(html.includes(index < 0 ? main : copy[main][index]));
+            assert.ok(
+                html.includes(index < 0 ? diagnostic : copy[diagnostic][index]),
+            );
+            assert.match(html, /<details><summary>/);
+            assert.doesNotMatch(html, /<details open/);
+        }
+    });
+    test("retained activation wording survives a fresh settings view", () => {
+        const html = render(
+            state({
+                activationRequired: true,
+                updateAvailable: true,
+                migrationPending: true,
+            }),
+        );
+        assert.match(html, /The audio update still needs activation/);
+        assert.doesNotMatch(html, /You do not need to do anything/);
     });
     test("AudioSetup exposes retry for a waiting driver", () => {
         assert.match(

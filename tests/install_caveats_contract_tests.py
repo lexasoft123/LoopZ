@@ -8,6 +8,8 @@ no application is launched and no installed state is inspected or changed.
 import argparse
 import json
 from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -37,6 +39,64 @@ class DispatchContracts(unittest.TestCase):
         self.assertIn("dispatch_get_global_queue", status)
         self.assertNotIn("state->setupQueue", status)
         self.assertIn("requestAudioMaintenance(action)", status)
+
+    def test_engine_hardware_skips_desktop_inventory(self):
+        source = (ROOT / "native/platform/macos/desktop/bridge.mm").read_text()
+        start = source.index("id hardware =")
+        end = source.index('inventory[@"bufferSettingsAvailable"]', start)
+        selection = source[start:end]
+        # Execute the actual bridge selection against a counting inventory.
+        fixture = (
+            r"""#import <Foundation/Foundation.h>
+#include <cassert>
+#include <memory>
+struct Inventory {
+    unsigned calls{0};
+    NSDictionary* snapshot(uint64_t) { ++calls; return @{@"origin": @"desktop"}; }
+};
+struct State { Inventory inventory; };
+void check(id snapshot, unsigned expected) {
+    const auto state = std::make_shared<State>();
+    const uint64_t now = 30000;
+"""
+            + selection
+            + r"""
+    assert(state->inventory.calls == expected);
+    assert([inventory[@"origin"] isEqual:expected ? @"desktop" : @"engine"]);
+}
+int main() { @autoreleasepool {
+    check(nil, 1);
+    check(@{@"hardware": NSNull.null}, 1);
+    check(@{@"hardware": @{@"origin": @"engine"}}, 0);
+} }
+"""
+        )
+        with tempfile.TemporaryDirectory(prefix="loopz-bridge-selection-") as directory:
+            path = Path(directory)
+            (path / "fixture.mm").write_text(fixture)
+            compiled = subprocess.run(
+                [
+                    "/usr/bin/clang++",
+                    "-std=c++20",
+                    "-fobjc-arc",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    str(path / "fixture.mm"),
+                    "-framework",
+                    "Foundation",
+                    "-o",
+                    str(path / "fixture"),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            executed = subprocess.run(
+                [str(path / "fixture")], capture_output=True, text=True, timeout=10
+            )
+            self.assertEqual(executed.returncode, 0, executed.stderr)
 
     def test_manual_removal_covers_legacy_bridge_and_separate_layout_boundary(self):
         source = (ROOT / "docs/uninstall.md").read_text()

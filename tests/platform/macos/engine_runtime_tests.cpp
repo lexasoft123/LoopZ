@@ -681,6 +681,72 @@ struct TemporaryFolder {
         std::filesystem::remove_all(path);
     }
 };
+void notificationRecoveryPreservesInventoryAndWriteBackoff() {
+    TemporaryFolder folder;
+    EngineRuntimeOptions options;
+    options.automaticPassThroughTiming = options.automaticInputTiming =
+        options.automaticApplicationTiming = false;
+    options.deviceSettingsPath = folder.path / "buffers.json";
+    std::ofstream(options.deviceSettingsPath)
+        << R"({"version":2,"buffers":[],"routingBufferFrames":64})";
+    AudioHostInventory hardware;
+    AudioHostDeviceInfo input;
+    input.uid = input.label = "input";
+    input.inputChannels = input.outputChannels = 2;
+    input.nominalSampleRate = 48000;
+    input.bufferFrames = {32, 1024, 512, 0};
+    hardware.devices.push_back(input);
+    unsigned reads = 0, attempts = 0, clockReads = 0;
+    uint64_t now = 10000;
+    options.deviceSettingsClock = [&] {
+        ++clockReads;
+        return now;
+    };
+    options.deviceInventoryProvider = [&] {
+        ++reads;
+        return hardware;
+    };
+    options.deviceBufferWriter = [&](const auto&, auto, auto) {
+        ++attempts;
+        throw std::runtime_error("Hardware buffer is not settable");
+    };
+    Fixture fixture(options);
+    auto graph = document();
+    for (auto& device : graph.devices)
+        device.monitors.clear();
+    fixture.runtime.setDesired(graph);
+    fixture.runtime.start();
+    fixture.tick();
+    assert(attempts > 0);
+    const auto initialReads = reads, initialAttempts = attempts, initialClockReads = clockReads;
+    // These are the exact event batches consumed by routing_main, including
+    // app launches/terminations, process objects and capture-aggregate churn.
+    for (unsigned i = 0; i < 32; ++i) {
+        now += 10;
+        fixture.runtime.recover(i % 2 ? RecoveryEvent::Applications
+                                      : RecoveryEvent::AudioInventory);
+        fixture.tick();
+        (void)fixture.runtime.hardwareSnapshot();
+    }
+    assert(reads == initialReads && attempts == initialAttempts);
+    assert(clockReads == initialClockReads + 64); // Both poll and snapshot use the fake clock.
+    // Only the injected settings clock can expire the write retry deadline.
+    now = 12320;
+    fixture.runtime.recover(RecoveryEvent::Applications);
+    fixture.tick();
+    assert(reads == initialReads + 1 && attempts == initialAttempts + 1);
+    fixture.runtime.recover(RecoveryEvent::Wake);
+    fixture.tick();
+    assert(reads > initialReads && attempts == initialAttempts + 2);
+    const auto wakeReads = reads;
+    fixture.runtime.retryNow(); // Explicit Retry / SIGUSR1 retain forced behavior.
+    fixture.tick();
+    assert(reads > wakeReads && attempts == initialAttempts + 3);
+    const auto explicitReads = reads;
+    fixture.runtime.recover(RecoveryEvent::AudioServiceReset);
+    fixture.tick();
+    assert(reads > explicitReads && attempts == initialAttempts + 4);
+}
 DriverRateRequest rateRequest(uint64_t sequence = 1, uint32_t rate = 44100) {
     return {"saved", sequence, rate, "01234567-89ab-cdef-0123-456789abcdef"};
 }
@@ -1057,8 +1123,13 @@ int main(int argc, char** argv) {
         listReorderingRetainsRunningGraph(false);
         return 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--recovery-inventory") {
+        notificationRecoveryPreservesInventoryAndWriteBackoff();
+        return 0;
+    }
     if (argc != 1)
         return 2;
+    notificationRecoveryPreservesInventoryAndWriteBackoff();
     disabledDevicesSuspendRenderingAndResumeOnEnable();
     audioServiceResetRestoresSavedIntent();
     editorPreviewWithoutClientsOrWires();

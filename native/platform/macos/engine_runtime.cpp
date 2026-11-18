@@ -86,7 +86,8 @@ struct EngineRuntime::Impl {
          SourceRegistry::Factory capture, MonitorOutputs::HostFactory output)
         : link(connection), options(std::move(config)),
           deviceSettings(options.installationValidation ? std::filesystem::path{}
-                                                        : options.deviceSettingsPath),
+                                                        : options.deviceSettingsPath,
+                         options.deviceInventoryProvider, options.deviceBufferWriter),
           sources(
               options.installationValidation
                   ? SourceRegistry::Factory{[](SourceKind, const std::string&, uint32_t channels) {
@@ -302,7 +303,8 @@ void EngineRuntime::poll() {
     ++self.statusRevision;
     if (self.controller && self.controller->desired())
         self.deviceSettings.setRoutingDocument(*self.controller->desired());
-    self.deviceSettings.poll(now);
+    self.deviceSettings.poll(self.options.deviceSettingsClock ? self.options.deviceSettingsClock()
+                                                              : now);
     if (self.hardwareBufferGeneration != self.deviceSettings.hardwareGeneration()) {
         // Providers may retain the old negotiated period after a shared buffer write.
         // Reopen our outputs once per accepted batch; the saved graph is retained.
@@ -390,7 +392,9 @@ void EngineRuntime::setEditorPreview(bool enabled) noexcept {
     impl_->renderer.setEditorPreview(enabled && !impl_->options.installationValidation);
 }
 std::string EngineRuntime::hardwareSnapshot() {
-    return impl_->deviceSettings.snapshot(hostNowNs() / 1000000);
+    return impl_->deviceSettings.snapshot(impl_->options.deviceSettingsClock
+                                              ? impl_->options.deviceSettingsClock()
+                                              : hostNowNs() / 1000000);
 }
 std::shared_ptr<const PublicTimingObservationBatch>
 EngineRuntime::publicTimingObservations() const noexcept {
@@ -404,12 +408,19 @@ std::string EngineRuntime::applyHardwareBuffer(std::string_view request) {
         impl_->deviceSettings.setRoutingDocument(*impl_->controller->desired());
     return impl_->deviceSettings.apply(request);
 }
-void EngineRuntime::retryNow() {
+void EngineRuntime::recover(RecoveryEvent events) {
+    if (includes(events, RecoveryEvent::AudioServiceReset))
+        audioServiceReset();
+    else if (events != RecoveryEvent::None)
+        retryNow(includes(events, RecoveryEvent::Wake) ? InventoryRefresh::Force
+                                                       : InventoryRefresh::Observe);
+}
+void EngineRuntime::retryNow(InventoryRefresh refresh) {
     impl_->idleReady = false;
     const auto now = hostNowNs() / 1000000;
     impl_->nextFilePoll = 0;
     impl_->nextRatePoll = 0;
-    impl_->deviceSettings.retryNow();
+    impl_->deviceSettings.retryNow(refresh);
     impl_->renderRecovery.retryNow(now);
     impl_->sources.retryNow(now);
     impl_->monitors.retryNow(now);

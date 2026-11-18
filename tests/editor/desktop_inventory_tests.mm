@@ -65,13 +65,15 @@ void backgroundDiscoveryDoesNotBlockOrPublishStaleResults() {
     assert([ready[@"devices"][0][@"name"] isEqual:@"Current interface"]);
     assert([ready[@"devices"][0][@"bufferFrames"] unsignedIntValue] == 512);
     assert(inventory.snapshot(2099) == ready && gate->calls == 2);
+    inventory.invalidate(); // Fake metadata-change notification.
     pending = inventory.snapshot(2100);
     assert([pending[@"devicesRefreshing"] boolValue]);
     assert([pending[@"devices"] isEqual:ready[@"devices"]]);
     auto* failed = completed(inventory, 2100);
     assert(gate->calls == 3 && ![failed[@"devicesFresh"] boolValue]);
     assert([failed[@"devicesError"] length] && [failed[@"devices"] isEqual:ready[@"devices"]]);
-    ready = completed(inventory, 4100);
+    assert(inventory.snapshot(4099) == failed && gate->calls == 3);
+    ready = completed(inventory, 4100); // Failure-only retry; no notification is required.
     assert(gate->calls == 4 && [ready[@"devicesFresh"] boolValue] && !writes);
 
     const auto blocked = std::make_shared<DiscoveryGate>();
@@ -198,7 +200,12 @@ int main(int argc, char** argv) {
         assert([state[@"devices"][0][@"name"] isEqual:@"Studio input"]);
         assert(inventory.snapshot(2099) == state && calls == 1);
 
+        // Repeated Settings/runtime snapshots must perform no more HAL reads,
+        // even after days of idle time. A hot-plug invalidation is required.
+        for (uint64_t now = 2100; now < 1000000; now += 17)
+            assert(inventory.snapshot(now) == state && calls == 1);
         fail = true;
+        inventory.invalidate();
         NSDictionary* offline = inventory.snapshot(2100);
         assert(calls == 2 && ![offline[@"devicesFresh"] boolValue]);
         assert([offline[@"devicesError"] length] > 0);
@@ -207,11 +214,12 @@ int main(int argc, char** argv) {
 
         fail = false;
         devices.devices[0].label = "Reconnected input";
-        state = inventory.snapshot(4100);
+        state = inventory.snapshot(4100); // Failure-only retry also works without notifications.
         assert(calls == 3 && [state[@"devicesFresh"] boolValue]);
         assert(![state[@"devicesError"] length]);
         assert([state[@"devices"][0][@"name"] isEqual:@"Reconnected input"]);
         devices.devices.clear();
+        inventory.invalidate();
         assert([inventory.snapshot(6100)[@"devices"] count] == 0);
 
         loopz::macos::DeviceInventory unavailable([]() -> singz::AudioHostInventory {
@@ -249,7 +257,7 @@ int main(int argc, char** argv) {
             assert([before[@"devices"][0][@"bufferFrames"] unsignedIntValue] == 512);
             buffers.setBufferFrames(input.uid, 512, 128);
             assert(writes == 1);
-            // Successful changes invalidate the two-second inventory cache.
+            // Successful changes invalidate the notification-driven inventory cache.
             assert([buffers.snapshot(1001)[@"devices"][0][@"bufferFrames"] unsignedIntValue] ==
                    128);
             buffers.setBufferFrames(input.uid, 128, 128);

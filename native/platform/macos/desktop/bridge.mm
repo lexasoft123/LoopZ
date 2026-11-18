@@ -92,7 +92,10 @@ struct Worker {
     std::atomic<bool> requestingMicrophone{false};
     std::atomic<bool> installingAudio{false};
     std::unique_ptr<EditorConnection> connection;
-    DeviceInventory inventory;
+    DeviceInventory inventory{{},
+                              {},
+                              DeviceInventory::DiscoveryMode::Automatic,
+                              DeviceInventory::SafetyRefresh::DesktopIdle};
     SessionSupervisor session;
     MicrophoneSetup microphoneSetup;
     InstallationProbe installationProbe;
@@ -500,8 +503,6 @@ void refreshInstallation(std::shared_ptr<Worker> state, uint64_t now) {
                         refreshInstallation(state, now);
                         if (!state->installingAudio.load())
                             state->session.poll(now, !state->connection->connected());
-                        NSMutableDictionary* inventory =
-                            [state->inventory.snapshot(now) mutableCopy];
                         id snapshot = state->connection->snapshot().empty()
                                           ? nil
                                           : parsed(state->connection->snapshot());
@@ -509,8 +510,9 @@ void refreshInstallation(std::shared_ptr<Worker> state, uint64_t now) {
                                           ? snapshot[@"hardware"]
                                           : nil;
                         const bool engineBuffers = [hardware isKindOfClass:NSDictionary.class];
-                        if (engineBuffers)
-                            inventory = [hardware mutableCopy];
+                        NSMutableDictionary* inventory =
+                            engineBuffers ? [hardware mutableCopy]
+                                          : [state->inventory.snapshot(now) mutableCopy];
                         inventory[@"bufferSettingsAvailable"] =
                             @(engineBuffers && state->connection->ready());
                         inventory[@"applications"] = apps ?: @[];
@@ -547,6 +549,7 @@ void refreshInstallation(std::shared_ptr<Worker> state, uint64_t now) {
                         setLoginStartup(loginEnabled);
                         value = @{@"ok" : @YES, @"login" : loginStartupStatus()};
                     } else if ([operation isEqual:@"retry-session"]) {
+                        state->inventory.invalidate();
                         state->nextInstallationCheck = 0;
                         refreshInstallation(state, loopz::hostNowNs() / 1000000);
                         state->session.retry();

@@ -92,6 +92,8 @@ sessionEnginePath(NSDictionary* document, const std::filesystem::path& preferred
 // read-only query here and is guarded by kMigrateApplicationCaptureGraphs.
 struct EngineConsentLost : std::runtime_error {
     using std::runtime_error::runtime_error;
+    bool rollbackCompleted{false};
+    std::string diagnostic;
 };
 inline void requireMigrationConsent(NSDictionary* before, NSDictionary* after) {
     NSString* previous = before[@"microphone"];
