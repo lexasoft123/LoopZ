@@ -1,4 +1,5 @@
 #include "session.hpp"
+#include "identity_migration.hpp"
 #include <cstdio>
 
 int main(int argc, char**) {
@@ -6,6 +7,14 @@ int main(int argc, char**) {
         return 2;
     @autoreleasepool {
         try {
+            if (loopz::macos::kMigrateIdentity && loopz::macos::targetIdentityBuild &&
+                loopz::macos::identityLoginSuppressed(
+                    std::filesystem::exists(
+                        "/Library/Application Support/LoopZ/identity-migration/context.plist"),
+                    std::filesystem::exists(
+                        std::filesystem::path(NSHomeDirectory().UTF8String) /
+                        "Library/Application Support/LoopZ/identity-defaults-rollback.plist")))
+                return 0; // Approval may keep both BTM items registered; don't start a second Engine.
             loopz::macos::SessionSupervisor supervisor(loopz::macos::productionSessionHost());
             supervisor.poll(0);
             if (supervisor.status().managed)

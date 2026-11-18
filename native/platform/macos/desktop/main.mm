@@ -1,6 +1,7 @@
 #include "desktop.hpp"
 #include "audio_maintenance_service.hpp"
 #include "login.hpp"
+#include "identity_account.hpp"
 #include "editing_actions.hpp"
 #include "window_chrome.hpp"
 #include "window_visibility.hpp"
@@ -195,6 +196,22 @@ int main(int argc, char** argv) {
             auto* value =
                 loopz::macos::installationJSON(loopz::macos::productionInstallationProbe()());
             auto* data = [NSJSONSerialization dataWithJSONObject:value options:0 error:nil];
+            if (!data)
+                return 1;
+            std::fwrite(data.bytes, 1, data.length, stdout);
+            std::putchar('\n');
+            return 0;
+        }
+        if (argc == 3 && std::string_view(argv[1]) == "--identity-account") {
+            if (!loopzValidateDesktopBundle())
+                return 3;
+            NSDictionary* value = nil;
+            try {
+                value = loopz::macos::productionIdentityAccountAction(@(argv[2]));
+            } catch (const std::exception& error) {
+                value = @{@"ok" : @NO, @"detail" : @(error.what())};
+            }
+            NSData* data = [NSJSONSerialization dataWithJSONObject:value options:0 error:nil];
             if (!data)
                 return 1;
             std::fwrite(data.bytes, 1, data.length, stdout);

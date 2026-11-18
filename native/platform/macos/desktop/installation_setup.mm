@@ -1,6 +1,7 @@
 #include "../include/loopz/macos/identity_recognition.hpp"
 #include "engine_location.hpp"
 #include "engine_migration.hpp"
+#include "identity_migration.hpp"
 #include <pwd.h>
 #include <unistd.h>
 #include "installation_setup.hpp"
@@ -286,6 +287,13 @@ InstallationProbe makeProductionInstallationProbe(ProductionInstallationPaths pa
             components.engine = paths.preferredEngine;
         auto result = makeInstallationProbe(components, code, daemon)();
         result.migrationPending = pendingMigration;
+        if (paths.migrateIdentity && targetIdentityBuild) {
+            if (fs::exists(paths.support / "identity-migration/context.plist"))
+                result.identityMigrationState = "identity-recovery-required";
+            else if ([accountJob[@"Label"] isEqual:@LOOPZ_ID_LEGACY_SESSION_JOB_LABEL] ||
+                     fs::exists(components.daemon.parent_path() / LOOPZ_ID_LEGACY_ROUTING_PLIST))
+                result.identityMigrationState = "consent-reprompt-expected";
+        }
         if (invalidJob)
             result.components[0] = {
                 InstallationState::Unknown,
@@ -350,7 +358,8 @@ InstallationProbe productionInstallationProbe() {
          newEnginePath,
          getpwuid(getuid()) ? fs::path(getpwuid(getuid())->pw_dir) /
                                   "Library/Application Support/LoopZ/routes.json"
-                            : fs::path{}},
+                            : fs::path{},
+         kMigrateIdentity},
         signedCode, daemonDefinition, [](const fs::path& path) -> std::string {
             NSData* value = codeDigest(path);
             return value ? std::string(static_cast<const char*>(value.bytes), value.length) : "";
@@ -366,7 +375,7 @@ NSDictionary* installationJSON(const InstallationSnapshot& snapshot) {
         components[names[index]] =
             @{@"state" : stateName(item.state), @"detail" : text(item.detail)};
     }
-    return @{
+    NSMutableDictionary* result = [@{
         @"checked" : @(checked),
         @"components" : components,
         @"updateAvailable" : @(snapshot.updateAvailable),
@@ -374,6 +383,11 @@ NSDictionary* installationJSON(const InstallationSnapshot& snapshot) {
         @"maintenanceUnavailableReason" : text(snapshot.maintenanceUnavailableReason),
         @"activationRequired" : @(snapshot.activationRequired),
         @"migrationPending" : @(snapshot.migrationPending)
-    };
+    } mutableCopy];
+    if (!snapshot.identityMigrationState.empty()) {
+        result[@"identityMigrationState"] = text(snapshot.identityMigrationState);
+        result[@"consentRepromptExpected"] = @YES;
+    }
+    return result;
 }
 } // namespace loopz::macos

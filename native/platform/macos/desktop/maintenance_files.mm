@@ -136,9 +136,11 @@ void syncAudioTree(const fs::path& path) {
     syncFile(path.parent_path(), true);
 }
 
-AudioInstallTransaction::AudioInstallTransaction(fs::path directory,
-                                                 std::vector<AudioInstallEntry> entries)
-    : directory_(std::move(directory)), entries_(std::move(entries)) {
+AudioInstallTransaction::AudioInstallTransaction(
+    fs::path directory, std::vector<AudioInstallEntry> entries,
+    std::function<void(const char*, size_t)> checkpoint)
+    : directory_(std::move(directory)), entries_(std::move(entries)),
+      checkpoint_(std::move(checkpoint)) {
     require(directory_.is_absolute() && !entries_.empty(), "Invalid audio maintenance plan.");
 }
 const fs::path& AudioInstallTransaction::workspace() const noexcept {
@@ -205,6 +207,8 @@ void AudioInstallTransaction::prepare(const std::function<void(const fs::path&)>
         if (verifyStage)
             verifyStage(work_ / "new");
         save("prepared");
+        if (checkpoint_)
+            checkpoint_("prepared", entries_.size());
     } catch (...) {
         if (!present(directory_ / "maintenance.plist"))
             fs::remove_all(work_);
@@ -250,11 +254,17 @@ void AudioInstallTransaction::promote() {
             continue;
         attempted_ = i + 1;
         save("changing"); // Durable before either rename, including the crash window between them.
+        if (checkpoint_)
+            checkpoint_("changing", i);
         if (!oldHashes_[i].empty())
             moveFromTarget(i, work_ / "old" / std::to_string(i));
+        if (checkpoint_)
+            checkpoint_("backed-up", i);
         moveToTarget(work_ / "new" / std::to_string(i), i);
         syncFile(entries_[i].target.parent_path(), true);
         syncFile(work_ / "old", true);
+        if (checkpoint_)
+            checkpoint_("published", i);
     }
 }
 void AudioInstallTransaction::retire() {
@@ -267,47 +277,78 @@ void AudioInstallTransaction::retire() {
                 "The legacy Engine changed during maintenance.");
         attempted_ = i + 1;
         save("changing");
+        if (checkpoint_)
+            checkpoint_("retiring", i);
         if (!oldHashes_[i].empty()) {
             moveFromTarget(i, work_ / "old" / std::to_string(i));
             syncFile(entries_[i].target.parent_path(), true);
             syncFile(work_ / "old", true);
         }
+        if (checkpoint_)
+            checkpoint_("retired", i);
     }
 }
+const std::vector<fs::path>& AudioInstallTransaction::preservedEdits() const noexcept {
+    return preservedEdits_;
+}
 void AudioInstallTransaction::rollback() {
+    std::exception_ptr failure;
     for (size_t i = attempted_; i-- > 0;) {
-        const auto backup = work_ / "old" / std::to_string(i);
-        std::string current;
         try {
-            current = audioTreeDigest(entries_[i].target);
+            const auto backup = work_ / "old" / std::to_string(i);
+            const auto& entry = entries_[i];
+            std::string current;
+            try {
+                current = audioTreeDigest(entry.target);
+            } catch (...) {
+                if (!entry.preserveModifiedOnRollback &&
+                    (!entry.source.empty() || !present(backup)))
+                    throw;
+                current = "untrusted-recovery-conflict";
+            }
+            if (entry.preserveModifiedOnRollback && !current.empty() && current != newHashes_[i] &&
+                current != oldHashes_[i]) {
+                require(entry.targetDirectory >= 0,
+                        "Mutable recovery requires a pinned directory.");
+                const auto leaf = entry.target.filename().string() + ".identity-edit-" +
+                                  std::string(NSUUID.UUID.UUIDString.UTF8String);
+                require(!renameat(entry.targetDirectory, entry.target.filename().c_str(),
+                                  entry.targetDirectory, leaf.c_str()) &&
+                            !fsync(entry.targetDirectory),
+                        "The newer account edit could not be preserved.");
+                preservedEdits_.push_back(entry.target.parent_path() / leaf);
+                current.clear();
+            }
+            if (present(backup)) {
+                require(audioTreeDigest(backup) == oldHashes_[i],
+                        "An audio recovery backup changed.");
+                if (entry.source.empty() && !current.empty()) {
+                    const auto preserved =
+                        directory_ /
+                        (".preserved-legacy-" + std::string(NSUUID.UUID.UUIDString.UTF8String));
+                    moveFromTarget(i, preserved);
+                    syncFile(directory_, true);
+                } else
+                    require(current.empty() || current == newHashes_[i] ||
+                                (entry.preserveModifiedOnRollback && current == oldHashes_[i]),
+                            "A changed audio component was preserved for manual review.");
+                if (!current.empty() && !entry.source.empty())
+                    removeTarget(i);
+                moveToTarget(backup, i);
+            } else if (oldHashes_[i].empty() && (current.empty() || current == newHashes_[i])) {
+                if (!current.empty())
+                    removeTarget(i);
+            } else {
+                require(current == oldHashes_[i], "An audio recovery component is unavailable.");
+            }
+            syncFile(entry.target.parent_path(), true);
         } catch (...) {
-            if (!entries_[i].source.empty() || !present(backup))
-                throw;
-            current = "untrusted-retirement-conflict";
+            if (!failure)
+                failure = std::current_exception();
         }
-        if (present(backup)) {
-            require(audioTreeDigest(backup) == oldHashes_[i], "An audio recovery backup changed.");
-            if (entries_[i].source.empty() && !current.empty()) {
-                // A recreated legacy path must not prevent restoration of the
-                // Engine, job and driver. Retain unknown bytes outside cleanup.
-                const auto preserved =
-                    directory_ /
-                    (".preserved-legacy-" + std::string(NSUUID.UUID.UUIDString.UTF8String));
-                moveFromTarget(i, preserved);
-                syncFile(directory_, true);
-            } else
-                require(current.empty() || current == newHashes_[i],
-                        "A changed audio component was preserved for manual review.");
-            if (!current.empty() && !entries_[i].source.empty())
-                removeTarget(i);
-            moveToTarget(backup, i);
-        } else if (oldHashes_[i].empty() && current == newHashes_[i]) {
-            removeTarget(i);
-        } else {
-            require(current == oldHashes_[i], "An audio recovery component is unavailable.");
-        }
-        syncFile(entries_[i].target.parent_path(), true);
     }
+    if (failure)
+        std::rethrow_exception(failure);
     save("rolled-back");
     clean();
 }
@@ -316,6 +357,8 @@ void AudioInstallTransaction::commit() {
         require(audioTreeDigest(entries_[i].target) == newHashes_[i],
                 "Audio maintenance verification is incomplete.");
     save("committed");
+    if (checkpoint_)
+        checkpoint_("committed", entries_.size());
     clean();
 }
 void AudioInstallTransaction::clean() {
@@ -324,7 +367,7 @@ void AudioInstallTransaction::clean() {
     fs::remove_all(work_);
     syncFile(directory_, true);
 }
-bool AudioInstallTransaction::recover() {
+bool AudioInstallTransaction::recover(const std::function<bool(size_t)>& verifyCommitted) {
     const auto journal = directory_ / "maintenance.plist";
     if (!present(journal))
         return false;
@@ -370,8 +413,9 @@ bool AudioInstallTransaction::recover() {
         newHashes_.push_back(readHash(hash));
     if ([record[@"phase"] isEqual:@"committed"]) {
         for (size_t i = 0; i < entries_.size(); ++i)
-            require(audioTreeDigest(entries_[i].target) == newHashes_[i],
-                    "The completed audio update changed before recovery.");
+            if (!verifyCommitted || verifyCommitted(i))
+                require(audioTreeDigest(entries_[i].target) == newHashes_[i],
+                        "The completed audio update changed before recovery.");
         clean();
     } else
         rollback();

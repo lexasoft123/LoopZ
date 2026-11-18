@@ -1,6 +1,7 @@
 #include "../include/loopz/macos/identity_recognition.hpp"
 #include "engine_location.hpp"
 #include "engine_migration.hpp"
+#include "identity_migration.hpp"
 #include <sys/xattr.h>
 #include <loopz/macos/audio_host_identity.hpp>
 #include "audio_maintenance.hpp"
@@ -67,7 +68,7 @@ NSString* pin(NSString* identifier) {
                                    @"certificate leaf[field.1.2.840.113635.100.6.1.13] exists",
                                    @(loopz_identity::pinClause(identifier.UTF8String).c_str())];
 }
-void verify(const fs::path& path, NSString* identifier, bool apple = false) {
+void verify(const fs::path& path, NSString* identifier, bool apple = false, bool exact = false) {
     if (fixture) {
         fixture->verify(path, identifier);
         return;
@@ -75,8 +76,13 @@ void verify(const fs::path& path, NSString* identifier, bool apple = false) {
     SecStaticCodeRef code = nullptr;
     SecRequirementRef requirement = nullptr;
     NSString* expected =
-        apple ? [@"anchor apple and identifier \"" stringByAppendingFormat:@"%@\"", identifier]
-              : pin(identifier);
+        apple   ? [@"anchor apple and identifier \"" stringByAppendingFormat:@"%@\"", identifier]
+        : exact ? [NSString stringWithFormat:
+                                @"anchor apple generic and identifier \"%@\" and certificate "
+                                @"leaf[subject.OU] = \"" LOOPZ_ID_TEAM_ID
+                                 "\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists",
+                                identifier]
+                : pin(identifier);
     auto status = SecRequirementCreateWithString((__bridge CFStringRef)expected, kSecCSDefaultFlags,
                                                  &requirement);
     if (!status)
@@ -436,6 +442,15 @@ struct Session {
     }
     void inspect() {
         savedRoutes = audioTreeDigest(home / "Library/Application Support/LoopZ/routes.json");
+        if (fs::exists(job)) {
+            NSDictionary* stored = plist(job);
+            NSString* name = stored[@"Label"];
+            const auto names = loopz_identity::launchdLabels("user_session");
+            require([name isKindOfClass:NSString.class] &&
+                        std::find(names.begin(), names.end(), name.UTF8String) != names.end(),
+                    "A different background session uses LoopZ's name.");
+            label = domain + "/" + name.UTF8String;
+        }
         loaded = isLoaded();
         if (!loaded && !fs::exists(job))
             return;
@@ -471,8 +486,18 @@ struct Session {
             alternate[@"ProgramArguments"] = arguments;
             canonical = alternate;
         }
-        require([expectedJob isEqual:canonical],
-                "A different background session uses LoopZ's name.");
+        bool known = [expectedJob isEqual:canonical];
+        for (const bool old : {true, false}) {
+            NSMutableDictionary* alternate = [canonical mutableCopy];
+            alternate[@"Label"] = old ? @LOOPZ_ID_LEGACY_SESSION_JOB_LABEL
+                                      : @LOOPZ_ID_TARGET_LAUNCHD_LABELS_USER_SESSION;
+            alternate[@"MachServices"] = @{
+                (old ? @LOOPZ_ID_LEGACY_EDITOR_CONTROL
+                     : @LOOPZ_ID_TARGET_MACH_SERVICES_EDITOR_CONTROL) : @YES
+            };
+            known = known || [expectedJob isEqual:alternate];
+        }
+        require(known, "A different background session uses LoopZ's name.");
         if (!loaded)
             return;
         const auto result = command({"/bin/launchctl", "print", label});
@@ -513,6 +538,10 @@ struct Session {
         arguments[0] = text(engine / "Contents/MacOS/LoopZ Engine");
         result[@"ProgramArguments"] = arguments;
         return result;
+    }
+    void selectJob(NSDictionary* definition) {
+        expectedJob = definition;
+        label = domain + "/" + [definition[@"Label"] UTF8String];
     }
     NSDictionary* permissionStatus(const fs::path& bundle) {
         verify(bundle, @(engineBundleIdentifier));
@@ -694,11 +723,18 @@ Process activateAudioService(const Process& previous) {
 }
 void restoreAudioDefaults(NSDictionary* before, AudioCatalog& catalog, bool physicalOnly = false) {
     if (fixture) {
+        NSMutableDictionary* selected = [before mutableCopy];
+        if (physicalOnly) {
+            NSDictionary* current = catalog.read();
+            for (NSString* key in @[ @"defaultInput", @"defaultOutput", @"defaultSystemOutput" ])
+                if (loopz_identity::isLoopZDeviceUid(before[key]))
+                    selected[key] = current[key];
+        }
         if (fixture->restoreDefaults)
-            fixture->restoreDefaults(before);
+            fixture->restoreDefaults(selected);
         NSDictionary* after = catalog.read();
         for (NSString* key in @[ @"defaultInput", @"defaultOutput", @"defaultSystemOutput" ])
-            require([before[key] isEqual:after[key]], "Fixture audio defaults changed.");
+            require([selected[key] isEqual:after[key]], "Fixture audio defaults changed.");
         return; // A fixture can never reach the hardware setter, including on failure.
     }
     const auto deadline = std::chrono::steady_clock::now() + 15s;
@@ -710,7 +746,7 @@ void restoreAudioDefaults(NSDictionary* before, AudioCatalog& catalog, bool phys
                  {@"defaultOutput", kAudioHardwarePropertyDefaultOutputDevice},
                  {@"defaultSystemOutput", kAudioHardwarePropertyDefaultSystemOutputDevice}}};
             for (const auto& [key, selector] : selections) {
-                if (physicalOnly && loopz_identity::hasLoopZDevicePrefix(before[key]))
+                if (physicalOnly && loopz_identity::isLoopZDeviceUid(before[key]))
                     continue;
                 if ([after[key] isEqual:before[key]])
                     continue;
@@ -735,7 +771,7 @@ void restoreAudioDefaults(NSDictionary* before, AudioCatalog& catalog, bool phys
             after = catalog.read();
             for (const auto& [key, selector] : selections) {
                 (void)selector;
-                if (physicalOnly && loopz_identity::hasLoopZDevicePrefix(before[key]))
+                if (physicalOnly && loopz_identity::isLoopZDeviceUid(before[key]))
                     continue;
                 require([after[key] isEqual:before[key]],
                         "The original audio selection is still reconnecting.");
@@ -858,6 +894,7 @@ std::vector<AudioInstallEntry> entries(const fs::path& payload) {
     result.push_back({payload / "LoopZ Engine.app", engine});
     return result;
 }
+#include "identity_maintenance.hpp"
 } // namespace
 
 std::string audioValidationDocument(bool publish) {
@@ -955,6 +992,10 @@ NSDictionary* maintainAudioComponents(const fs::path& app, bool allowAudioActiva
             close(fd);
         }
     } lease{lock};
+    require(
+        !fs::exists(support / "identity-migration/context.plist") ||
+            (targetIdentityBuild && (fixture ? fixture->migrateIdentity : kMigrateIdentity)),
+        "Recover the interrupted identity update with its target build before repairing audio.");
     struct stat console{};
     if (fixture)
         console.st_uid = getuid();
@@ -971,7 +1012,14 @@ NSDictionary* maintainAudioComponents(const fs::path& app, bool allowAudioActiva
     };
     const auto* user = getpwuid(console.st_uid);
     require(user && user->pw_dir, "The signed-in account could not be found.");
-    Session session(console.st_uid, fixture ? fixture->root / "home" : fs::path(user->pw_dir));
+    require(!fixture || fixture->accountName.empty() ||
+                (fixture->accountName != "." && fixture->accountName != ".." &&
+                 fixture->accountName.find('/') == std::string::npos),
+            "Invalid fixture account name.");
+    Session session(console.st_uid, fixture ? (fixture->accountName.empty()
+                                                   ? fixture->root / "home"
+                                                   : fixture->root / "Users" / fixture->accountName)
+                                            : fs::path(user->pw_dir));
     struct JobDirectory {
         int fd{-1};
         ~JobDirectory() {
@@ -1017,6 +1065,75 @@ NSDictionary* maintainAudioComponents(const fs::path& app, bool allowAudioActiva
     verifyAudioPayload(snapshot / "LoopZ.app");
     const auto payload = snapshot / "LoopZ.app/Contents/Resources/AudioComponents";
     chmod(snapshot.c_str(), 0711); // Signed, root-owned binaries may run as the console account.
+    const auto staleLocationContext = support / "maintenance-session.plist";
+    if (fs::exists(staleLocationContext) && !fs::exists(support / "maintenance.plist")) {
+        validateInstalledEntry(staleLocationContext, false, console.st_uid);
+        fs::remove(staleLocationContext);
+    }
+    NSDictionary* identityDeferral = nil;
+    const auto withIdentityDeferral = [&](NSDictionary* result) -> NSDictionary* {
+        if (!identityDeferral)
+            return result;
+        NSMutableDictionary* merged = [result mutableCopy];
+        merged[@"audioRepairCompleted"] = result[@"ok"] ?: @NO;
+        [merged addEntriesFromDictionary:identityDeferral];
+        return merged;
+    };
+    if (!(targetIdentityBuild && (fixture ? fixture->migrateIdentity : kMigrateIdentity)) &&
+        fs::exists(support / "identity-rollback-reload.plist")) {
+        validateInstalledEntry(support / "identity-rollback-reload.plist", false, console.st_uid);
+        NSMutableDictionary* pending =
+            [identityPending(@"legacy-reload-recovery-required") mutableCopy];
+        pending[@"audioReloadRequired"] = @YES;
+        pending[@"audioDefaultsPreserved"] = @NO;
+        pending[@"recoveryAction"] = @"run-identity-recovery-build";
+        pending[@"detail"] = @"Finish the pending legacy audio reload with the compatible "
+                             @"identity-recovery build before repairing audio.";
+        return pending;
+    }
+    if (targetIdentityBuild && (fixture ? fixture->migrateIdentity : kMigrateIdentity)) {
+        NSDictionary* result = maintainIdentityComponents(
+            session, jobDirectory.fd, payload, snapshot, allowAudioActivation, user->pw_gid,
+            requireSameUser, identityDeferral);
+        if (result)
+            return withIdentityDeferral(result);
+        if ([identityDeferral[@"identityMigrationPending"] isEqual:@YES] &&
+            !legacyRepairPayloadCompatible(LOOPZ_ID_BUNDLES_ENGINE, LOOPZ_ID_BUNDLES_ROUTING_BROKER,
+                                           LOOPZ_ID_BUNDLES_DRIVER_COMBINED)) {
+            NSMutableDictionary* pending = [identityDeferral mutableCopy];
+            pending[@"deferredReason"] = identityDeferral[@"code"];
+            pending[@"code"] = @"repair-payload-unavailable";
+            pending[@"identityMigrationState"] = @"repair-payload-unavailable";
+            pending[@"detail"] =
+                @"Use a LoopZ build with matching legacy audio components to repair this "
+                @"installation. Identity migration is deferred until setup prerequisites are met.";
+            return pending;
+        }
+        if ([identityDeferral[@"identityMigrationPending"] isEqual:@YES]) {
+            verify(payload / "LoopZ Engine.app", @LOOPZ_ID_LEGACY_ENGINE, false, true);
+            verify(payload / "loopz-routing-broker", @LOOPZ_ID_LEGACY_ROUTING_BROKER, false, true);
+            verify(payload / "LoopZAudio.driver", @LOOPZ_ID_LEGACY_DRIVER, false, true);
+        }
+    }
+    // This admission rule is independent of migration enablement: a target
+    // payload cannot repair jobs that still publish legacy Mach services.
+    if (targetIdentityBuild &&
+        (fs::exists(daemon.parent_path() / LOOPZ_ID_LEGACY_ROUTING_PLIST) ||
+         fs::exists(daemon.parent_path() / LOOPZ_ID_LEGACY_BRIDGE_PLIST) ||
+         (fs::exists(session.job) &&
+          [plist(session.job)[@"Label"] isEqual:@LOOPZ_ID_LEGACY_SESSION_JOB_LABEL])) &&
+        !legacyRepairPayloadCompatible(LOOPZ_ID_BUNDLES_ENGINE, LOOPZ_ID_BUNDLES_ROUTING_BROKER,
+                                       LOOPZ_ID_BUNDLES_DRIVER_COMBINED)) {
+        NSMutableDictionary* pending = [identityPending(@"repair-payload-unavailable") mutableCopy];
+        pending[@"deferredReason"] = fs::exists(support / "maintenance.plist")
+                                         ? @"engine-location-recovery-required"
+                                         : @"identity-migration-disabled";
+        if (fs::exists(support / "maintenance.plist"))
+            pending[@"recoveryAction"] = @"run-compatible-legacy-repair";
+        pending[@"detail"] = @"Repair this legacy installation with a LoopZ build containing "
+                             @"matching legacy audio components. Identity migration is disabled.";
+        return pending;
+    }
     auto plan = entries(payload);
     bool prepared = false, filesPromoted = false, recovered = false, rollbackCompleted = false;
     AudioCatalog catalog(payload);
@@ -1165,6 +1282,8 @@ NSDictionary* maintainAudioComponents(const fs::path& app, bool allowAudioActiva
         @"loaded" : @(session.loaded),
         @"routes" : @(session.savedRoutes.c_str())
     } mutableCopy];
+    record[@"transactionKind"] =
+        accountUsesLegacy(session.expectedJob, legacy) ? @"engine-location" : @"audio-repair";
     record[@"legacyTarget"] = @(engine == legacy);
     record[@"rewriteJob"] = @(rewriteJob);
     record[@"retireLegacy"] = @(retireLegacy);
@@ -1323,14 +1442,14 @@ NSDictionary* maintainAudioComponents(const fs::path& app, bool allowAudioActiva
             session.restore(false);
             if (!fs::exists(support / "maintenance.plist"))
                 fs::remove(context);
-            return @{
+            return withIdentityDeferral(@{
                 @"ok" : @YES,
                 @"activationRequired" : @YES,
                 @"validationPending" : @YES,
                 @"savedGraphPreserved" : @YES,
                 @"coreAudioPreserved" : @YES,
                 @"audioDefaultsPreserved" : @YES
-            };
+            });
         };
         const auto activate = [&] {
             require(allowAudioActivation && !audioServiceActivated,
@@ -1398,7 +1517,7 @@ NSDictionary* maintainAudioComponents(const fs::path& app, bool allowAudioActiva
         fs::remove(support / "restart-required");
         fs::remove(support / "activation-required.plist");
         fs::remove(context);
-        return @{
+        return withIdentityDeferral(@{
             @"ok" : @YES,
             @"migrationPending" : @(pendingMigration),
             @"mode" : @"native-audio-maintenance",
@@ -1412,7 +1531,7 @@ NSDictionary* maintainAudioComponents(const fs::path& app, bool allowAudioActiva
             @"captureOpened" : @NO,
             @"physicalMonitorsOpened" : @NO,
             @"audioDefaultsPreserved" : @YES
-        };
+        });
     } catch (const AudioMaintenanceInterruption&) {
         throw;
     } catch (...) {

@@ -33,6 +33,7 @@ add_executable(loopz-desktop MACOSX_BUNDLE
   bridge.mm
   resources.mm
   login.mm
+  identity_account.mm
   diagnostics.mm
   release_updates.mm
   audio_maintenance_client.mm)
@@ -60,6 +61,21 @@ add_custom_command(TARGET loopz-desktop POST_BUILD
     "$<TARGET_BUNDLE_DIR:loopz-desktop>/Contents/Resources/LoopZ.icns"
   COMMAND /usr/bin/codesign --force --sign - --timestamp=none "$<TARGET_BUNDLE_DIR:loopz-desktop>"
   VERBATIM)
+
+if("${LOOPZ_ID_BUNDLES_EDITOR}" STREQUAL "${LOOPZ_ID_TARGET_BUNDLES_EDITOR}")
+  # Lookup/unregistration handles only: migration never registers these aliases.
+  # Keeping their frozen names in the sealed bundle lets SMAppService address
+  # old BTM items while the target registrations are approved and verified.
+  set_property(TARGET loopz-desktop APPEND PROPERTY LINK_DEPENDS
+    "${PROJECT_BINARY_DIR}/packaging/legacy-login-agent.plist"
+    "${PROJECT_BINARY_DIR}/packaging/legacy-audio-maintenance.plist")
+  add_custom_command(TARGET loopz-desktop POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_BUNDLE_DIR:loopz-desktop>/Contents/Library/LaunchDaemons"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${PROJECT_BINARY_DIR}/packaging/legacy-login-agent.plist" "$<TARGET_BUNDLE_DIR:loopz-desktop>/Contents/Library/LaunchAgents/${LOOPZ_ID_LEGACY_LOGIN_PLIST}"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${PROJECT_BINARY_DIR}/packaging/legacy-audio-maintenance.plist" "$<TARGET_BUNDLE_DIR:loopz-desktop>/Contents/Library/LaunchDaemons/${LOOPZ_ID_LEGACY_SETUP_PLIST}"
+    COMMAND /usr/bin/codesign --force --sign - --timestamp=none "$<TARGET_BUNDLE_DIR:loopz-desktop>"
+    VERBATIM)
+endif()
 
 # Managed privileged maintenance service; the packager supplies its sealed payload.
 add_library(loopz_audio_maintenance STATIC audio_maintenance.mm audio_maintenance_service.mm catalog_channel.cpp maintenance_files.mm maintenance_host_policy.cpp)

@@ -11,7 +11,11 @@ namespace loopz::macos {
 struct AudioMaintenanceInterruption : std::exception {};
 struct AudioMaintenanceFixture {
     std::filesystem::path root;
+    std::string accountName; // Optional private Users/<name> console account.
     bool migrateApplicationCapture{false};
+    bool migrateIdentity{false};
+    std::function<NSDictionary*(NSString*)> identityAccount;
+    std::function<NSDictionary*()> identityConsent;
     std::function<SessionCommandResult(const std::vector<std::string>&, bool)> command;
     std::function<void(const std::filesystem::path&, NSString*)> verify;
     std::function<NSDictionary*()> catalog;

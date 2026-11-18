@@ -4,6 +4,8 @@
 #include "../../native/platform/macos/desktop/audio_maintenance.hpp"
 #include "../../native/platform/macos/desktop/audio_maintenance_testing.hpp"
 #include "../../native/platform/macos/desktop/engine_migration.hpp"
+#include "../../native/platform/macos/desktop/identity_migration.hpp"
+#include "../../native/platform/macos/desktop/identity_account.hpp"
 #include <loopz/macos/route_store.hpp>
 #include "../../native/platform/macos/desktop/maintenance_host_policy.hpp"
 #import <Foundation/Foundation.h>
@@ -14,6 +16,32 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+
+// An in-memory defaults adapter: fixtures never read or write this user's
+// actual legacy/target preference domains or ServiceManagement registrations.
+@interface IdentityFixtureDefaults : NSUserDefaults
+@property(strong) NSMutableDictionary* domains;
+@end
+@implementation IdentityFixtureDefaults
+- (instancetype)init {
+    self = [super init];
+    if (self)
+        self.domains = [NSMutableDictionary dictionary];
+    return self;
+}
+- (NSDictionary*)persistentDomainForName:(NSString*)name {
+    return self.domains[name];
+}
+- (void)setPersistentDomain:(NSDictionary*)domain forName:(NSString*)name {
+    self.domains[name] = [domain copy];
+}
+- (void)removePersistentDomainForName:(NSString*)name {
+    [self.domains removeObjectForKey:name];
+}
+- (BOOL)synchronize {
+    return YES;
+}
+@end
 
 namespace {
 namespace fs = std::filesystem;
@@ -463,6 +491,1288 @@ struct MaintenanceFixture : Fixture {
         return maintainAudioComponents(app, activate, getuid(), adapters);
     }
 };
+
+struct IdentityMaintenanceFixture : MaintenanceFixture {
+    NSMutableDictionary* jobs = [NSMutableDictionary dictionary];
+    IdentityFixtureDefaults* defaults = [IdentityFixtureDefaults new];
+    int legacyLogin{1}, targetLogin{0}, registrationResult{1};
+    bool foreignArguments{false};
+    bool applicationConsent{true}, microphoneConsent{true}, failLegacyBootstrap{false};
+    bool emulateVirtualReload{false};
+    std::string activeDriver{"old-driver"};
+    int registrations{0};
+    IdentityAccountOperations account;
+    fs::path oldDaemon = root / "LaunchDaemons/" LOOPZ_ID_LEGACY_ROUTING_PLIST;
+    std::vector<std::string> phases;
+    IdentityMaintenanceFixture(bool capture = false)
+        : MaintenanceFixture(capture),
+          account{defaults, job.parent_path().parent_path() / "identity-defaults-rollback.plist",
+                  [&](bool old) {
+                      return old ? legacyLogin : targetLogin;
+                  },
+                  [&](bool old, bool enable) {
+                      if (!old && enable)
+                          ++registrations;
+                      (old ? legacyLogin : targetLogin) = enable ? registrationResult : 0;
+                  }} {
+        adapters.migrateIdentity = true;
+        adapters.identityConsent = [&] {
+            return @{
+                @"microphone" : microphoneConsent ? @"authorized" : @"denied",
+                @"applicationCapture" : applicationConsent ? @"authorized" : @"not-determined"
+            };
+        };
+        baseline = @"authorized";
+        fs::remove(root / "LaunchDaemons/" LOOPZ_ID_LAUNCHD_PLISTS_ROUTING_DAEMON);
+        NSMutableDictionary* old = [definition(legacy) mutableCopy];
+        old[@"Label"] = @LOOPZ_ID_LEGACY_SESSION_JOB_LABEL;
+        old[@"MachServices"] = @{@LOOPZ_ID_LEGACY_EDITOR_CONTROL : @YES};
+        writePlist(job, old);
+        if (!capture) {
+            auto document = decodeRouteDocumentJSON(get(routes));
+            loopz::SourceRouting source;
+            source.id = "input";
+            document.devices[0].routing.sources.push_back(source);
+            document.devices[0].bindings.push_back(
+                {"input", loopz::SourceKind::InputDevice, "com.lexasoft.loopz.device.old"});
+            put(routes, encodeRouteDocumentJSON(document));
+            fs::copy_file(routes, routes.string() + ".backup");
+            chmod(routes.c_str(), 0600);
+            chmod((routes.string() + ".backup").c_str(), 0600);
+        }
+        addJob(std::string("gui/") + std::to_string(getuid()) +
+                   "/" LOOPZ_ID_LEGACY_SESSION_JOB_LABEL,
+               job, old);
+        writePlist(oldDaemon, daemonDefinition(true));
+        addJob("system/" LOOPZ_ID_LEGACY_ROUTING_DAEMON_LABEL, oldDaemon, daemonDefinition(true));
+        writePlist(payload / LOOPZ_ID_LAUNCHD_PLISTS_ROUTING_DAEMON, daemonDefinition(false));
+        [defaults setPersistentDomain:@{
+            @"savedMix" : @{@"defaultOutput" : @"com.lexasoft.loopz.device.fixture"},
+            @"AutomaticReleaseChecks" : @NO,
+            @"loginChoice" : @YES
+        }
+                              forName:@LOOPZ_ID_LEGACY_EDITOR_DEFAULTS_SUITE];
+        adapters.identityAccount = [&](NSString* action) {
+            auto operations = account;
+            operations.preferencesOnly = [action hasSuffix:@"-defaults"];
+            return identityAccountAction(action, operations);
+        };
+        adapters.command = [&](const auto& args, bool) {
+            return executeIdentity(args);
+        };
+        adapters.activate = [&] {
+            assert(jobs[@"system/" LOOPZ_ID_TARGET_LAUNCHD_LABELS_ROUTING_DAEMON] ||
+                   fs::exists(support / "identity-rollback-reload.plist"));
+            ++activations;
+            activeDriver = get(installedDriver / "binary");
+            if (emulateVirtualReload)
+                currentDefault = activeDriver == "new-driver"
+                                     ? @"io.s-dev.loopz.device.fixture"
+                                     : @"com.lexasoft.loopz.device.fixture";
+        };
+        adapters.restoreDefaults = [&](NSDictionary* before) {
+            if (emulateVirtualReload && activeDriver == "new-driver" &&
+                [before[@"defaultOutput"] hasPrefix:@"com.lexasoft.loopz.device."])
+                throw std::runtime_error("legacy UID unavailable until explicit reload");
+            ++defaultsRestored;
+            currentDefault = before[@"defaultOutput"];
+        };
+        adapters.checkpoint = [&](const char* phase) {
+            phases.emplace_back(phase);
+        };
+    }
+    NSDictionary* daemonDefinition(bool old) {
+        return @{
+            @"AssociatedBundleIdentifiers" :
+                @[ old ? @LOOPZ_ID_LEGACY_EDITOR : @LOOPZ_ID_TARGET_BUNDLES_EDITOR ],
+            @"Label" : old ? @LOOPZ_ID_LEGACY_ROUTING_DAEMON_LABEL
+                           : @LOOPZ_ID_TARGET_LAUNCHD_LABELS_ROUTING_DAEMON,
+            @"ProgramArguments" : @[
+                @((support / "loopz-routing-broker").c_str()), @"--engine-requirement",
+                old ? @LOOPZ_ID_P1_ENGINE_REQUIREMENT
+                    : @"anchor apple generic and " LOOPZ_ID_PIN_BUNDLES_ENGINE
+                       " and certificate leaf[subject.OU] = \"" LOOPZ_ID_TEAM_ID
+                       "\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
+            ],
+            @"MachServices" : @{
+                (old ? @LOOPZ_ID_LEGACY_ROUTING_BRIDGE
+                     : @LOOPZ_ID_TARGET_MACH_SERVICES_ROUTING_AUDIO_SERVER_PLUGIN) : @YES
+            },
+            @"KeepAlive" : @YES,
+            @"RunAtLoad" : @YES,
+            @"ProcessType" : @"Background",
+            @"ThrottleInterval" : @3
+        };
+    }
+    void addJob(const std::string& label, const fs::path& path, NSDictionary* definition) {
+        jobs[@(label.c_str())] = @{@"path" : @(path.c_str()), @"definition" : definition};
+    }
+    void addLegacyBridge() {
+        const auto path = root / "LaunchDaemons/" LOOPZ_ID_LEGACY_BRIDGE_PLIST;
+        NSDictionary* definition = @{
+            @"Label" : @LOOPZ_ID_LEGACY_BRIDGE,
+            @"ProgramArguments" : @[
+                @((support / "loopz-broker").c_str()), @"--engine-requirement",
+                @"identifier \"" LOOPZ_ID_LEGACY_ENGINE
+                 "\" and cdhash H\"0000000000000000000000000000000000000000\"",
+                @"--control-requirement",
+                @"identifier \"" LOOPZ_ID_LEGACY_INSTALL_CHECK
+                 "\" and cdhash H\"0000000000000000000000000000000000000000\""
+            ],
+            @"MachServices" : @{@LOOPZ_ID_LEGACY_BRIDGE : @YES},
+            @"KeepAlive" : @YES,
+            @"RunAtLoad" : @YES,
+            @"ProcessType" : @"Background",
+            @"ThrottleInterval" : @3
+        };
+        writePlist(path, definition);
+        put(support / "loopz-broker", "signed-legacy-bridge");
+        addJob("system/" LOOPZ_ID_LEGACY_BRIDGE, path, definition);
+    }
+    SessionCommandResult executeIdentity(const std::vector<std::string>& args) {
+        if (args[0] != "/bin/launchctl")
+            return MaintenanceFixture::execute(args);
+        const bool userJob = args[2].find("gui/") == 0;
+        NSString* label = @(args[2].c_str());
+        if (args[1] == "print") {
+            NSDictionary* item = jobs[label];
+            if (!item)
+                return {113, "Could not find service"};
+            NSArray* arguments = item[@"definition"][@"ProgramArguments"];
+            std::string out = "path = " + std::string([item[@"path"] UTF8String]) +
+                              "\nprogram = " + [arguments[0] UTF8String] + "\narguments = {\n";
+            for (NSString* arg in arguments)
+                out += std::string(arg.UTF8String) + "\n";
+            return {0, out + (foreignArguments ? "--foreign\n" : "") + "}\n"};
+        }
+        if (args[1] == "bootout") {
+            [jobs removeObjectForKey:label];
+            if (userJob) {
+                loaded = false;
+                ++stops;
+            }
+            return {0, ""};
+        }
+        assert(args[1] == "bootstrap");
+        if (failLegacyBootstrap && args[3] == oldDaemon.string())
+            return {1, "fixture legacy bootstrap failure"};
+        NSDictionary* definition = readPlist(args[3]);
+        assert(definition);
+        addJob(args[2] + "/" + [definition[@"Label"] UTF8String], args[3], definition);
+        if (userJob) {
+            loaded = true;
+            ++bootstraps;
+        }
+        return {0, ""};
+    }
+    void assertLegacy() {
+        assert([readPlist(job)[@"Label"] isEqual:@LOOPZ_ID_LEGACY_SESSION_JOB_LABEL]);
+        assert(jobs[@("system/" LOOPZ_ID_LEGACY_ROUTING_DAEMON_LABEL)]);
+        assert(jobs[@(
+            (std::string("gui/") + std::to_string(getuid()) + "/" LOOPZ_ID_LEGACY_SESSION_JOB_LABEL)
+                .c_str())]);
+        assert(fs::exists(legacy) && get(installedDriver / "binary") == "old-driver");
+        assert([defaults
+            persistentDomainForName:@LOOPZ_ID_LEGACY_EDITOR_DEFAULTS_SUITE][@"loginChoice"]);
+        assert(legacyLogin == 1);
+    }
+};
+
+void identityMigrationRegressions() {
+    assert(!kMigrateIdentity);
+    NSDictionary* mapped = identityMappedSettings(@{
+        @"defaultOutput" : @"com.lexasoft.loopz.device.fixture",
+        @"physical" : @{@"uid" : @"USB:original"},
+        @"name" : @"com.lexasoft.loopz.device.fixture",
+        @"bindings" : @[
+            @{@"kind" : @"input-device", @"selector" : @"com.lexasoft.loopz.device.old"},
+            @{@"kind" : @"application", @"selector" : @"com.lexasoft.loopz.device.app"}
+        ]
+    });
+    assert([mapped[@"defaultOutput"] isEqual:@"io.s-dev.loopz.device.fixture"]);
+    assert([mapped[@"physical"][@"uid"] isEqual:@"USB:original"]);
+    assert([mapped[@"name"] isEqual:@"com.lexasoft.loopz.device.fixture"]);
+    assert([mapped[@"bindings"][0][@"selector"] isEqual:@"io.s-dev.loopz.device.old"]);
+    assert([mapped[@"bindings"][1][@"selector"] isEqual:@"com.lexasoft.loopz.device.app"]);
+    if (!targetIdentityBuild)
+        return;
+    std::vector<std::string> phases;
+    {
+        IdentityMaintenanceFixture f;
+        put(f.root / "Users/.localized", "");
+        auto result = f.run(true);
+        assert([result[@"identityMigrated"] isEqual:@YES]);
+        assert([result[@"consentRepromptExpected"] isEqual:@YES]);
+        assert(f.activations == 1 && f.legacyLogin == 0 && f.targetLogin == 1);
+        assert(!fs::exists(f.oldDaemon) && !fs::exists(f.legacy));
+        assert([f.defaults
+            persistentDomainForName:@LOOPZ_ID_TARGET_DEFAULTS_SUITES_EDITOR_STANDARD_DOMAIN]
+                   [@"savedMix"][@"defaultOutput"]);
+        assert(!fs::exists(f.account.snapshot));
+        const auto graph = decodeRouteDocumentJSON(get(f.routes));
+        const auto backup = decodeRouteDocumentJSON(get(f.routes.string() + ".backup"));
+        assert(graph.devices[0].bindings[0].selector == "io.s-dev.loopz.device.old");
+        assert(backup.devices[0].bindings[0].selector == "io.s-dev.loopz.device.old");
+        phases = f.phases;
+        auto again = f.run();
+        assert([again[@"ok"] isEqual:@YES]);
+        assert(f.activations == 1);
+    }
+    // Every durable orchestration step and every individual file's before-
+    // backup, between-renames, after-publish and retirement windows is replayed.
+    for (const auto& interrupted : phases) {
+        IdentityMaintenanceFixture f;
+        f.addLegacyBridge();
+        bool hit = false;
+        f.adapters.checkpoint = [&](const char* phase) {
+            if (interrupted == phase) {
+                hit = true;
+                throw AudioMaintenanceInterruption();
+            }
+        };
+        bool stopped = false;
+        try {
+            f.run(true);
+        } catch (const AudioMaintenanceInterruption&) {
+            stopped = true;
+        }
+        assert(hit && stopped);
+        f.adapters.checkpoint = {};
+        NSDictionary* result = f.run(true);
+        const bool committed = interrupted.find("identity-file-committed-") == 0 ||
+                               interrupted == "identity-file-commit-observed";
+        const bool resumed =
+            interrupted == "identity-snapshot" || interrupted == "identity-account-preparing" ||
+            interrupted == "identity-account-prepared" || interrupted == "identity-prepared" ||
+            interrupted.find("identity-file-prepared-") == 0;
+        if (committed || resumed) {
+            assert([result[@"identityMigrated"] isEqual:@YES] && f.targetLogin == 1 &&
+                   f.legacyLogin == 0);
+            assert(f.registrations == 1);
+            assert(!fs::exists(f.support / "loopz-broker"));
+        } else {
+            assert([result[@"code"] isEqual:@"identity-recovered"] ||
+                   [result[@"activationRequired"] isEqual:@YES]);
+            f.assertLegacy();
+            assert(get(f.support / "loopz-broker") == "signed-legacy-bridge");
+            assert(f.jobs[@"system/" LOOPZ_ID_LEGACY_BRIDGE]);
+            assert(
+                [[f.defaults
+                    persistentDomainForName:@LOOPZ_ID_TARGET_DEFAULTS_SUITES_EDITOR_STANDARD_DOMAIN]
+                    count] == 0);
+            if ([result[@"activationRequired"] isEqual:@YES])
+                assert([f.run(true)[@"legacyReloadCompleted"] isEqual:@YES]);
+            assert([f.run(true)[@"identityMigrated"] isEqual:@YES]);
+        }
+    }
+    {
+        IdentityMaintenanceFixture f;
+        assert([f.run()[@"activationRequired"] isEqual:@YES]);
+        f.assertLegacy();
+        assert(f.activations == 0);
+    }
+    {
+        IdentityMaintenanceFixture f;
+        [f.defaults setPersistentDomain:@{
+            @"AutomaticReleaseChecks" : @YES
+        }
+                                forName:@LOOPZ_ID_TARGET_DEFAULTS_SUITES_EDITOR_STANDARD_DOMAIN];
+        NSDictionary* originalLegacy =
+            [f.defaults persistentDomainForName:@LOOPZ_ID_LEGACY_EDITOR_DEFAULTS_SUITE];
+        assert([f.run(true)[@"identityMigrated"] isEqual:@YES]);
+        NSDictionary* copied = [f.defaults
+            persistentDomainForName:@LOOPZ_ID_TARGET_DEFAULTS_SUITES_EDITOR_STANDARD_DOMAIN];
+        assert([copied[@"AutomaticReleaseChecks"] isEqual:@YES]);
+        assert([copied[@"savedMix"][@"defaultOutput"] isEqual:@"io.s-dev.loopz.device.fixture"]);
+        assert([[f.defaults persistentDomainForName:@LOOPZ_ID_LEGACY_EDITOR_DEFAULTS_SUITE]
+            isEqual:originalLegacy]);
+        [f.defaults setPersistentDomain:@{
+            @"newLegacyValue" : @YES
+        }
+                                forName:@LOOPZ_ID_LEGACY_EDITOR_DEFAULTS_SUITE];
+        assert([identityAccountAction(@"prepare", f.account)[@"ok"] isEqual:@YES]);
+        assert([identityAccountAction(@"commit", f.account)[@"ok"] isEqual:@YES]);
+        assert([[f.defaults
+            persistentDomainForName:@LOOPZ_ID_TARGET_DEFAULTS_SUITES_EDITOR_STANDARD_DOMAIN]
+            isEqual:copied]);
+    }
+    {
+        IdentityMaintenanceFixture f;
+        const auto uidLabel =
+            std::string("gui/") + std::to_string(getuid()) + "/" LOOPZ_ID_LEGACY_SESSION_JOB_LABEL;
+        [f.jobs removeObjectForKey:@(uidLabel.c_str())];
+        f.loaded = false;
+        assert([f.run(true)[@"identityMigrated"] isEqual:@YES]);
+        assert(f.bootstraps == 0 && !f.loaded);
+    }
+    {
+        IdentityMaintenanceFixture f;
+        f.adapters.validateGraph = [] {
+            throw std::runtime_error("fixture target validation failure");
+        };
+        const auto original = get(f.routes);
+        assert([f.run(true)[@"activationRequired"] isEqual:@YES]);
+        f.assertLegacy();
+        assert(get(f.routes) == original && get(f.routes.string() + ".backup") == original);
+    }
+    {
+        IdentityMaintenanceFixture f;
+        f.registrationResult = 2;
+        auto result = f.run(true);
+        assert([result[@"ok"] isEqual:@NO] &&
+               [result[@"deferredReason"] isEqual:@"approval-required"]);
+        f.assertLegacy();
+        assert(f.stops == 0 && f.activations == 0 && f.targetLogin == 2);
+        f.targetLogin = 1;
+        assert([f.run(true)[@"identityMigrated"] isEqual:@YES]);
+        assert(f.registrations == 1);
+    }
+    for (NSString* permission in @[ @"not-determined", @"denied" ]) {
+        IdentityMaintenanceFixture f;
+        f.consentLost = true;
+        f.adapters.checkpoint = [&](const char* phase) {
+            if (std::string_view(phase) == "identity-promoted")
+                f.baseline = permission;
+        };
+        auto pending = f.run(true);
+        assert([pending[@"code"] isEqual:@"activation-required"]);
+        assert([pending[@"consentRepromptExpected"] isEqual:@YES]);
+        f.assertLegacy();
+    }
+    for (bool rollback : {false, true}) {
+        IdentityMaintenanceFixture f;
+        f.addLegacyBridge();
+        if (rollback)
+            f.adapters.validateGraph = [] {
+                throw std::runtime_error("fixture bridge rollback");
+            };
+        if (rollback) {
+            assert([f.run(true)[@"activationRequired"] isEqual:@YES]);
+            f.assertLegacy();
+            assert(get(f.support / "loopz-broker") == "signed-legacy-bridge");
+            assert(f.jobs[@"system/" LOOPZ_ID_LEGACY_BRIDGE]);
+        } else {
+            assert([f.run(true)[@"identityMigrated"] isEqual:@YES]);
+            assert(!fs::exists(f.support / "loopz-broker"));
+            assert(!fs::exists(f.root / "LaunchDaemons/" LOOPZ_ID_LEGACY_BRIDGE_PLIST));
+        }
+    }
+    {
+        IdentityMaintenanceFixture f;
+        f.legacyLogin = 3;
+        assert([f.run(true)[@"deferredReason"] isEqual:@"legacy-login-status-unavailable"]);
+        assert(fs::exists(f.account.snapshot) && f.stops == 0 && f.activations == 0);
+    }
+    {
+        IdentityMaintenanceFixture f;
+        f.addLegacyBridge();
+        const auto path = f.root / "LaunchDaemons/" LOOPZ_ID_LEGACY_BRIDGE_PLIST;
+        NSMutableDictionary* altered = [readPlist(path) mutableCopy];
+        NSMutableArray* arguments = [altered[@"ProgramArguments"] mutableCopy];
+        arguments[2] = @"identifier \"comXlexasoftXloopzXengine\" and cdhash "
+                       @"H\"0000000000000000000000000000000000000000\"";
+        altered[@"ProgramArguments"] = arguments;
+        writePlist(path, altered);
+        rejects([&] {
+            f.run(true);
+        });
+        assert(f.stops == 0 && f.activations == 0);
+    }
+    {
+        IdentityMaintenanceFixture f(true);
+        f.captureFails = true;
+        assert([f.run(true)[@"activationRequired"] isEqual:@YES]);
+        f.assertLegacy();
+    }
+    {
+        IdentityMaintenanceFixture f;
+        const auto other =
+            f.root / "Users/other/Library/Application Support/LoopZ/Session/engine.plist";
+        fs::create_directories(other.parent_path());
+        writePlist(other, readPlist(f.job));
+        assert([f.run(true)[@"deferredReason"] isEqual:@"other-account-pending"]);
+        f.assertLegacy();
+        assert(f.stops == 0 && f.activations == 0 && !fs::exists(f.account.snapshot));
+    }
+    {
+        IdentityMaintenanceFixture f;
+        f.foreignArguments = true;
+        rejects([&] {
+            f.run(true);
+        });
+        assert(f.stops == 0 && get(f.installedDriver / "binary") == "old-driver");
+    }
+    {
+        IdentityMaintenanceFixture f;
+        NSMutableDictionary* foreign = [readPlist(f.oldDaemon) mutableCopy];
+        foreign[@"EnvironmentVariables"] = @{@"DYLD_INSERT_LIBRARIES" : @"bad"};
+        writePlist(f.oldDaemon, foreign);
+        rejects([&] {
+            f.run(true);
+        });
+        assert(f.stops == 0);
+    }
+    {
+        IdentityMaintenanceFixture f;
+        f.adapters.migrateIdentity = false;
+        // Gate-off target payload must refuse legacy repair before mutation.
+        int calls = 0;
+        f.adapters.identityAccount = [&](NSString*) {
+            ++calls;
+            return @{@"ok" : @YES};
+        };
+        assert([f.run()[@"code"] isEqual:@"repair-payload-unavailable"]);
+        assert(calls == 0 && f.activations == 0 && !fs::exists(f.support / "identity-migration"));
+        assert([readPlist(f.job)[@"Label"] isEqual:@LOOPZ_ID_LEGACY_SESSION_JOB_LABEL]);
+    }
+    std::printf("identity migration: %zu interruption checkpoints passed\n", phases.size());
+}
+
+void identityReviewRegressions() {
+    assert(legacyRepairPayloadCompatible(LOOPZ_ID_LEGACY_ENGINE, LOOPZ_ID_LEGACY_ROUTING_BROKER,
+                                         LOOPZ_ID_LEGACY_DRIVER));
+    assert(!legacyRepairPayloadCompatible(LOOPZ_ID_TARGET_BUNDLES_ENGINE,
+                                          LOOPZ_ID_TARGET_BUNDLES_ROUTING_BROKER,
+                                          LOOPZ_ID_TARGET_BUNDLES_DRIVER_COMBINED));
+    {
+        IdentityMaintenanceFixture f;
+        assert([identityAccountAction(@"prepare", f.account)[@"ok"] isEqual:@YES]);
+        NSMutableDictionary* live = [[f.defaults
+            persistentDomainForName:@LOOPZ_ID_TARGET_DEFAULTS_SUITES_EDITOR_STANDARD_DOMAIN]
+            mutableCopy];
+        live[@"NSWindow Frame LoopZ"] = @"later editor state";
+        [f.defaults setPersistentDomain:live
+                                forName:@LOOPZ_ID_TARGET_DEFAULTS_SUITES_EDITOR_STANDARD_DOMAIN];
+        assert([identityAccountAction(@"prepare", f.account)[@"ok"] isEqual:@YES]);
+        assert([identityAccountAction(@"rollback", f.account)[@"ok"] isEqual:@YES]);
+        NSDictionary* after = [f.defaults
+            persistentDomainForName:@LOOPZ_ID_TARGET_DEFAULTS_SUITES_EDITOR_STANDARD_DOMAIN];
+        assert(after.count == 1 && [after[@"NSWindow Frame LoopZ"] isEqual:@"later editor state"]);
+    }
+    {
+        IdentityMaintenanceFixture f;
+        f.legacyLogin = 0;
+        f.account.legacyLoginKnown = [] {
+            return false;
+        };
+        assert([identityAccountAction(@"prepare", f.account)[@"code"]
+            isEqual:@"legacy-login-choice-required"]);
+        assert(f.targetLogin == 0 && f.registrations == 0);
+    }
+    if (!targetIdentityBuild) {
+        MaintenanceFixture f;
+        assert([f.run()[@"ok"] isEqual:@YES]); // Matching legacy payload remains repairable.
+        return;
+    }
+    {
+        IdentityMaintenanceFixture f;
+        f.registrationResult = 2;
+        f.adapters.checkpoint = [](const char* phase) {
+            if (std::string_view(phase) == "identity-account-pending")
+                throw AudioMaintenanceInterruption();
+        };
+        bool interrupted = false;
+        try {
+            f.run(true);
+        } catch (const AudioMaintenanceInterruption&) {
+            interrupted = true;
+        }
+        assert(interrupted && f.targetLogin == 2 && f.stops == 0);
+        f.targetLogin = 1; // Re-registering would STILL return 2: approval must survive.
+        f.adapters.checkpoint = {};
+        assert([f.run(true)[@"identityMigrated"] isEqual:@YES]);
+        assert(f.registrations == 1 && f.targetLogin == 1);
+    }
+    {
+        IdentityMaintenanceFixture f;
+        f.adapters.checkpoint = [&](const char* phase) {
+            if (std::string_view(phase) == "identity-user-started") {
+                NSMutableDictionary* live = [[f.defaults
+                    persistentDomainForName:@LOOPZ_ID_TARGET_DEFAULTS_SUITES_EDITOR_STANDARD_DOMAIN]
+                    mutableCopy];
+                live[@"NSWindow Frame LoopZ"] = @"concurrent editor write";
+                [f.defaults
+                    setPersistentDomain:live
+                                forName:@LOOPZ_ID_TARGET_DEFAULTS_SUITES_EDITOR_STANDARD_DOMAIN];
+            }
+        };
+        assert([f.run(true)[@"identityMigrated"] isEqual:@YES]);
+        assert([[f.defaults
+            persistentDomainForName:@LOOPZ_ID_TARGET_DEFAULTS_SUITES_EDITOR_STANDARD_DOMAIN]
+                [@"NSWindow Frame LoopZ"] isEqual:@"concurrent editor write"]);
+    }
+    {
+        IdentityMaintenanceFixture f;
+        f.adapters.validateGraph = [] {
+            throw std::runtime_error("post-activation validation failed");
+        };
+        f.adapters.identityAccount = [&](NSString* action) -> NSDictionary* {
+            if ([action isEqual:@"rollback"]) {
+                f.assertLegacy(); // Mutation: rollback account before services must fail here.
+                throw std::runtime_error("account rollback unavailable");
+            }
+            return identityAccountAction(action, f.account);
+        };
+        auto result = f.run(true);
+        f.assertLegacy();
+        assert([result[@"code"] isEqual:@"account-rollback-pending"]);
+        assert([result[@"legacyServicesRestored"] isEqual:@YES]);
+        assert(fs::exists(f.account.snapshot) &&
+               !fs::exists(f.support / "identity-migration/context.plist"));
+    }
+    {
+        IdentityMaintenanceFixture f;
+        f.adapters.checkpoint = [&](const char* phase) {
+            if (std::string_view(phase) == "identity-user-started") {
+                NSMutableDictionary* live = [[f.defaults
+                    persistentDomainForName:@LOOPZ_ID_TARGET_DEFAULTS_SUITES_EDITOR_STANDARD_DOMAIN]
+                    mutableCopy];
+                live[@"savedMix"] = @{@"userChanged" : @YES};
+                [f.defaults
+                    setPersistentDomain:live
+                                forName:@LOOPZ_ID_TARGET_DEFAULTS_SUITES_EDITOR_STANDARD_DOMAIN];
+            }
+        };
+        f.adapters.validateGraph = [] {
+            throw std::runtime_error("rollback after target preference edit");
+        };
+        assert([f.run(true)[@"activationRequired"] isEqual:@YES]);
+        f.assertLegacy();
+        assert([f.defaults
+            persistentDomainForName:@LOOPZ_ID_TARGET_DEFAULTS_SUITES_EDITOR_STANDARD_DOMAIN]
+                   [@"savedMix"][@"userChanged"]);
+        assert(!fs::exists(f.account.snapshot) &&
+               !fs::exists(f.support / "identity-migration/context.plist"));
+    }
+    {
+        IdentityMaintenanceFixture f;
+        f.adapters.checkpoint = [&](const char* phase) {
+            if (std::string_view(phase) == "identity-committing") {
+                fs::create_directory(
+                    f.legacy); // A retirement digest fails; rollback can preserve this conflict.
+                put(f.legacy / "external", "preserve me");
+                f.failLegacyBootstrap = true;
+            }
+        };
+        rejects([&] {
+            f.run(true);
+        });
+        const auto context = f.support / "identity-migration/context.plist";
+        assert([readPlist(context)[@"phase"] isEqual:@"identity-rolling-back"]);
+        assert(![readPlist(context)[@"commitObserved"] isEqual:@YES]);
+        assert(!fs::exists(f.support / "identity-migration/maintenance.plist"));
+        f.failLegacyBootstrap = false;
+        f.adapters.checkpoint = {};
+        assert([f.run(true)[@"activationRequired"] isEqual:@YES]);
+        f.assertLegacy();
+    }
+    {
+        IdentityMaintenanceFixture f;
+        f.adapters.validateGraph = [] {
+            throw std::runtime_error("post-activation failure");
+        };
+        f.emulateVirtualReload = true;
+        f.currentDefault = @"com.lexasoft.loopz.device.fixture";
+        auto result = f.run(true);
+        assert([result[@"activationRequired"] isEqual:@YES] &&
+               [result[@"audioReloadRequired"] isEqual:@YES]);
+        assert(fs::exists(f.support / "activation-required.plist") &&
+               fs::exists(f.support / "identity-rollback-reload.plist"));
+        f.assertLegacy();
+        const int activated = f.activations;
+        assert([f.run()[@"activationRequired"] isEqual:@YES] && f.activations == activated);
+        assert([f.run(true)[@"legacyReloadCompleted"] isEqual:@YES]);
+        assert(f.activations == activated + 1 &&
+               !fs::exists(f.support / "identity-rollback-reload.plist"));
+        assert([f.currentDefault isEqual:@"com.lexasoft.loopz.device.fixture"]);
+    }
+    for (bool application : {false, true}) {
+        IdentityMaintenanceFixture f(application);
+        f.microphoneConsent = application;
+        f.applicationConsent = !application;
+        auto result = f.run(true);
+        assert([result[@"code"] isEqual:@"consent-reprompt-expected"]);
+        assert([result[@"preMigrationConsentRequired"] isEqual:@YES]);
+        assert(f.stops == 0 && f.activations == 0 && f.registrations == 0);
+        f.assertLegacy();
+    }
+    {
+        IdentityMaintenanceFixture f;
+        f.run();
+        assert(f.stops == 0 && f.bootstraps == 0 && f.activations == 0 && f.registrations == 0);
+    }
+    {
+        IdentityMaintenanceFixture f;
+        writePlist(f.support / "maintenance-session.plist", @{@"stale" : @YES});
+        assert([f.run(true)[@"identityMigrated"] isEqual:@YES]);
+        assert(!fs::exists(f.support / "maintenance-session.plist"));
+    }
+    for (bool defaultsOnly : {false, true}) {
+        IdentityMaintenanceFixture f;
+        const auto other = f.root / "Users/other";
+        const auto path =
+            defaultsOnly
+                ? other / "Library/Preferences/" LOOPZ_ID_LEGACY_EDITOR_DEFAULTS_SUITE ".plist"
+                : other / "Library/Application Support/LoopZ/routes.json";
+        fs::create_directories(path.parent_path());
+        put(path, defaultsOnly ? "legacy account state" : get(f.routes));
+        auto result = f.run(true);
+        assert([result[@"code"] isEqual:@"repair-payload-unavailable"] &&
+               [result[@"deferredReason"] isEqual:@"other-account-pending"]);
+        assert(f.stops == 0 && f.activations == 0 && f.registrations == 0);
+        assert(!fs::exists(f.support / "identity-migration"));
+        assert(defaultsOnly ? get(path) == "legacy account state" : get(path) == get(f.routes));
+    }
+    {
+        IdentityMaintenanceFixture f;
+        f.adapters.checkpoint = [&](const char* phase) {
+            if (std::string_view(phase) == "identity-user-started") {
+                const auto path =
+                    f.root / "Users/late/Library/Application Support/LoopZ/routes.json";
+                fs::create_directories(path.parent_path());
+                auto legacyGraph = decodeRouteDocumentJSON(get(f.routes));
+                legacyGraph.devices[0].bindings[0].selector = "com.lexasoft.loopz.device.late";
+                put(path, encodeRouteDocumentJSON(legacyGraph));
+            }
+        };
+        assert([f.run(true)[@"activationRequired"]
+            isEqual:@YES]); // Must not retire after account admission changes.
+        f.assertLegacy();
+    }
+    {
+        IdentityMaintenanceFixture f;
+        f.adapters.checkpoint = [](const char* phase) {
+            if (std::string_view(phase) == "identity-file-commit-observed")
+                throw AudioMaintenanceInterruption();
+        };
+        try {
+            f.run(true);
+        } catch (const AudioMaintenanceInterruption&) {
+        }
+        [f.jobs removeAllObjects]; // A reboot: support/Session is not auto-loaded.
+        f.loaded = false;
+        f.adapters.checkpoint = {};
+        assert([f.run(true)[@"identityMigrated"] isEqual:@YES]);
+        assert(f.jobs[@"system/" LOOPZ_ID_TARGET_LAUNCHD_LABELS_ROUTING_DAEMON]);
+        assert(f.jobs[@((std::string("gui/") + std::to_string(getuid()) +
+                         "/" LOOPZ_ID_TARGET_LAUNCHD_LABELS_USER_SESSION)
+                            .c_str())]);
+    }
+    {
+        IdentityMaintenanceFixture f;
+        [f.jobs removeObjectForKey:@((std::string("gui/") + std::to_string(getuid()) +
+                                      "/" LOOPZ_ID_LEGACY_SESSION_JOB_LABEL)
+                                         .c_str())];
+        f.loaded = false;
+        fs::remove_all(f.job.parent_path());
+        assert([f.run(true)[@"identityMigrated"] isEqual:@YES]);
+        assert(f.bootstraps == 0);
+        assert([f.defaults
+            persistentDomainForName:@LOOPZ_ID_TARGET_DEFAULTS_SUITES_EDITOR_STANDARD_DOMAIN]
+                   [@"savedMix"]);
+    }
+    std::puts("identity review regressions passed");
+}
+
+void identityRereviewRegressions() {
+    assert(!identityHelperRetirementAllowed(
+        @{@"ok" : @YES,
+          @"legacyReloadCompleted" : @YES,
+          @"identityMigrated" : @NO}));
+    assert(!identityHelperRetirementAllowed(
+        @{@"ok" : @YES,
+          @"identityMigrated" : @NO,
+          @"targetIdentityVerified" : @YES}));
+    assert(!identityHelperRetirementAllowed(@{@"ok" : @YES}));
+    assert(!identityHelperRetirementAllowed(@{@"ok" : @YES, @"identityMigrated" : @YES}));
+    assert(identityHelperRetirementAllowed(
+        @{@"ok" : @YES,
+          @"identityMigrated" : @YES,
+          @"targetIdentityVerified" : @YES}));
+    assert(!identityHelperRetirementAllowed(@{
+        @"ok" : @YES,
+        @"identityMigrated" : @YES,
+        @"targetIdentityVerified" : @YES,
+        @"identityMigrationPending" : @YES
+    }));
+    if (!targetIdentityBuild)
+        return;
+    {
+        IdentityMaintenanceFixture f;
+        f.adapters.migrateIdentity = false;
+        auto result = f.run(true);
+        assert([result[@"code"] isEqual:@"repair-payload-unavailable"]);
+        assert(f.stops == 0 && f.activations == 0 && f.registrations == 0);
+        assert(get(f.installedDriver / "binary") == "old-driver");
+        f.assertLegacy();
+    }
+    {
+        IdentityMaintenanceFixture f;
+        f.adapters.validateGraph = [] {
+            throw std::runtime_error("rollback for stale reload fixture");
+        };
+        assert([f.run(true)[@"audioReloadRequired"] isEqual:@YES]);
+        f.adapters.migrateIdentity = false;
+        auto off = f.run();
+        assert([off[@"code"] isEqual:@"legacy-reload-recovery-required"]);
+        const int activations = f.activations;
+        put(f.installedDriver / "binary", "updated legacy driver");
+        f.adapters.migrateIdentity = true;
+        auto changed = f.run();
+        assert([changed[@"code"] isEqual:@"legacy-reload-state-changed"]);
+        assert(f.activations == activations &&
+               fs::exists(f.support / "identity-rollback-reload.plist"));
+        const auto snapshot = readPlist(f.support / "identity-rollback-reload.plist");
+        auto verify = f.adapters.verify;
+        f.adapters.verify = [&](const fs::path& path, NSString* identifier) {
+            if (path == f.installedDriver)
+                throw std::runtime_error("untrusted changed legacy driver");
+            verify(path, identifier);
+        };
+        assert([f.run(true)[@"code"] isEqual:@"legacy-reload-state-changed"]);
+        assert([readPlist(f.support / "identity-rollback-reload.plist") isEqual:snapshot]);
+        assert(f.activations == activations);
+        f.adapters.verify = verify;
+        assert([f.run(true)[@"legacyReloadCompleted"] isEqual:@YES]);
+        assert(!fs::exists(f.support / "identity-rollback-reload.plist"));
+    }
+    for (bool journalPresent : {false, true}) {
+        IdentityMaintenanceFixture f;
+        if (journalPresent) {
+            f.adapters.checkpoint = [](const char* phase) {
+                if (std::string_view(phase) == "identity-file-commit-observed")
+                    throw AudioMaintenanceInterruption();
+            };
+            try {
+                f.run(true);
+            } catch (const AudioMaintenanceInterruption&) {
+            }
+            f.adapters.checkpoint = {};
+        } else {
+            f.adapters.identityAccount = [&](NSString* action) -> NSDictionary* {
+                if ([action isEqual:@"commit"])
+                    return identityPending(@"legacy-login-retirement-pending", false);
+                return identityAccountAction(action, f.account);
+            };
+            assert([f.run(true)[@"code"] isEqual:@"legacy-login-retirement-pending"]);
+            f.adapters.identityAccount = [&](NSString* action) {
+                return identityAccountAction(action, f.account);
+            };
+        }
+        auto graph = decodeRouteDocumentJSON(get(f.routes));
+        graph.devices[0].name = "User edited mix after commit";
+        put(f.routes, encodeRouteDocumentJSON(graph));
+        fs::copy_file(f.routes, f.routes.string() + ".backup",
+                      fs::copy_options::overwrite_existing);
+        NSDictionary* job = readPlist(f.job);
+        NSData* xml = [NSPropertyListSerialization dataWithPropertyList:job
+                                                                 format:NSPropertyListXMLFormat_v1_0
+                                                                options:0
+                                                                  error:nil];
+        assert([xml writeToFile:@(f.job.c_str()) atomically:YES]);
+        chmod(f.job.c_str(), 0600); // Same validated job, different mutable serialization.
+        auto result = f.run(true);
+        assert([result[@"identityMigrated"] isEqual:@YES]);
+        assert([result[@"targetIdentityVerified"] isEqual:@YES]);
+        assert(decodeRouteDocumentJSON(get(f.routes)).devices[0].name ==
+               "User edited mix after commit");
+    }
+    {
+        IdentityMaintenanceFixture f;
+        f.adapters.checkpoint = [](const char* phase) {
+            if (std::string_view(phase) == "identity-file-commit-observed")
+                throw AudioMaintenanceInterruption();
+        };
+        try {
+            f.run(true);
+        } catch (const AudioMaintenanceInterruption&) {
+        }
+        f.adapters.checkpoint = {};
+        [f.jobs removeAllObjects];
+        f.loaded = false;
+        // A successful bootstrap command is insufficient: launchd may not retain the job.
+        f.adapters.command = [&](const auto& args, bool) {
+            if (args[0] == "/bin/launchctl" && args[1] == "bootstrap")
+                return SessionCommandResult{0, "fixture job vanished immediately"};
+            return f.executeIdentity(args);
+        };
+        rejects([&] {
+            f.run(true);
+        });
+        assert(fs::exists(f.support / "identity-migration/context.plist"));
+    }
+    {
+        IdentityMaintenanceFixture f;
+        f.adapters.checkpoint = [](const char* phase) {
+            if (std::string_view(phase).find("identity-file-prepared-") == 0)
+                throw AudioMaintenanceInterruption();
+        };
+        try {
+            f.run(true);
+        } catch (const AudioMaintenanceInterruption&) {
+        }
+        assert(f.stops == 0 && f.targetLogin == 1 && f.registrations == 1);
+        f.adapters.checkpoint = {};
+        assert([f.run(true)[@"identityMigrated"] isEqual:@YES]);
+        assert(f.registrations == 1);
+    }
+    {
+        IdentityMaintenanceFixture f;
+        const auto orphan =
+            f.support / "identity-migration/.maintenance-00000000-0000-0000-0000-000000000001";
+        fs::create_directories(orphan);
+        chmod(orphan.parent_path().c_str(), 0700);
+        chmod(orphan.c_str(), 0700);
+        put(orphan / "staged", "orphan");
+        assert([f.run(true)[@"identityMigrated"] isEqual:@YES]);
+        assert(!fs::exists(orphan));
+    }
+    {
+        IdentityMaintenanceFixture f;
+        writePlist(f.support / "maintenance.plist", @{@"phase" : @"prepared"});
+        auto result = f.run(true);
+        assert([result[@"deferredReason"] isEqual:@"engine-location-recovery-required"]);
+        assert([result[@"recoveryAction"] isEqual:@"run-compatible-legacy-repair"]);
+        assert(f.stops == 0 && f.activations == 0);
+    }
+    {
+        IdentityMaintenanceFixture f;
+        f.adapters.checkpoint = [](const char* phase) {
+            if (std::string_view(phase) == "identity-file-commit-observed")
+                throw AudioMaintenanceInterruption();
+        };
+        try {
+            f.run(true);
+        } catch (const AudioMaintenanceInterruption&) {
+        }
+        f.adapters.checkpoint = {};
+        put(f.installedDriver / "binary", "changed root component");
+        rejects([&] {
+            f.run(true);
+        });
+        assert(fs::exists(f.support / "identity-migration/context.plist"));
+    }
+    for (bool noSession : {false, true}) {
+        IdentityMaintenanceFixture f;
+        if (noSession) {
+            [f.jobs removeObjectForKey:@((std::string("gui/") + std::to_string(getuid()) +
+                                          "/" LOOPZ_ID_LEGACY_SESSION_JOB_LABEL)
+                                             .c_str())];
+            f.loaded = false;
+            fs::remove_all(f.job.parent_path());
+        }
+        assert([f.run(true)[@"identityMigrated"] isEqual:@YES]);
+        assert(fs::exists(f.support / "identity-account-receipts/home.plist"));
+        assert([f.run()[@"ok"] isEqual:@YES]); // Single account converges.
+    }
+    for (const std::string interruption :
+         {"", "identity-data-prepared-2", "identity-data-changing-0", "identity-data-backed-up-0",
+          "identity-data-published-0", "identity-data-changing-1", "identity-data-backed-up-1",
+          "identity-data-published-1", "identity-data-committed-2"}) {
+        // B has no job: prepare only B's data while A keeps legacy audio.
+        // Then A sees B's committed receipt despite its retained legacy defaults.
+        IdentityMaintenanceFixture f;
+        NSMutableDictionary* aJob = [readPlist(f.job) mutableCopy];
+        const auto a = f.root / "Users/A";
+        const auto b = f.root / "Users/B";
+        fs::rename(f.root / "home", a);
+        fs::copy(a, b, fs::copy_options::recursive);
+        fs::remove_all(b / "Library/Application Support/LoopZ/Session");
+        f.adapters.accountName = "B";
+        f.job = b / "Library/Application Support/LoopZ/Session/engine.plist";
+        f.routes = f.job.parent_path().parent_path() / "routes.json";
+        f.account.snapshot = f.routes.parent_path() / "identity-defaults-rollback.plist";
+        [f.jobs removeObjectForKey:@((std::string("gui/") + std::to_string(getuid()) +
+                                      "/" LOOPZ_ID_LEGACY_SESSION_JOB_LABEL)
+                                         .c_str())];
+        f.loaded = false;
+        if (!interruption.empty()) {
+            bool hit = false;
+            f.adapters.checkpoint = [&](const char* phase) {
+                if (interruption == phase) {
+                    hit = true;
+                    throw AudioMaintenanceInterruption();
+                }
+            };
+            try {
+                f.run(true);
+            } catch (const AudioMaintenanceInterruption&) {
+            }
+            assert(hit && f.stops == 0 && f.activations == 0);
+            f.adapters.checkpoint = {};
+        }
+        auto prepared = f.run(true);
+        assert([prepared[@"accountDataMigrated"] isEqual:@YES]);
+        assert([prepared[@"deferredReason"] isEqual:@"other-account-pending"]);
+        assert(f.stops == 0 && f.activations == 0 && f.registrations == 0);
+        assert(get(f.installedDriver / "binary") == "old-driver");
+        assert(decodeRouteDocumentJSON(get(f.routes)).devices[0].bindings[0].selector ==
+               "io.s-dev.loopz.device.old");
+        const auto retained =
+            b / "Library/Preferences/" LOOPZ_ID_LEGACY_EDITOR_DEFAULTS_SUITE ".plist";
+        fs::create_directories(retained.parent_path());
+        put(retained, "legacy defaults retained");
+        assert([f.run(true)[@"accountDataMigrated"] isEqual:@YES]);
+        f.adapters.accountName = "A";
+        f.job = a / "Library/Application Support/LoopZ/Session/engine.plist";
+        f.routes = f.job.parent_path().parent_path() / "routes.json";
+        f.account.snapshot = f.routes.parent_path() / "identity-defaults-rollback.plist";
+        NSMutableArray* arguments = [aJob[@"ProgramArguments"] mutableCopy];
+        arguments[2] = @(f.routes.c_str());
+        aJob[@"ProgramArguments"] = arguments;
+        writePlist(f.job, aJob);
+        f.addJob(std::string("gui/") + std::to_string(getuid()) +
+                     "/" LOOPZ_ID_LEGACY_SESSION_JOB_LABEL,
+                 f.job, aJob);
+        f.loaded = true;
+        assert([f.run(true)[@"identityMigrated"] isEqual:@YES]);
+        assert(get(retained) == "legacy defaults retained");
+    }
+    std::puts("identity re-review regressions passed");
+}
+
+void identityThirdReviewRegressions() {
+    assert(!identityLoginSuppressed(false, true));
+    assert(!identityLoginSuppressed(false, false));
+    assert(identityLoginSuppressed(true, true));
+    {
+        IdentityMaintenanceFixture f;
+        assert([identityAccountAction(@"prepare", f.account)[@"ok"] isEqual:@YES]);
+        NSMutableDictionary* live = [[f.defaults
+            persistentDomainForName:@LOOPZ_ID_TARGET_DEFAULTS_SUITES_EDITOR_STANDARD_DOMAIN]
+            mutableCopy];
+        live[@"savedMix"] = @{@"newerTargetChoice" : @YES};
+        [f.defaults setPersistentDomain:live
+                                forName:@LOOPZ_ID_TARGET_DEFAULTS_SUITES_EDITOR_STANDARD_DOMAIN];
+        assert([identityAccountAction(@"prepare", f.account)[@"ok"] isEqual:@YES]);
+        assert([identityAccountAction(@"rollback", f.account)[@"ok"] isEqual:@YES]);
+        assert(!fs::exists(f.account.snapshot));
+        assert([f.defaults
+            persistentDomainForName:@LOOPZ_ID_TARGET_DEFAULTS_SUITES_EDITOR_STANDARD_DOMAIN]
+                   [@"savedMix"][@"newerTargetChoice"]);
+        assert([identityAccountAction(@"prepare", f.account)[@"ok"] isEqual:@YES]);
+        assert([identityAccountAction(@"commit", f.account)[@"ok"] isEqual:@YES]);
+        assert(!fs::exists(f.account.snapshot));
+    }
+    if (!targetIdentityBuild)
+        return;
+    for (bool defaultsOnly : {true, false}) {
+        IdentityMaintenanceFixture f;
+        const auto other =
+            f.root / "Users/active/Library/Application Support/LoopZ/Session/engine.plist";
+        fs::create_directories(other.parent_path());
+        writePlist(other, readPlist(f.job));
+        [f.jobs removeObjectForKey:@((std::string("gui/") + std::to_string(getuid()) +
+                                      "/" LOOPZ_ID_LEGACY_SESSION_JOB_LABEL)
+                                         .c_str())];
+        f.loaded = false;
+        fs::remove_all(f.job.parent_path());
+        if (defaultsOnly) {
+            fs::remove(f.routes);
+            fs::remove(f.routes.string() + ".backup");
+            const auto defaults =
+                f.root / "home/Library/Preferences/" LOOPZ_ID_LEGACY_EDITOR_DEFAULTS_SUITE ".plist";
+            fs::create_directories(defaults.parent_path());
+            put(defaults, "retained legacy defaults");
+        } else {
+            f.adapters.checkpoint = [&](const char* phase) {
+                if (std::string_view(phase) == "identity-data-snapshot")
+                    throw AudioMaintenanceInterruption();
+            };
+            try {
+                f.run(true);
+            } catch (const AudioMaintenanceInterruption&) {
+            }
+            fs::remove(f.routes);
+            fs::remove(f.routes.string() + ".backup");
+            f.adapters.checkpoint = {};
+        }
+        assert([f.run(true)[@"accountDataMigrated"] isEqual:@YES]);
+        assert(fs::exists(f.support / "identity-account-receipts/home.plist"));
+        assert(f.stops == 0 && f.registrations == 0 && f.activations == 0);
+    }
+    for (bool fresh : {false, true}) {
+        MaintenanceFixture f(false, fresh);
+        f.adapters.migrateIdentity = true;
+        if (!fresh) {
+            fs::rename(f.legacy, f.preferred);
+            writePlist(f.job, f.definition(f.preferred));
+        }
+        bool interrupted = false;
+        f.adapters.checkpoint = [&](const char* phase) {
+            if (std::string_view(phase) == "prepared") {
+                interrupted = true;
+                throw AudioMaintenanceInterruption();
+            }
+        };
+        try {
+            f.run();
+        } catch (const AudioMaintenanceInterruption&) {
+        }
+        assert(interrupted && fs::exists(f.support / "maintenance.plist"));
+        assert([readPlist(f.support / "maintenance-session.plist")[@"transactionKind"]
+            isEqual:@"audio-repair"]);
+        f.adapters.checkpoint = {};
+        assert([f.run()[@"ok"] isEqual:@YES]);
+    }
+    for (int anomaly : {0, 1, 2, 3}) {
+        IdentityMaintenanceFixture f;
+        if (anomaly == 0)
+            fs::create_symlink(f.root / "missing", f.root / "Users/odd");
+        if (anomaly == 1) {
+            fs::remove_all(f.root / "Users");
+            put(f.root / "Users", "unreadable account inventory");
+        }
+        if (anomaly == 2 || anomaly == 3) {
+            const auto path =
+                f.root / "Users/bad/Library/Application Support/LoopZ/Session/engine.plist";
+            fs::create_directories(path.parent_path());
+            if (anomaly == 2)
+                put(path, "malformed job");
+            else
+                writePlist(path, f.definition(f.legacy)); // target label, non-preferred Engine
+        }
+        auto result = f.run(true);
+        assert([result[@"identityMigrated"] isEqual:@YES]);
+        assert([result[@"identityAccountScanWarnings"] count] > 0);
+    }
+    {
+        IdentityMaintenanceFixture f;
+        assert([f.run(true)[@"identityMigrated"] isEqual:@YES]);
+        const auto restored =
+            f.root / "Users/restored/Library/Preferences/" LOOPZ_ID_LEGACY_EDITOR_DEFAULTS_SUITE
+                     ".plist";
+        fs::create_directories(restored.parent_path());
+        put(restored, "legacy restored account");
+        assert([f.run()[@"ok"] isEqual:@YES]); // target Repair ignores unrelated legacy data
+    }
+    {
+        IdentityMaintenanceFixture f;
+        assert([f.run(true)[@"identityMigrated"] isEqual:@YES]);
+        // C is this console account, with no job and restored legacy data on a target machine.
+        [f.jobs removeAllObjects];
+        f.loaded = false;
+        fs::remove_all(f.job.parent_path());
+        fs::remove(f.support / "identity-account-receipts/home.plist");
+        const auto defaults =
+            f.root / "home/Library/Preferences/" LOOPZ_ID_LEGACY_EDITOR_DEFAULTS_SUITE ".plist";
+        fs::create_directories(defaults.parent_path());
+        put(defaults, "restored legacy defaults");
+        auto result = f.run(true);
+        assert([result[@"accountDataMigrated"] isEqual:@YES]);
+        assert(fs::exists(f.support / "identity-account-receipts/home.plist"));
+    }
+    for (bool crash : {false, true}) {
+        IdentityMaintenanceFixture f;
+        const auto original = get(f.routes);
+        std::string edited;
+        f.adapters.checkpoint = [&](const char* phase) {
+            if (std::string_view(phase) == "identity-user-started") {
+                auto graph = decodeRouteDocumentJSON(get(f.routes));
+                graph.devices[0].name = "Newer user edit";
+                edited = encodeRouteDocumentJSON(graph);
+                put(f.routes, edited);
+                put(f.routes.string() + ".backup", edited);
+                NSDictionary* job = readPlist(f.job);
+                NSData* xml =
+                    [NSPropertyListSerialization dataWithPropertyList:job
+                                                               format:NSPropertyListXMLFormat_v1_0
+                                                              options:0
+                                                                error:nil];
+                assert([xml writeToFile:@(f.job.c_str()) atomically:YES]);
+                chmod(f.job.c_str(), 0600);
+                if (crash)
+                    throw AudioMaintenanceInterruption();
+                throw std::runtime_error("force rollback after user saved");
+            }
+        };
+        NSDictionary* result = nil;
+        if (crash) {
+            try {
+                f.run(true);
+            } catch (const AudioMaintenanceInterruption&) {
+            }
+            f.adapters.checkpoint = {};
+            result = f.run(true);
+        } else
+            result = f.run(true);
+        f.assertLegacy();
+        assert([result[@"audioReloadRequired"] isEqual:@YES]);
+        assert(get(f.routes) == original);
+        size_t preserved = 0;
+        for (const auto& dir : {f.routes.parent_path(), f.job.parent_path()})
+            for (const auto& file : fs::directory_iterator(dir))
+                if (file.path().filename().string().find(".identity-edit-") != std::string::npos) {
+                    ++preserved;
+                    if (file.path().filename().string().find("routes.json") == 0)
+                        assert(get(file.path()) == edited);
+                }
+        assert(preserved == 3);
+    }
+    {
+        IdentityMaintenanceFixture f;
+        f.adapters.checkpoint = [&](const char* phase) {
+            if (std::string_view(phase) == "identity-promoted") {
+                put(f.support / "loopz-config", "immutable conflict");
+                throw std::runtime_error("force rollback with root conflict");
+            }
+        };
+        rejects([&] {
+            f.run(true);
+        });
+        f.assertLegacy(); // service restoration is attempted despite the file rollback error
+    }
+    {
+        IdentityMaintenanceFixture f;
+        f.registrationResult = 2;
+        assert([f.run(true)[@"deferredReason"] isEqual:@"approval-required"]);
+        f.targetLogin = 1;
+        f.adapters.checkpoint = [](const char* phase) {
+            if (std::string_view(phase) == "identity-prepared")
+                throw AudioMaintenanceInterruption();
+        };
+        try {
+            f.run(true);
+        } catch (const AudioMaintenanceInterruption&) {
+        }
+        assert(f.stops == 0 && f.registrations == 1);
+        f.adapters.checkpoint = {};
+        assert([f.run(true)[@"identityMigrated"] isEqual:@YES]);
+        assert(f.registrations == 1);
+    }
+    {
+        IdentityMaintenanceFixture f;
+        f.adapters.identityAccount = [&](NSString* action) -> NSDictionary* {
+            if ([action isEqual:@"commit"])
+                return identityPending(@"approval-required", false);
+            return identityAccountAction(action, f.account);
+        };
+        assert([f.run(true)[@"code"] isEqual:@"approval-required"]);
+        fs::create_directories(f.legacy);
+        put(f.legacy / "recreated", "new user bundle");
+        fs::remove(f.job);
+        f.adapters.identityAccount = [&](NSString* action) {
+            return identityAccountAction(action, f.account);
+        };
+        assert([f.run(true)[@"identityMigrated"] isEqual:@YES]);
+        assert(get(f.legacy / "recreated") == "new user bundle" && fs::exists(f.job));
+    }
+    {
+        IdentityMaintenanceFixture f;
+        f.adapters.checkpoint = [](const char* phase) {
+            if (std::string_view(phase) == "identity-promoted")
+                throw AudioMaintenanceInterruption();
+        };
+        try {
+            f.run(true);
+        } catch (const AudioMaintenanceInterruption&) {
+        }
+        assert(f.activations == 0);
+        [f.jobs removeAllObjects];
+        f.loaded = false;
+        f.adapters.checkpoint = {};
+        auto result = f.run(true);
+        assert([result[@"audioReloadRequired"] isEqual:@YES]);
+        assert(fs::exists(f.support / "identity-rollback-reload.plist"));
+    }
+    {
+        IdentityMaintenanceFixture f;
+        f.addLegacyBridge();
+        fs::remove(f.oldDaemon);
+        [f.jobs removeObjectForKey:@"system/" LOOPZ_ID_LEGACY_ROUTING_DAEMON_LABEL];
+        [f.jobs removeObjectForKey:@((std::string("gui/") + std::to_string(getuid()) +
+                                      "/" LOOPZ_ID_LEGACY_SESSION_JOB_LABEL)
+                                         .c_str())];
+        f.loaded = false;
+        fs::remove_all(f.job.parent_path());
+        assert([f.run(true)[@"identityMigrated"] isEqual:@YES]);
+    }
+    std::puts("identity third-review regressions passed");
+}
+
+NSDictionary* identityPythonFixture(std::string_view scenario) {
+    if (!targetIdentityBuild)
+        return @{@"targetBuild" : @NO, @"productionGate" : @(kMigrateIdentity)};
+    IdentityMaintenanceFixture f;
+    const auto originalRoutes = get(f.routes);
+    NSDictionary* result = nil;
+    if (scenario == "approval")
+        f.registrationResult = 2;
+    if (scenario == "consent-denied" || scenario == "consent-not-determined") {
+        f.adapters.checkpoint = [&](const char* phase) {
+            if (std::string_view(phase) == "identity-promoted")
+                f.baseline = scenario == "consent-denied" ? @"denied" : @"not-determined";
+        };
+    }
+    if (scenario == "other-account") {
+        const auto other =
+            f.root / "Users/other/Library/Application Support/LoopZ/Session/engine.plist";
+        fs::create_directories(other.parent_path());
+        writePlist(other, readPlist(f.job));
+    }
+    if (scenario == "rollback")
+        f.adapters.validateGraph = [] {
+            throw std::runtime_error("fixture graph failure");
+        };
+    if (scenario == "gate-off")
+        f.adapters.migrateIdentity = false;
+    if (scenario == "tampered")
+        f.foreignArguments = true;
+    if (scenario == "interrupted") {
+        f.adapters.checkpoint = [](const char* phase) {
+            if (std::string_view(phase) == "identity-file-backed-up-5")
+                throw AudioMaintenanceInterruption();
+        };
+        bool interrupted = false;
+        try {
+            f.run(true);
+        } catch (const AudioMaintenanceInterruption&) {
+            interrupted = true;
+        }
+        assert(interrupted);
+        f.adapters.checkpoint = {};
+    }
+    if (scenario != "happy" && scenario != "rerun" && scenario != "approval" &&
+        scenario != "consent-denied" && scenario != "consent-not-determined" &&
+        scenario != "other-account" && scenario != "rollback" && scenario != "gate-off" &&
+        scenario != "tampered" && scenario != "interrupted")
+        throw std::runtime_error("Unknown identity fixture scenario");
+    bool refused = false;
+    try {
+        result = f.run(scenario != "gate-off");
+        if (scenario == "rerun")
+            result = f.run();
+    } catch (const std::runtime_error&) {
+        refused = true;
+        result = @{@"ok" : @NO};
+    }
+    NSMutableArray* phases = [NSMutableArray array];
+    for (const auto& phase : f.phases)
+        [phases addObject:@(phase.c_str())];
+    return @{
+        @"targetBuild" : @YES,
+        @"productionGate" : @(kMigrateIdentity),
+        @"result" : result,
+        @"refused" : @(refused),
+        @"legacyBundle" : @(fs::exists(f.legacy)),
+        @"legacyJob" : @(fs::exists(f.oldDaemon)),
+        @"legacyLogin" : @(f.legacyLogin),
+        @"targetLogin" : @(f.targetLogin),
+        @"driver" : @(get(f.installedDriver / "binary").c_str()),
+        @"routesPreserved" : @(get(f.routes) == originalRoutes),
+        @"mappedSelector" :
+            @(decodeRouteDocumentJSON(get(f.routes)).devices[0].bindings[0].selector.c_str()),
+        @"legacyPreferences" :
+                [f.defaults persistentDomainForName:@LOOPZ_ID_LEGACY_EDITOR_DEFAULTS_SUITE] ?: @{},
+        @"targetPreferences" : [f.defaults
+            persistentDomainForName:@LOOPZ_ID_TARGET_DEFAULTS_SUITES_EDITOR_STANDARD_DOMAIN]
+            ?: @{},
+        @"activationCalls" : @(f.activations),
+        @"stopCalls" : @(f.stops),
+        @"checkpoints" : phases,
+        @"defaultOutput" : f.currentDefault
+    };
+}
 void maintenanceEntryPointRegressions() {
     {
         MaintenanceFixture f(false, true);
@@ -902,8 +2212,20 @@ void mappedImageSafety() {
     });
 }
 } // namespace
-int main() {
+int main(int argc, const char* argv[]) {
     @autoreleasepool {
+        if (argc == 2 && std::string_view(argv[1]) == "--identity-review-fixtures") {
+            identityReviewRegressions();
+            identityRereviewRegressions();
+            identityThirdReviewRegressions();
+            return 0;
+        }
+        if (argc == 3 && std::string_view(argv[1]) == "--identity-fixture") {
+            NSDictionary* result = identityPythonFixture(argv[2]);
+            std::puts(json(result).c_str());
+            return 0;
+        }
+        assert(argc == 1);
         const auto validation = decodeRouteDocumentJSON(audioValidationDocument(true));
         assert(validation.devices.size() == 1 && validation.devices[0].routing.outputChannels == 2);
         assert(validation.devices[0].bindings.empty() &&
@@ -940,6 +2262,10 @@ int main() {
             });
         }
         maintenanceEntryPointRegressions();
+        identityMigrationRegressions();
+        identityReviewRegressions();
+        identityRereviewRegressions();
+        identityThirdReviewRegressions();
         jobPublicationPinsTheUserDirectory();
         normalCommitAndIdempotency();
         interruptionRestoresOriginalAndMissingComponents();

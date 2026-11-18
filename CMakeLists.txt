@@ -38,7 +38,7 @@ if(LOOPZ_IDENTITY_SET STREQUAL "target")
   message(STATUS "LoopZ identity set: target (io.s-dev.loopz*) - test builds only")
 endif()
 file(MAKE_DIRECTORY "${PROJECT_BINARY_DIR}/packaging")
-foreach(plist desktop driver routing-driver routing-migration-driver engine test-source login-agent audio-maintenance)
+foreach(plist desktop driver routing-driver routing-migration-driver engine test-source login-agent audio-maintenance legacy-login-agent legacy-audio-maintenance)
   configure_file("${PROJECT_SOURCE_DIR}/packaging/${plist}.plist"
                  "${PROJECT_BINARY_DIR}/packaging/${plist}.plist" @ONLY)
 endforeach()

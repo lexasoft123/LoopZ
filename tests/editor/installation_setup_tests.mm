@@ -199,6 +199,16 @@ void productionRecoveryStates() {
     assert(probe().updateAvailable);
     different = false;
     fs::create_directory(support);
+    paths.migrateIdentity = true;
+    const auto identityContext = support / "identity-migration/context.plist";
+    fs::create_directory(identityContext.parent_path());
+    std::ofstream(identityContext) << "fixture";
+    if (std::string_view(LOOPZ_ID_BUNDLES_EDITOR) == LOOPZ_ID_TARGET_BUNDLES_EDITOR) {
+        assert(probe().identityMigrationState == "identity-recovery-required");
+        assert([installationJSON(probe())[@"consentRepromptExpected"] isEqual:@YES]);
+    }
+    fs::remove_all(identityContext.parent_path());
+    paths.migrateIdentity = false;
     for (const char* marker : {"restart-required", "activation-required.plist"}) {
         std::ofstream(support / marker) << "fixture";
         assert(probe().activationRequired);

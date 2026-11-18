@@ -161,11 +161,14 @@ endif()
 if(LOOPZ_BUILD_MACOS_BACKEND)
   add_test(NAME loopz-audio-setup-contract COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/audio_setup_contract_tests.py" "$<TARGET_FILE:loopz-audio-setup>")
-  add_executable(loopz-audio-maintenance-tests audio_maintenance_tests.mm)
+  add_executable(loopz-audio-maintenance-tests audio_maintenance_tests.mm
+    ../../native/platform/macos/desktop/identity_account.mm)
   loopz_macos_objc(loopz-audio-maintenance-tests)
   loopz_test_target(loopz-audio-maintenance-tests)
-  target_link_libraries(loopz-audio-maintenance-tests PRIVATE loopz_audio_maintenance)
+  target_link_libraries(loopz-audio-maintenance-tests PRIVATE loopz_audio_maintenance "-framework ServiceManagement")
   add_test(NAME loopz-audio-maintenance COMMAND loopz-audio-maintenance-tests)
+  add_test(NAME loopz-identity-migration COMMAND "${Python3_EXECUTABLE}"
+    "${PROJECT_SOURCE_DIR}/tests/identity_migration_tests.py" "$<TARGET_FILE:loopz-audio-maintenance-tests>")
 endif()
 
 if(LOOPZ_BUILD_MACOS_BACKEND)

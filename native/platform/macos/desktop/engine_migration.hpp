@@ -16,7 +16,8 @@ inline bool applicationCaptureDocument(NSDictionary* document) {
                 return true;
     return false;
 }
-inline NSDictionary* checkedAccountEngineJob(const std::filesystem::path& path) {
+inline NSDictionary* checkedAccountEngineJob(const std::filesystem::path& path,
+                                             off_t maximumBytes = 65536) {
     if (!std::filesystem::exists(std::filesystem::symlink_status(path)))
         return nil;
     const int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
@@ -30,7 +31,7 @@ inline NSDictionary* checkedAccountEngineJob(const std::filesystem::path& path) 
     } descriptor{fd};
     struct stat info{};
     if (fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_nlink != 1 || info.st_size < 1 ||
-        info.st_size > 65536)
+        info.st_size > maximumBytes)
         throw std::runtime_error("The account's Engine job is invalid.");
     NSMutableData* data = [NSMutableData dataWithLength:static_cast<NSUInteger>(info.st_size)];
     size_t done = 0;

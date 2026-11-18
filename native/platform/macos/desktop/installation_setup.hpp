@@ -20,6 +20,7 @@ struct InstallationSnapshot {
     std::string maintenanceUnavailableReason;
     bool activationRequired{false};
     bool migrationPending{false};
+    std::string identityMigrationState;
 };
 using InstallationProbe = std::function<InstallationSnapshot()>;
 struct InstallationPaths {
@@ -37,6 +38,7 @@ struct ProductionInstallationPaths {
     InstallationPaths components;
     std::filesystem::path app, expectedApp, support, preferredEngine;
     std::filesystem::path document{};
+    bool migrateIdentity{false};
 };
 using InstallationDigest = std::function<std::string(const std::filesystem::path&)>;
 InstallationProbe makeProductionInstallationProbe(ProductionInstallationPaths paths,

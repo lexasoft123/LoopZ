@@ -1,5 +1,6 @@
 #include "../include/loopz/macos/identities.hpp"
 #include "audio_maintenance_service.hpp"
+#include "identity_migration.hpp"
 #import <ServiceManagement/ServiceManagement.h>
 #import <CoreServices/CoreServices.h>
 #include <xpc/xpc.h>
@@ -196,6 +197,25 @@ NSDictionary* requestAudioMaintenance(NSString* action) {
             @"ok" : @NO,
             @"detail" : @"Audio maintenance is still running. Wait before trying again."
         };
+    if (kMigrateIdentity && targetIdentityBuild && identityHelperRetirementAllowed(result->value)) {
+        // Updating/approving the active helper precedes every file transaction.
+        // The legacy registration is retired only after verified target success.
+        auto* legacy = [SMAppService daemonServiceWithPlistName:@LOOPZ_ID_LEGACY_SETUP_PLIST];
+        if (legacy.status == SMAppServiceStatusEnabled ||
+            legacy.status == SMAppServiceStatusRequiresApproval) {
+            NSError* error = nil;
+            if (![legacy unregisterAndReturnError:&error] ||
+                legacy.status == SMAppServiceStatusEnabled ||
+                legacy.status == SMAppServiceStatusRequiresApproval)
+                return @{
+                    @"ok" : @NO,
+                    @"identityMigrationPending" : @YES,
+                    @"code" : @"legacy-helper-retirement-pending",
+                    @"detail" : error.localizedDescription
+                        ?: @"Legacy helper retirement needs a retry."
+                };
+        }
+    }
     return result->value ?: @{
         @"ok" : @NO,
         @"detail" : @"The audio maintenance service did not respond. Retry Repair audio."

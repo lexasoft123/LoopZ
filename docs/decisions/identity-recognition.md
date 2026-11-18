@@ -3,6 +3,9 @@
 Status: implemented in P2; shipped values are **not** flipped (P4 flips them, P3 migrates installed
 components). This records what the code accepts so the flip and updates from old installs are safe.
 
+P3's gated transaction, update order, interruption recovery and pending-state
+contract are described in [identity-migration.md](identity-migration.md).
+
 ## Identity sets
 
 `identity/loopz-identities.json` holds, besides the shared team id and requirement templates:

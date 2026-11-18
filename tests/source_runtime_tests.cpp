@@ -239,6 +239,7 @@ class Endpoint final : public SourceEndpoint {
     bool live{true}, allChannels{true}, throwOpen{false}, throwHealth{false}, retainPolicies{false};
     bool retainMutePolicies{false};
     unsigned failures{0}, opens{0}, closes{0}, updates{0}, healthInvalidations{0};
+    std::string failureDetail{"device missing"};
     uint32_t available{UINT32_MAX};
     uint64_t* completionTime{nullptr};
     uint64_t openDelay{0};
@@ -272,7 +273,7 @@ class Endpoint final : public SourceEndpoint {
             throw std::runtime_error("provider open exception");
         if (failures) {
             --failures;
-            error = "device missing";
+            error = failureDetail;
             return false;
         }
         ready = true;
@@ -634,6 +635,44 @@ void missingRetryAndCapabilities() {
     registry.stop();
     assert(!registry.status()[0].connected);
 }
+void newIdentityConsentFailureIsBounded() {
+    for (const auto* permission : {"not-determined", "denied"}) {
+        std::shared_ptr<Endpoint> endpoint;
+        SourceRegistry registry([&](auto, const auto&, unsigned channels) {
+            endpoint = std::make_shared<Endpoint>(channels);
+            endpoint->failures = 100;
+            endpoint->failureDetail = std::string("capture permission ") + permission;
+            return endpoint;
+        });
+        RouteDocument document{1, {device("saved", SourceKind::Application, "fixture.app")}};
+        auto sink = std::make_shared<Sink>();
+        registry.prepare(document);
+        AudioScene scene(
+            document, {},
+            [&](const auto& d, const auto& b, const auto& r) {
+                return registry.resolve(d, b, r);
+            },
+            [&](const auto&) {
+                return sink;
+            });
+        scene.render(100000, 64);
+        registry.poll(&scene, 0);
+        for (unsigned poll = 0; poll < 1000; ++poll)
+            registry.poll(&scene, 0);
+        assert(endpoint->opens == 1 && !registry.restored());
+        assert(registry.status()[0].error == endpoint->failureDetail);
+        assert(scene.document().devices[0].bindings[0].selector == "fixture.app");
+        registry.poll(&scene, 99);
+        assert(endpoint->opens == 1);
+        registry.poll(&scene, 100);
+        assert(endpoint->opens == 2);
+        endpoint->failures = 0; // User granted consent; explicit retry reconnects.
+        registry.retryNow(101);
+        registry.poll(&scene, 101);
+        assert(endpoint->opens == 3 && registry.restored());
+        registry.stop();
+    }
+}
 void acquisitionDeadlineAndExceptions() {
     uint64_t clock = 0;
     std::shared_ptr<Endpoint> endpoint;
@@ -984,6 +1023,7 @@ int main() {
     previewDoesNotMuteOriginalPlayback();
     sharedChannelDemandRetainsHistory();
     missingRetryAndCapabilities();
+    newIdentityConsentFailureIsBounded();
     acquisitionDeadlineAndExceptions();
     independentAcquisitionDeadlines();
     staleReadAcrossReconnect(false);
