@@ -27,6 +27,17 @@ bool loopzValidateDesktopBundle() {
     return valid == errSecSuccess;
 }
 
+void loopzValidateDesktopBundleAsync(std::function<bool()> verify, void (^completion)(bool)) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            const bool valid = verify();
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(valid);
+            });
+        }
+    });
+}
+
 void loopzConfigureWebView(WKWebViewConfiguration* configuration) {
     configuration.preferences.javaScriptCanOpenWindowsAutomatically = NO;
     configuration.preferences.tabFocusesLinks = YES;

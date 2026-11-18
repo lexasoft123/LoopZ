@@ -1221,3 +1221,42 @@ The probe reports both driver slots present as invalid and gives accurate remova
 guidance. Removing or migrating that installation requires a separately reviewed
 procedure that preserves its audio setup; repeatedly choosing Repair cannot fix
 it. The Engine-location change does not implement that driver migration.
+
+
+## Audio setup helper recovery
+
+Before audio maintenance, the editor checks that the approved setup helper can
+actually reply, with a 15-second launch deadline that covers launchd's normal
+10-second respawn throttle after the helper exits. Responsive helpers still
+continue immediately. An enabled registration
+left behind after deleting/reinstalling the app can still be unlaunchable. The
+editor attempts at most one automatic unregister/register cycle per helper
+fingerprint per app run, preserving the original 15-second unregister allowance,
+status-settle wait and registration retries, then probes once more. It skips
+forced recovery during a call that just registered the helper or observed fresh
+approval, so cold launch and approval cannot repeatedly withdraw approval. If macOS requests background
+approval, enable LoopZ in System Settings → General → Login Items & Extensions;
+setup continues automatically after approval. macOS may request a password, but
+an already approved helper often needs no password prompt.
+
+The liveness request retains the original version-1 two-field XPC shape. The
+old helper safely rejects the `status` action without privileged work. A second
+probe on the operation's connection confirms its serial request queue has
+processed the operation before the editor shows “Maintaining audio components…”
+and starts the 150-second response deadline. A timeout or interrupted connection
+returns a structured error; after a mutating request is sent, even a missing
+start acknowledgement or malformed reply is reported as an uncertain operation.
+Wait, then check audio setup before retrying; do not toggle background approval
+while that operation may be running. An uncertain transaction is never replayed
+automatically. Registration and helper-still-stopping errors retain their own
+codes and details. A second pre-operation launch failure shows a helper-unavailable message and
+an action to open Login Items. The automatic recovery requires installed BTM/
+launchd acceptance on the affected Mac; private fixtures cannot prove it.
+
+The `activation-required.plist` (or older `restart-required`) marker is read on
+startup independently of the install result. Settings shows **Finish audio
+setup** when the components are installed and explains the brief sound pause
+until the user explicitly activates the driver. Missing, invalid or unverified
+components keep their repair/check guidance ahead of activation. This also covers a lost result if the editor was killed during
+installation. See [Remove LoopZ](uninstall.md) for complete manual removal and
+reinstallation caveats.

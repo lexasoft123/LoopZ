@@ -4,6 +4,8 @@ import { installationComponents } from "./installation.js";
 import { t } from "./i18n.js";
 
 export function AudioSetup({ state, transport, refresh }) {
+    const [phase, setPhase] = useState("checking");
+    const [helperUnavailable, setHelperUnavailable] = useState(false);
     const [busy, setBusy] = useState(false);
     const [detail, setDetail] = useState("");
     const [approvalRequired, setApprovalRequired] = useState(false);
@@ -17,6 +19,34 @@ export function AudioSetup({ state, transport, refresh }) {
             waiter.current += 1;
         };
     }, []);
+    useEffect(() => {
+        if (!busy) return;
+        let active = true;
+        let timer;
+        const poll = async () => {
+            try {
+                const status = await transport({
+                    version: 1,
+                    operation: "audio-setup",
+                    action: "status",
+                });
+                if (active)
+                    setPhase(
+                        status?.maintenancePhase === "maintaining"
+                            ? "maintaining"
+                            : "checking",
+                    );
+            } catch {
+                /* The operation reply supplies the final error. */
+            }
+            if (active) timer = setTimeout(poll, 300);
+        };
+        timer = setTimeout(poll, 300);
+        return () => {
+            active = false;
+            clearTimeout(timer);
+        };
+    }, [busy, transport]);
     const components = installationComponents(state);
     if (!components.length || state.installation?.checked !== true) return null;
     const fresh = components.every(
@@ -24,7 +54,9 @@ export function AudioSetup({ state, transport, refresh }) {
     );
     const update = state.installation?.updateAvailable === true;
     const needsActivation =
-        pendingActivation || state.installation?.activationRequired === true;
+        (pendingActivation ||
+            state.installation?.activationRequired === true) &&
+        components.every((component) => component.status === "installed");
     const action = needsActivation
         ? "activate"
         : fresh
@@ -66,6 +98,9 @@ export function AudioSetup({ state, transport, refresh }) {
     const maintain = async (choice) => {
         if (busy) return;
         waiter.current += 1;
+        setPhase("checking");
+        setHelperUnavailable(false);
+        setApprovalRequired(false);
         setBusy(true);
         setDetail("");
         try {
@@ -75,21 +110,27 @@ export function AudioSetup({ state, transport, refresh }) {
                 action: choice,
             });
             const approval = result?.code === "approval-required";
+            setHelperUnavailable(result?.code === "helper-unavailable");
             setApprovalRequired(approval);
             if (approval && mounted.current) void continueAfterApproval(choice);
             if (!result?.ok)
                 throw Error(
-                    result?.detail || t("Audio maintenance could not finish."),
+                    result?.code === "helper-unavailable"
+                        ? t(
+                              "The audio setup helper could not start. Open Login Items & Extensions, turn LoopZ off and on, then retry.",
+                          )
+                        : result?.detail ||
+                              t("Audio maintenance could not finish."),
                 );
             setPendingActivation(result.activationRequired === true);
             setDetail(
-                t(
-                    result.migrationPending
-                        ? "Engine migration is pending consent verification. Your saved mixes keep using the current Engine."
-                        : result.activationRequired
-                          ? "Audio components installed. Choose Finish audio setup to activate the driver."
-                          : "Audio components verified. Reconnecting your saved mixes…",
-                ),
+                result.activationRequired
+                    ? ""
+                    : t(
+                          result.migrationPending
+                              ? "Engine migration is pending consent verification. Your saved mixes keep using the current Engine."
+                              : "Audio components verified. Reconnecting your saved mixes…",
+                      ),
             );
             await transport({ version: 1, operation: "retry-session" });
             await refresh();
@@ -120,10 +161,10 @@ export function AudioSetup({ state, transport, refresh }) {
                 <p>
                     {t(
                         needsActivation
-                            ? "Activating the driver briefly interrupts audio in other apps. Your saved mixes and audio selections will be restored."
+                            ? "Audio components are installed. Choose Finish audio setup to activate the driver. Sound in other apps pauses briefly, then your saved mixes and audio selections are restored."
                             : fresh
-                              ? "Install the driver and background service once. macOS will ask for administrator authorization."
-                              : "Maintenance briefly stops LoopZ routing, then restores your saved mixes. Close apps using LoopZ audio before continuing. macOS will ask for administrator authorization.",
+                              ? "Install the driver and background service once. Allow LoopZ in System Settings → General → Login Items & Extensions if asked. macOS may request a password."
+                              : "Maintenance briefly stops LoopZ routing, then restores your saved mixes. Close apps using LoopZ audio before continuing. Allow LoopZ in System Settings → General → Login Items & Extensions if asked. macOS may request a password.",
                     )}
                 </p>
                 {!available && (
@@ -146,7 +187,7 @@ export function AudioSetup({ state, transport, refresh }) {
                 {detail && <p role="status">{detail}</p>}
             </div>
             <div className="lz-setting-actions">
-                {waiting && (
+                {waiting && !needsActivation && (
                     <Button
                         disabled={busy}
                         onClick={async () => {
@@ -160,7 +201,7 @@ export function AudioSetup({ state, transport, refresh }) {
                         {t("Retry audio connection")}
                     </Button>
                 )}
-                {approvalRequired && (
+                {(approvalRequired || helperUnavailable) && (
                     <Button
                         onClick={() =>
                             transport({
@@ -176,7 +217,13 @@ export function AudioSetup({ state, transport, refresh }) {
                     disabled={busy || !available}
                     onClick={() => maintain(action)}
                 >
-                    {t(busy ? "Maintaining audio components…" : labels[action])}
+                    {t(
+                        busy
+                            ? phase === "maintaining"
+                                ? "Maintaining audio components…"
+                                : "Checking audio setup helper…"
+                            : labels[action],
+                    )}
                 </Button>
                 {update && (
                     <Button

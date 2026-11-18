@@ -55,6 +55,12 @@ export function installationCondition(state) {
                 detail: issue.detail,
             };
     }
+    if (state.installation?.activationRequired === true)
+        return {
+            kind: "activation-required",
+            heading: "Finish audio setup",
+            detail: "Audio components are installed. Open Settings and choose Finish audio setup. Sound in other apps pauses briefly.",
+        };
     if (
         state.connected &&
         state.snapshot?.restoration?.phase === "waiting-for-driver"

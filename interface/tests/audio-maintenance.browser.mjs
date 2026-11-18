@@ -1,4 +1,4 @@
-import { mkdir } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import { chromium } from "playwright-core";
 import assert from "node:assert/strict";
 import { pathToFileURL } from "node:url";
@@ -21,6 +21,9 @@ let outcome = {
     detail: "Allow the LoopZ helper.",
 };
 let registrationStatus = 2;
+let maintenancePhase = "checking";
+let deferred = false;
+let finishAction;
 const calls = [];
 const browser = await chromium.launch({
     executablePath:
@@ -42,9 +45,16 @@ try {
                 automatic: true,
             };
         if (request.operation === "audio-setup" && request.action === "status")
-            return { ok: true, registrationStatus };
-        if (request.operation === "audio-setup")
+            return { ok: true, registrationStatus, maintenancePhase };
+        if (request.operation === "audio-setup") {
+            if (deferred)
+                return new Promise((resolve) => {
+                    finishAction = resolve;
+                });
+            if (request.action === "activate" && outcome.ok)
+                fixture.installation.activationRequired = false;
             return structuredClone(outcome);
+        }
         if (
             [
                 "menu-context",
@@ -106,8 +116,140 @@ try {
     for (let i = 0; i < 40 && installs() < 2; i++)
         await new Promise((resolve) => setTimeout(resolve, 250));
     assert.equal(installs(), 2, "install did not continue after approval");
+    // Checking/re-registering is distinct from a transaction actually in flight.
+    deferred = true;
+    await settings();
+    await page
+        .getByRole("button", { name: "Install audio components", exact: true })
+        .click();
+    await page
+        .getByRole("button", {
+            name: "Checking audio setup helper…",
+            exact: true,
+        })
+        .waitFor();
+    assert.equal(
+        await page
+            .getByText("Maintaining audio components…", { exact: true })
+            .count(),
+        0,
+    );
+    maintenancePhase = "maintaining";
+    await page
+        .getByRole("button", {
+            name: "Maintaining audio components…",
+            exact: true,
+        })
+        .waitFor();
+    finishAction({ ok: false, code: "helper-unavailable" });
+    deferred = false;
+    const helperMessage =
+        "The audio setup helper could not start. Open Login Items & Extensions, turn LoopZ off and on, then retry.";
+    await page.getByText(helperMessage, { exact: true }).waitFor();
+    assert.equal(
+        await page
+            .getByText("Maintaining audio components…", { exact: true })
+            .count(),
+        0,
+    );
+    await page
+        .getByRole("button", {
+            name: "Open audio approval settings",
+            exact: true,
+        })
+        .click();
+    assert(
+        await page
+            .getByRole("button", {
+                name: "Install audio components",
+                exact: true,
+            })
+            .isEnabled(),
+    );
+    await page.getByRole("dialog").screenshot({
+        path: "../artifacts/audio-maintenance/helper-unavailable.png",
+        animations: "disabled",
+    });
+    // A structured operation timeout also leaves the UI responsive.
+    outcome = {
+        ok: false,
+        code: "maintenance-timeout",
+        detail: "Audio maintenance did not finish responding. It may still be running. Wait, then check audio setup before retrying.",
+    };
+    await page
+        .getByRole("button", { name: "Install audio components", exact: true })
+        .click();
+    await page.getByText(outcome.detail, { exact: true }).waitFor();
+    assert(
+        await page
+            .getByRole("button", {
+                name: "Install audio components",
+                exact: true,
+            })
+            .isEnabled(),
+    );
+    for (const [code, detail] of [
+        [
+            "maintenance-interrupted",
+            "Audio maintenance did not finish responding. It may still be running. Wait, then check audio setup before retrying.",
+        ],
+        [
+            "helper-stopping",
+            "The audio helper is still stopping. Retry shortly.",
+        ],
+        [
+            "app-registration-failed",
+            "LoopZ could not register its app identity. Reopen the app and try again.",
+        ],
+        [
+            "helper-registration-failed",
+            "The registration was refused by macOS.",
+        ],
+    ]) {
+        outcome = { ok: false, code, detail };
+        await page
+            .getByRole("button", {
+                name: "Install audio components",
+                exact: true,
+            })
+            .click();
+        await page.getByText(detail, { exact: true }).waitFor();
+        assert.equal(
+            await page
+                .getByRole("button", {
+                    name: "Open audio approval settings",
+                    exact: true,
+                })
+                .count(),
+            0,
+        );
+        assert.equal(
+            await page.getByText(helperMessage, { exact: true }).count(),
+            0,
+        );
+        if (code === "maintenance-interrupted")
+            await page.getByRole("dialog").screenshot({
+                path: "../artifacts/audio-maintenance/uncertain-operation.png",
+                animations: "disabled",
+            });
+    }
+    outcome = { ok: true };
     for (const component of Object.values(fixture.installation.components))
         component.state = "installed";
+    fixture.installation.activationRequired = true;
+    fixture.installation.components.engine = { state: "missing" };
+    await settings();
+    await page
+        .getByRole("button", { name: "Repair audio", exact: true })
+        .waitFor();
+    assert.equal(
+        await page
+            .getByRole("button", { name: "Finish audio setup", exact: true })
+            .count(),
+        0,
+    );
+    fixture.installation.components.engine = { state: "installed" };
+    fixture.installation.activationRequired = false;
     fixture.installation.updateAvailable = true;
     await settings();
     await page
@@ -144,7 +286,7 @@ try {
         .click();
     await page
         .getByText(
-            "Audio components installed. Choose Finish audio setup to activate the driver.",
+            "Audio components are installed. Choose Finish audio setup to activate the driver. Sound in other apps pauses briefly, then your saved mixes and audio selections are restored.",
             { exact: true },
         )
         .waitFor();
@@ -155,7 +297,30 @@ try {
                 request.action === "activate",
         ),
     );
+    // Persisted activation marker is independent of the previous action's result.
+    fixture.installation.activationRequired = true;
+    fixture.snapshot.restoration = { phase: "waiting-for-driver" };
     outcome = { ok: true };
+    await settings();
+    await page
+        .getByText(
+            "Audio components are installed. Choose Finish audio setup to activate the driver. Sound in other apps pauses briefly, then your saved mixes and audio selections are restored.",
+            { exact: true },
+        )
+        .waitFor();
+    assert.equal(
+        await page
+            .getByRole("button", {
+                name: "Retry audio connection",
+                exact: true,
+            })
+            .count(),
+        0,
+    );
+    await page.getByRole("dialog").screenshot({
+        path: "../artifacts/audio-maintenance/activation-after-restart.png",
+        animations: "disabled",
+    });
     await page
         .getByRole("button", { name: "Finish audio setup", exact: true })
         .click();
@@ -249,6 +414,69 @@ try {
         path: "../artifacts/engine-migration/pending-chrome.png",
         animations: "disabled",
     });
+    const copy = JSON.parse(
+        await readFile(
+            new URL("../src/locales/copy.json", import.meta.url),
+            "utf8",
+        ),
+    );
+    for (const [locale, index] of [
+        ["ru", 0],
+        ["zh-CN", 1],
+    ]) {
+        const localized = (key) => copy[key]?.[index] || key;
+        await page.evaluate(
+            (value) => localStorage.setItem("loopz-language", value),
+            locale,
+        );
+        fixture.installation.migrationPending = false;
+        fixture.installation.activationRequired = false;
+        outcome = { ok: false, code: "helper-unavailable" };
+        await page.goto(url);
+        await page
+            .getByRole("button", { name: localized("Settings"), exact: true })
+            .click();
+        await page
+            .getByRole("button", {
+                name: localized("Repair audio"),
+                exact: true,
+            })
+            .click();
+        await page
+            .getByText(localized(helperMessage), { exact: true })
+            .waitFor();
+        assert(
+            await page
+                .getByRole("button", {
+                    name: localized("Open audio approval settings"),
+                    exact: true,
+                })
+                .isVisible(),
+        );
+        fixture.installation.activationRequired = true;
+        await page.goto(url);
+        await page
+            .getByRole("button", { name: localized("Settings"), exact: true })
+            .click();
+        await page
+            .getByRole("button", {
+                name: localized("Finish audio setup"),
+                exact: true,
+            })
+            .waitFor();
+        await page
+            .getByText(
+                localized(
+                    "Audio components are installed. Choose Finish audio setup to activate the driver. Sound in other apps pauses briefly, then your saved mixes and audio selections are restored.",
+                ),
+                { exact: true },
+            )
+            .waitFor();
+        await page.getByRole("dialog").screenshot({
+            path: `../artifacts/audio-maintenance/activation-${locale}.png`,
+            animations: "disabled",
+        });
+    }
     console.log(
         "PASS: native maintenance actions, approval, update, repair and explicit audio activation UI",
     );

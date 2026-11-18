@@ -106,3 +106,27 @@ test("setup telemetry does not replace saved routing or edit permissions", () =>
     assert.equal(state.canEdit, previous.canEdit);
     assert.equal(state.canCreate, previous.canCreate);
 });
+
+test("activation survives a new editor state and takes precedence over driver connection failure", () => {
+    const data = engineFixture();
+    data.installation = { ...ready(), activationRequired: true };
+    data.snapshot.restoration.phase = "waiting-for-driver";
+    const issue = installationCondition(project(structuredClone(data)));
+    assert.equal(issue.kind, "activation-required");
+    assert.equal(issue.heading, "Finish audio setup");
+    assert.match(issue.detail, /Sound in other apps pauses briefly/);
+});
+
+test("an activation marker does not hide damaged or missing components", () => {
+    for (const status of ["invalid", "missing", "unknown"]) {
+        for (const component of ["engine", "driver", "service"]) {
+            const data = engineFixture();
+            data.installation = { ...ready(), activationRequired: true };
+            data.installation.components[component] = {
+                state: status,
+                detail: "Repair this component",
+            };
+            assert.equal(installationCondition(project(data)).kind, status);
+        }
+    }
+});

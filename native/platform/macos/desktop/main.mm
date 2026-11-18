@@ -48,7 +48,12 @@
 }
 - (void)applicationDidFinishLaunching:(NSNotification*)notification {
     (void)notification;
-    if (!loopzValidateDesktopBundle()) {
+    loopzValidateDesktopBundleAsync(loopzValidateDesktopBundle, ^(bool valid) {
+        [self openVerifiedEditor:valid];
+    });
+}
+- (void)openVerifiedEditor:(bool)valid {
+    if (!valid) {
         NSAlert* alert = [NSAlert new];
         alert.messageText = @"LoopZ could not verify its interface";
         alert.informativeText = @"Build or reinstall a signed copy before opening the editor.";

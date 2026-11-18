@@ -219,7 +219,7 @@ void refreshInstallation(std::shared_ptr<Worker> state, uint64_t now) {
             if ([action isEqual:@"status"]) {
                 // Read-only helper-registration check: never take the install
                 // lock, and never force an installation re-probe.
-                dispatch_async(state->setupQueue, ^{
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                     @autoreleasepool {
                         NSDictionary* result = requestAudioMaintenance(action);
                         dispatch_async(dispatch_get_main_queue(), ^{

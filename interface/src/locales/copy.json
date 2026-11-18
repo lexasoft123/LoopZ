@@ -303,10 +303,6 @@
         "Установка аудиокомпонентов…",
         "正在安装音频组件…"
     ],
-    "Install the driver and background service once. macOS will ask for administrator authorization.": [
-        "Установите драйвер и фоновую службу один раз. macOS запросит права администратора.",
-        "只需安装一次驱动和后台服务。macOS 将请求管理员授权。"
-    ],
     "Audio setup could not finish.": [
         "Не удалось завершить настройку звука.",
         "无法完成音频设置。"
@@ -342,19 +338,11 @@
         "Переместите полный комплект LoopZ в «Программы» для обслуживания аудиокомпонентов.",
         "将完整的 LoopZ 下载移到“应用程序”以维护音频组件。"
     ],
-    "Maintenance briefly stops LoopZ routing, then restores your saved mixes. Close apps using LoopZ audio before continuing. macOS will ask for administrator authorization.": [
-        "Обслуживание ненадолго остановит маршрутизацию LoopZ, затем восстановит сохранённые миксы. Закройте приложения, использующие звук LoopZ. macOS запросит права администратора.",
-        "维护会短暂停止 LoopZ 路由，然后恢复保存的混音。继续前请关闭使用 LoopZ 音频的应用。macOS 将请求管理员授权。"
-    ],
     "Allow LoopZ in System Settings → General → Login Items & Extensions. Setup continues automatically once you do.": [
         "Разрешите LoopZ в «Системные настройки → Основные → Объекты входа и расширения». Настройка продолжится автоматически.",
         "在“系统设置 → 通用 → 登录项与扩展”中允许 LoopZ。允许后将自动继续设置。"
     ],
     "Finish audio setup": ["Завершить настройку звука", "完成音频设置"],
-    "Audio components installed. Choose Finish audio setup to activate the driver.": [
-        "Аудиокомпоненты установлены. Выберите «Завершить настройку звука», чтобы активировать драйвер.",
-        "音频组件已安装。选择“完成音频设置”以激活驱动。"
-    ],
     "Activating the driver briefly interrupts audio in other apps. Your saved mixes and audio selections will be restored.": [
         "Активация драйвера ненадолго прервёт звук в других приложениях. Сохранённые миксы и выбранные аудиоустройства будут восстановлены.",
         "激活驱动会短暂停止其他应用的音频。保存的混音和音频设备选择将会恢复。"
@@ -582,5 +570,37 @@
     "Engine migration is pending consent verification. Your saved mixes keep using the current Engine.": [
         "Перенос Engine ожидает проверки разрешений. Сохранённые миксы продолжают использовать текущий Engine.",
         "Engine 迁移正在等待权限验证。您保存的混音将继续使用当前 Engine。"
+    ],
+    "Install the driver and background service once. Allow LoopZ in System Settings → General → Login Items & Extensions if asked. macOS may request a password.": [
+        "Установите драйвер и фоновую службу один раз. При необходимости разрешите LoopZ в «Системные настройки → Основные → Объекты входа и расширения». macOS может запросить пароль.",
+        "只需安装一次驱动和后台服务。如有提示，请在“系统设置 → 通用 → 登录项与扩展”中允许 LoopZ。macOS 可能会要求输入密码。"
+    ],
+    "Maintenance briefly stops LoopZ routing, then restores your saved mixes. Close apps using LoopZ audio before continuing. Allow LoopZ in System Settings → General → Login Items & Extensions if asked. macOS may request a password.": [
+        "Обслуживание ненадолго остановит маршрутизацию LoopZ, затем восстановит сохранённые миксы. Закройте приложения, использующие звук LoopZ. При необходимости разрешите LoopZ в «Системные настройки → Основные → Объекты входа и расширения». macOS может запросить пароль.",
+        "维护会短暂停止 LoopZ 路由，然后恢复保存的混音。继续前请关闭使用 LoopZ 音频的应用。如有提示，请在“系统设置 → 通用 → 登录项与扩展”中允许 LoopZ。macOS 可能会要求输入密码。"
+    ],
+    "Audio components are installed. Choose Finish audio setup to activate the driver. Sound in other apps pauses briefly, then your saved mixes and audio selections are restored.": [
+        "Аудиокомпоненты установлены. Выберите «Завершить настройку звука», чтобы активировать драйвер. Звук в других приложениях ненадолго прервётся, затем сохранённые миксы и выбранные аудиоустройства будут восстановлены.",
+        "音频组件已安装。选择“完成音频设置”以激活驱动。其他应用的声音将短暂停止，随后恢复保存的混音和音频设备选择。"
+    ],
+    "Audio components are installed. Open Settings and choose Finish audio setup. Sound in other apps pauses briefly.": [
+        "Аудиокомпоненты установлены. Откройте настройки и выберите «Завершить настройку звука». Звук в других приложениях ненадолго прервётся.",
+        "音频组件已安装。打开设置并选择“完成音频设置”。其他应用的声音将短暂停止。"
+    ],
+    "The audio setup helper could not start. Open Login Items & Extensions, turn LoopZ off and on, then retry.": [
+        "Не удалось запустить помощник настройки звука. Откройте «Объекты входа и расширения», выключите и снова включите LoopZ, затем повторите попытку.",
+        "无法启动音频设置助手。打开“登录项与扩展”，关闭并重新开启 LoopZ，然后重试。"
+    ],
+    "Checking audio setup helper…": [
+        "Проверка помощника настройки звука…",
+        "正在检查音频设置助手…"
+    ],
+    "Audio maintenance did not finish responding. It may still be running. Wait, then check audio setup before retrying.": [
+        "Обслуживание звука не вернуло результат и может ещё выполняться. Подождите, затем проверьте настройку звука перед повторной попыткой.",
+        "音频维护未返回结果，可能仍在运行。请稍候，检查音频设置后再重试。"
+    ],
+    "The audio helper is still stopping. Retry shortly.": [
+        "Помощник настройки звука ещё останавливается. Повторите попытку чуть позже.",
+        "音频助手仍在停止。请稍后重试。"
     ]
 }

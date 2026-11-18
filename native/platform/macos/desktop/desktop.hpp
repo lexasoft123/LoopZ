@@ -32,4 +32,6 @@ bool loopzLocalUIURL(NSURL* url);
 // Share production preferences with isolated WebKit integration fixtures.
 void loopzConfigureWebView(WKWebViewConfiguration* configuration);
 bool loopzValidateDesktopBundle();
+// The verifier runs off-main; completion returns to the UI thread.
+void loopzValidateDesktopBundleAsync(std::function<bool()> verify, void (^completion)(bool));
 int loopzPrintRoutingStatus();

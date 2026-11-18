@@ -212,6 +212,8 @@ void productionRecoveryStates() {
     for (const char* marker : {"restart-required", "activation-required.plist"}) {
         std::ofstream(support / marker) << "fixture";
         assert(probe().activationRequired);
+        // A new probe/JSON state after restart needs no install reply cache.
+        assert([installationJSON(probe())[@"activationRequired"] isEqual:@YES]);
         fs::remove(support / marker);
     }
     for (const char* marker : {"maintenance.plist", "maintenance-session.plist"}) {

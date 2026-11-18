@@ -1,0 +1,397 @@
+#include "../../native/platform/macos/desktop/audio_maintenance_client_testing.hpp"
+#include <cassert>
+#include <chrono>
+#include <vector>
+using namespace loopz::macos;
+
+@interface FixtureRegistration : NSObject
+@property SMAppServiceStatus status;
+@property SMAppServiceStatus afterRegistration;
+@property int registrations;
+@property int unregistrations;
+@property int failures;
+@property BOOL retainRegistration;
+@property BOOL unregisterError;
+@property BOOL launchDenied;
+@end
+@implementation FixtureRegistration
+- (BOOL)registerAndReturnError:(NSError**)error {
+    self.registrations += 1;
+    if (self.launchDenied) {
+        *error = [NSError errorWithDomain:@"SMAppServiceErrorDomain"
+                                     code:kSMErrorLaunchDeniedByUser
+                                 userInfo:nil];
+        return NO;
+    }
+    if (self.failures > 0) {
+        self.failures -= 1;
+        *error = [NSError errorWithDomain:@"SMAppServiceErrorDomain" code:1 userInfo:nil];
+        return NO;
+    }
+    self.status = self.afterRegistration;
+    return YES;
+}
+- (void)unregisterWithCompletionHandler:(void (^)(NSError*))completion {
+    self.unregistrations += 1;
+    if (!self.retainRegistration)
+        self.status = SMAppServiceStatusNotRegistered;
+    completion(self.unregisterError ? [NSError errorWithDomain:@"fixture" code:42 userInfo:nil]
+                                    : nil);
+}
+@end
+
+namespace {
+NSDictionary* unavailable() {
+    return @{@"ok" : @NO, @"code" : @"helper-unavailable"};
+}
+struct Fixture {
+    FixtureRegistration* service = [FixtureRegistration new];
+    AudioMaintenanceClientState state;
+    AudioMaintenanceClientOperations ops;
+    NSData* fingerprint = [@"same" dataUsingEncoding:NSUTF8StringEncoding];
+    NSData* saved = [@"same" dataUsingEncoding:NSUTF8StringEncoding];
+    int probes = 0, actions = 0, brokenProbes = 0;
+    bool locked = false;
+    std::vector<double> delays;
+    Fixture() {
+        service.status = SMAppServiceStatusEnabled;
+        service.afterRegistration = SMAppServiceStatusEnabled;
+        ops.state = &state;
+        ops.waitForUnregister = [](dispatch_semaphore_t done, double seconds) {
+            assert(seconds == 15.0);
+            return dispatch_semaphore_wait(done, DISPATCH_TIME_NOW) == 0;
+        };
+        ops.service = [this] {
+            return (SMAppService*)service;
+        };
+        ops.registerApp = [] {
+            return true;
+        };
+        ops.fingerprint = [this] {
+            return fingerprint;
+        };
+        ops.savedFingerprint = [this] {
+            return saved;
+        };
+        ops.saveFingerprint = [this](NSData* value) {
+            saved = value;
+        };
+        ops.busy = [this] {
+            return locked;
+        };
+        ops.sleep = [this](double delay) {
+            delays.push_back(delay);
+        };
+        ops.exchange = [this](NSString* action, double start, double operation,
+                              const std::function<void()>& started) -> NSDictionary* {
+            assert(start >= 12.0 && start <= 15.0);
+            if ([action isEqual:@"status"]) {
+                assert(operation == 0);
+                ++probes;
+                return probes <= brokenProbes
+                           ? unavailable()
+                           : @{@"ok" : @NO,
+                               @"detail" : @"Audio maintenance request was rejected."};
+            }
+            ++actions;
+            assert(operation == 150);
+            assert(
+                [requestAudioMaintenance(@"status", ops)[@"maintenancePhase"] isEqual:@"checking"]);
+            started();
+            assert([requestAudioMaintenance(@"status", ops)[@"maintenancePhase"]
+                isEqual:@"maintaining"]);
+            return @{@"ok" : @YES};
+        };
+    }
+};
+void registrationRecovery() {
+    {
+        Fixture f;
+        assert([requestAudioMaintenance(@"repair", f.ops)[@"ok"] isEqual:@YES]);
+        assert(f.probes == 1 && f.actions == 1 && !f.service.unregistrations &&
+               !f.service.registrations);
+        assert(
+            [requestAudioMaintenance(@"status", f.ops)[@"maintenancePhase"] isEqual:@"checking"]);
+    }
+    {
+        Fixture f;
+        f.brokenProbes = 1;     // Enabled BTM entry, but launchd cannot launch it.
+        f.service.failures = 2; // Preserve the bounded post-unregister retry.
+        assert([requestAudioMaintenance(@"install", f.ops)[@"ok"] isEqual:@YES]);
+        assert(f.probes == 2 && f.actions == 1);
+        assert(f.service.unregistrations == 1 && f.service.registrations == 3);
+        assert(f.delays == std::vector<double>({2.0, 0.25, 0.25}));
+    }
+    {
+        Fixture f;
+        f.brokenProbes = 20; // Never loop beyond one unregister/re-register.
+        auto value = requestAudioMaintenance(@"repair", f.ops);
+        assert([value[@"code"] isEqual:@"helper-unavailable"]);
+        assert(f.probes == 2 && f.actions == 0);
+        assert(f.service.unregistrations == 1 && f.service.registrations == 1);
+    }
+    {
+        Fixture f;
+        f.brokenProbes = 1;
+        f.service.afterRegistration = SMAppServiceStatusRequiresApproval;
+        assert([requestAudioMaintenance(@"install", f.ops)[@"code"] isEqual:@"approval-required"]);
+        assert(f.probes == 1 && f.actions == 0 && f.service.unregistrations == 1);
+        assert([requestAudioMaintenance(@"status", f.ops)[@"registrationStatus"] integerValue] ==
+               SMAppServiceStatusRequiresApproval);
+        f.service.status = SMAppServiceStatusEnabled;
+        assert([requestAudioMaintenance(@"install", f.ops)[@"ok"] isEqual:@YES]);
+        assert(f.probes == 2 && f.actions == 1 && f.service.unregistrations == 1);
+    }
+    {
+        Fixture f;
+        f.service.status = SMAppServiceStatusRequiresApproval;
+        assert([requestAudioMaintenance(@"repair", f.ops)[@"code"] isEqual:@"approval-required"]);
+        assert(!f.probes && !f.actions && !f.service.unregistrations);
+    }
+    {
+        Fixture f;
+        f.brokenProbes = 1;
+        f.locked = true;
+        assert([requestAudioMaintenance(@"repair", f.ops)[@"code"] isEqual:@"busy"]);
+        assert(!f.actions && !f.service.unregistrations);
+    }
+    for (bool error : {false, true}) {
+        Fixture f;
+        f.brokenProbes = 1;
+        f.service.retainRegistration = YES;
+        f.service.unregisterError = error;
+        auto result = requestAudioMaintenance(@"repair", f.ops);
+        assert([result[@"code"] isEqual:error ? @"helper-unregister-failed" : @"helper-stopping"]);
+        assert(f.service.unregistrations == 1 && !f.service.registrations && !f.actions);
+    }
+
+    {
+        Fixture f;
+        f.saved = nil; // App upgrade continues to refresh the registration.
+        assert([requestAudioMaintenance(@"update", f.ops)[@"ok"] isEqual:@YES]);
+        assert(f.service.unregistrations == 1 && f.service.registrations == 1);
+    }
+    {
+        Fixture f;
+        // Repeated quick operations model the normal two-second helper exit;
+        // every launch probe must allow the ten-second respawn throttle.
+        for (int call = 0; call < 4; ++call)
+            assert([requestAudioMaintenance(@"repair", f.ops)[@"ok"] isEqual:@YES]);
+        assert(!f.service.unregistrations && !f.service.registrations);
+    }
+    {
+        Fixture f;
+        f.saved = nil;
+        f.service.retainRegistration = YES;
+        int settles = 0;
+        f.ops.sleep = [&](double seconds) {
+            if (seconds == 0.1 && ++settles == 2)
+                f.service.status = SMAppServiceStatusNotRegistered;
+        };
+        assert([requestAudioMaintenance(@"update", f.ops)[@"ok"] isEqual:@YES]);
+        assert(settles == 2 && f.service.registrations == 1);
+    }
+    {
+        Fixture f;
+        f.brokenProbes = 100;
+        for (int call = 0; call < 5; ++call)
+            assert(
+                [requestAudioMaintenance(@"repair", f.ops)[@"code"] isEqual:@"helper-unavailable"]);
+        assert(f.service.unregistrations == 1 && f.service.registrations == 1);
+        assert(f.probes == 6 && !f.actions);
+    }
+    {
+        Fixture f;
+        f.brokenProbes = 100;
+        f.service.afterRegistration = SMAppServiceStatusRequiresApproval;
+        assert([requestAudioMaintenance(@"repair", f.ops)[@"code"] isEqual:@"approval-required"]);
+        f.service.status = SMAppServiceStatusEnabled;
+        assert([requestAudioMaintenance(@"status", f.ops)[@"registrationStatus"] isEqual:@1]);
+        for (int call = 0; call < 4; ++call)
+            assert(
+                [requestAudioMaintenance(@"repair", f.ops)[@"code"] isEqual:@"helper-unavailable"]);
+        assert(f.service.unregistrations == 1 && f.service.registrations == 1);
+    }
+    {
+        Fixture f;
+        f.saved = nil;
+        f.brokenProbes = 100;
+        assert([requestAudioMaintenance(@"update", f.ops)[@"code"] isEqual:@"helper-unavailable"]);
+        assert(f.service.unregistrations == 1 && f.service.registrations == 1 && f.probes == 1);
+        assert(f.state.recoveredFingerprints.empty()); // No forced recovery after fresh register.
+    }
+    {
+        Fixture f;
+        f.service.status = SMAppServiceStatusRequiresApproval;
+        assert([requestAudioMaintenance(@"install", f.ops)[@"code"] isEqual:@"approval-required"]);
+        f.service.status = SMAppServiceStatusEnabled;
+        requestAudioMaintenance(@"status", f.ops); // Approval observed by UI poll.
+        f.brokenProbes = 100;
+        assert([requestAudioMaintenance(@"install", f.ops)[@"code"] isEqual:@"helper-unavailable"]);
+        assert(!f.service.unregistrations && !f.service.registrations);
+    }
+    {
+        Fixture f;
+        f.brokenProbes = 100;
+        requestAudioMaintenance(@"repair", f.ops);
+        f.fingerprint = f.saved = [@"other" dataUsingEncoding:NSUTF8StringEncoding];
+        requestAudioMaintenance(@"repair", f.ops);
+        assert(f.state.recoveredFingerprints.size() == 2);
+        assert(f.service.unregistrations == 2); // Once for each fingerprint, not a global ban.
+    }
+    {
+        Fixture f;
+        f.saved = nil;
+        f.ops.waitForUnregister = [](dispatch_semaphore_t, double seconds) {
+            assert(seconds == 15.0); // Ordinary updates retain the original allowance.
+            return false;
+        };
+        assert([requestAudioMaintenance(@"update", f.ops)[@"code"] isEqual:@"helper-stopping"]);
+    }
+    {
+        Fixture f;
+        f.brokenProbes = 1;
+        int appCalls = 0;
+        f.ops.registerApp = [&] {
+            return ++appCalls == 1;
+        };
+        auto failure = requestAudioMaintenance(@"repair", f.ops);
+        assert([failure[@"code"] isEqual:@"app-registration-failed"]);
+        assert([failure[@"detail"] containsString:@"app identity"]);
+    }
+    {
+        Fixture f;
+        f.saved = nil;
+        f.service.status = SMAppServiceStatusNotRegistered;
+        f.service.launchDenied = YES;
+        assert([requestAudioMaintenance(@"install", f.ops)[@"code"] isEqual:@"approval-required"]);
+        f.service.launchDenied = NO;
+        f.service.status = SMAppServiceStatusEnabled;
+        requestAudioMaintenance(@"status", f.ops);
+        f.brokenProbes = 100;
+        assert([requestAudioMaintenance(@"install", f.ops)[@"code"] isEqual:@"helper-unavailable"]);
+        assert(!f.service.unregistrations);
+        assert(f.state.recoveredFingerprints.empty());
+    }
+    {
+        Fixture f;
+        f.fingerprint = nil;
+        assert([requestAudioMaintenance(@"repair", f.ops)[@"code"] isEqual:@"incomplete-app"]);
+        assert(!f.probes && !f.service.unregistrations);
+    }
+    {
+        Fixture f;
+        f.brokenProbes = 1;
+        f.service.failures = 100;
+        auto failure = requestAudioMaintenance(@"repair", f.ops);
+        assert([failure[@"code"] isEqual:@"helper-registration-failed"]);
+        assert([failure[@"errorDomain"] isEqual:@"SMAppServiceErrorDomain"]);
+    }
+}
+void transportDeadlines() {
+    // Exercise the production semaphore/deadline logic with fake XPC delivery.
+    // No real Mach service, launchd job, SMAppService or audio is touched.
+    for (int scenario = 0; scenario < 7; ++scenario) {
+        AudioMaintenanceTransport transport;
+        int sent = 0, started = 0, cancelled = 0;
+        std::function<void()> invalidated;
+        transport.activate = [&](const auto& callback) {
+            invalidated = callback;
+        };
+        transport.cancel = [&] {
+            ++cancelled;
+        };
+        transport.send = [&](NSString* action, const std::function<void(NSDictionary*)>& reply) {
+            ++sent;
+            if (scenario == 0)
+                return; // Registered, never replies.
+            if (scenario == 1) {
+                invalidated();
+                return;
+            } // Unlaunchable.
+            if ([action isEqual:@"status"]) {
+                reply(@{@"ok" : @NO, @"detail" : @"Audio maintenance request was rejected."});
+                return;
+            }
+            if (scenario == 2) {
+                reply(@{@"ok" : @YES});
+                return;
+            }
+            if (scenario == 3)
+                return; // Responding helper, operation stalls.
+            if (scenario == 4) {
+                reply(nil);
+                return;
+            } // Malformed/untrusted reply.
+            const auto completion = reply;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC),
+                           dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                               completion(scenario == 6 ? nil : @{@"ok" : @YES});
+                           });
+        };
+        auto begin = std::chrono::steady_clock::now();
+        NSDictionary* result = exchangeAudioMaintenance(
+            @"repair", 0.02, scenario >= 5 ? 1.0 : 0.04,
+            [&] {
+                ++started;
+            },
+            transport);
+        assert(std::chrono::steady_clock::now() - begin < std::chrono::seconds(2));
+        assert(sent == 2 && cancelled == 1);
+        if (scenario < 2 || scenario == 4) {
+            assert([result[@"code"] isEqual:@"maintenance-interrupted"]);
+            assert(started == 0);
+        } else if (scenario == 3) {
+            assert([result[@"code"] isEqual:@"maintenance-timeout"]);
+            assert(started == 1);
+        } else if (scenario == 6) {
+            assert([result[@"code"] isEqual:@"maintenance-interrupted"]);
+            assert(started == 1); // Progress followed by a lost/untrusted result.
+        } else {
+            assert([result[@"ok"] isEqual:@YES]);
+            assert(started == (scenario == 5 ? 1 : 0));
+        }
+    }
+    {
+        AudioMaintenanceTransport transport;
+        transport.activate = [](const auto&) {};
+        transport.send = [](NSString*, const auto&) {};
+        transport.cancel = [] {};
+        auto result = exchangeAudioMaintenance(@"status", 0.01, 0, [] {}, transport);
+        assert([result[@"code"] isEqual:@"helper-unavailable"]);
+    }
+
+    Fixture f;
+    f.ops.exchange = [](NSString* action, double, double, const auto&) -> NSDictionary* {
+        return [action isEqual:@"status"]
+                   ? @{@"ok" : @NO}
+                   : @{@"ok" : @NO,
+                       @"code" : @"maintenance-timeout"};
+    };
+    assert([requestAudioMaintenance(@"repair", f.ops)[@"code"] isEqual:@"maintenance-timeout"]);
+    assert(!f.service.unregistrations); // Never replay an uncertain mutation.
+}
+} // namespace
+int main() {
+    @autoreleasepool {
+        for (NSString* action in @[ @"status", @"install", @"update", @"repair", @"activate" ]) {
+            auto message = audioMaintenanceMessage(action);
+            assert(xpc_dictionary_get_count(message) == 2);
+            assert(xpc_get_type(xpc_dictionary_get_value(message, "version")) == XPC_TYPE_UINT64);
+            assert(xpc_dictionary_get_uint64(message, "version") == 1);
+            assert([@(xpc_dictionary_get_string(message, "action")) isEqual:action]);
+        }
+        auto reply = xpc_dictionary_create(nullptr, nullptr, 0);
+        NSData* bytes = [NSJSONSerialization dataWithJSONObject:@{
+            @"ok" : @YES
+        }
+                                                        options:0
+                                                          error:nil];
+        xpc_dictionary_set_data(reply, "result", bytes.bytes, bytes.length);
+        assert([audioMaintenanceReply(reply, 0)[@"ok"] isEqual:@YES]);
+        assert(audioMaintenanceReply(reply, 501) == nil);
+        registrationRecovery();
+        transportDeadlines();
+        std::puts("PASS: v1 helper liveness, bounded recovery, approval, progress and deadlines");
+    }
+}

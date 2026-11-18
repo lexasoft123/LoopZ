@@ -232,6 +232,8 @@ await run("/usr/bin/clang++", [
     `${root}/native/include`,
     "-I",
     `${root}/native/platform/macos/include`,
+    "-I",
+    `${root}/vendor/zcore/zcore/include`,
     `${root}/tests/editor/webkit_fixture.mm`,
     `${root}/native/platform/macos/desktop/resources.mm`,
     `${root}/native/platform/macos/desktop/window_visibility.mm`,
