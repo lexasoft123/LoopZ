@@ -1,0 +1,98 @@
+/* App logs panel: the SingZ log card, on LoopZ's design tokens. */
+.lz-log-modal {
+    width: min(920px, calc(100vw - 36px));
+    max-height: 90vh;
+    overflow-y: auto;
+}
+.lz-log-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-height: 0;
+    flex: 1;
+}
+.lz-log-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px 14px;
+}
+.lz-log-session {
+    max-width: 100%;
+    padding: 6px 8px;
+    border: 1px solid var(--sz-control-rim);
+    border-radius: 8px;
+    background: var(--sz-control-fill);
+    color: var(--sz-text);
+    font: 12px var(--sz-font-display);
+}
+.lz-log-session option {
+    background: var(--sz-panel);
+    color: var(--sz-text);
+}
+.lz-log-session:focus-visible,
+.lz-log-body:focus-visible {
+    outline: 2px solid var(--sz-focus-ring);
+    outline-offset: 2px;
+}
+.lz-log-count {
+    font-size: 11px;
+    color: var(--sz-dim);
+}
+.lz-log-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-left: auto;
+}
+.lz-log-body {
+    flex: 1;
+    min-height: 240px;
+    max-height: 56vh;
+    overflow: auto;
+    padding: 8px 10px;
+    border: 1px solid var(--sz-line);
+    border-radius: 8px;
+    background: var(--sz-control-fill);
+    font: 11px/1.55
+        var(--sz-font-mono, ui-monospace, "SF Mono", Menlo, monospace);
+    user-select: text;
+    -webkit-user-select: text;
+}
+.lz-log-empty {
+    color: var(--sz-dim);
+    font-family: var(--sz-font-display);
+}
+.lz-log-line {
+    display: grid;
+    grid-template-columns: 62px 112px 1fr;
+    gap: 10px;
+    align-items: baseline;
+}
+.lz-log-time,
+.lz-log-src {
+    color: var(--sz-dim);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.lz-log-msg {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    color: var(--sz-text);
+}
+.lz-log-line.warn .lz-log-msg {
+    color: var(--sz-accent);
+}
+.lz-log-line.error .lz-log-msg {
+    color: var(--sz-danger);
+}
+.lz-log-saved {
+    margin: 0;
+    font-size: 11px;
+    color: var(--sz-dim);
+    overflow-wrap: anywhere;
+}
+.lz-log-error {
+    color: var(--sz-danger);
+}

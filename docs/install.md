@@ -1260,3 +1260,18 @@ until the user explicitly activates the driver. Missing, invalid or unverified
 components keep their repair/check guidance ahead of activation. This also covers a lost result if the editor was killed during
 installation. See [Remove LoopZ](uninstall.md) for complete manual removal and
 reinstallation caveats.
+
+## Collecting logs
+
+If audio setup does nothing or reports a problem, open **Settings → App logs**
+(or **Show logs** under Audio components). The window lists what LoopZ, its audio
+engine and its setup helper did during this launch, with errors and warnings
+colored, and a menu for earlier launches. **Copy all** copies exactly the rows
+shown, one line each as `ISO-UTC-time [level] source: message` (the same text the
+log file holds); hover a row to see its full UTC time and level. **Save to file…**
+saves the complete launch log.
+
+The same files are on disk, so you can send them without the app:
+`~/Library/Logs/LoopZ/app-<date>.log` (last 10 launches) and
+`~/Library/Logs/LoopZ/engine.log` (output of the audio engine). Logs contain
+file paths and device names but not passwords or tokens.

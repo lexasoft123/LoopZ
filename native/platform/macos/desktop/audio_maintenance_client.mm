@@ -16,6 +16,22 @@
 namespace loopz::macos {
 namespace {
 std::atomic<bool> maintaining{false};
+// The helper/registration trail: SMAppService status per service label, XPC
+// connection events and every probe outcome, with timings. `status` polls from
+// the UI are never logged (they repeat every 300 ms while busy).
+void clientLog(LogLevel level, const std::string& message) {
+    AppLog::shared().log(level, "maintenance", message);
+}
+std::string millis(CFAbsoluteTime start) {
+    char text[32];
+    std::snprintf(text, sizeof(text), "%.0f ms", (CFAbsoluteTimeGetCurrent() - start) * 1000.0);
+    return text;
+}
+std::string describeError(NSError* error) {
+    return error ? std::string(error.domain.UTF8String ?: "") + "/" + std::to_string(error.code) +
+                       " " + std::string(error.localizedDescription.UTF8String ?: "")
+                 : "none";
+}
 NSDictionary* helperUnavailable() {
     return @{
         @"ok" : @NO,
@@ -61,12 +77,21 @@ NSData* registrationFingerprint() {
 }
 NSDictionary* ensureRegistration(AudioMaintenanceClientOperations& ops, NSData* fingerprint,
                                  bool force, bool& registeredThisCall) {
-    if (!ops.registerApp())
+    auto* initial = ops.service();
+    clientLog(LogLevel::Info, std::string("setup helper (" LOOPZ_ID_LAUNCHD_PLISTS_SETUP
+                                          ") SMAppService status: ") +
+                                  serviceStatusName(initial.status) +
+                                  " force=" + (force ? "yes" : "no") + " registrationChanged=" +
+                                  ([ops.savedFingerprint() isEqual:fingerprint] ? "no" : "yes"));
+    if (!ops.registerApp()) {
+        clientLog(LogLevel::Error, "LaunchServices could not register the app bundle "
+                                   "(code=app-registration-failed)");
         return @{
             @"ok" : @NO,
             @"code" : @"app-registration-failed",
             @"detail" : @"LoopZ could not register its app identity. Reopen the app and try again."
         };
+    }
     auto* service = ops.service();
     if ((service.status == SMAppServiceStatusEnabled ||
          service.status == SMAppServiceStatusRequiresApproval) &&
@@ -89,13 +114,21 @@ NSDictionary* ensureRegistration(AudioMaintenanceClientOperations& ops, NSData* 
             result->error = error;
             dispatch_semaphore_signal(done);
         }];
-        if (!ops.waitForUnregister(done, 15.0))
+        const auto unregisterStart = CFAbsoluteTimeGetCurrent();
+        clientLog(LogLevel::Info, "unregistering the setup helper before re-registering it");
+        if (!ops.waitForUnregister(done, 15.0)) {
+            clientLog(LogLevel::Warn,
+                      "unregister did not complete within 15 s (code=helper-stopping)");
             return @{
                 @"ok" : @NO,
                 @"code" : @"helper-stopping",
                 @"detail" : @"The audio helper is still stopping. Retry shortly."
             };
+        }
         std::lock_guard guard(result->mutex);
+        clientLog(LogLevel::Info, "unregister completed in " + millis(unregisterStart) +
+                                      ": error=" + describeError(result->error) +
+                                      " status=" + serviceStatusName(service.status));
         // macOS can report the completion before its registration status
         // catches up. Wait for the observed removal, rather than treating a
         // transient unregister error as a permanent installation failure.
@@ -151,6 +184,11 @@ NSDictionary* ensureRegistration(AudioMaintenanceClientOperations& ops, NSData* 
             else
                 dispatch_sync(dispatch_get_main_queue(), registerService);
             registrationError = attemptError;
+            clientLog(registered ? LogLevel::Info : LogLevel::Warn,
+                      "register attempt " + std::to_string(attempt + 1) +
+                          "/13: " + (registered ? "ok" : "failed") +
+                          " status=" + serviceStatusName(service.status) +
+                          " error=" + describeError(attemptError));
             if (registered || service.status == SMAppServiceStatusRequiresApproval ||
                 service.status == SMAppServiceStatusEnabled)
                 break;
@@ -195,21 +233,34 @@ NSDictionary* exchange(NSString* action, double startTimeout, double operationTi
     auto queue = dispatch_queue_create(LOOPZ_ID_SETUP_REQUESTS, DISPATCH_QUEUE_SERIAL);
     auto connection = xpc_connection_create_mach_service(LOOPZ_ID_MACH_SERVICES_SETUP, queue,
                                                          XPC_CONNECTION_MACH_SERVICE_PRIVILEGED);
-    if (!connection)
+    if (!connection) {
+        clientLog(LogLevel::Error,
+                  "could not create the XPC connection to " LOOPZ_ID_MACH_SERVICES_SETUP
+                  " (code=helper-unavailable)");
         return helperUnavailable();
+    }
     const char* requirement = "anchor apple generic and " LOOPZ_ID_PIN_BUNDLES_SETUP_HELPER " and "
                               "certificate leaf[subject.OU] = \"" LOOPZ_ID_TEAM_ID "\" and "
                               "certificate leaf[field.1.2.840.113635.100.6.1.13] exists";
     if (xpc_connection_set_peer_code_signing_requirement(connection, requirement)) {
         xpc_connection_cancel(connection);
+        clientLog(LogLevel::Error, "could not pin the helper's code-signing requirement on the "
+                                   "XPC connection (code=helper-unavailable)");
         return helperUnavailable();
     }
     AudioMaintenanceTransport transport;
     transport.activate = [connection](const std::function<void()>& failed) {
         const auto callback = failed;
         xpc_connection_set_event_handler(connection, ^(xpc_object_t event) {
-            if (xpc_get_type(event) == XPC_TYPE_ERROR)
+            if (xpc_get_type(event) == XPC_TYPE_ERROR) {
+                const char* description =
+                    xpc_dictionary_get_string(event, XPC_ERROR_KEY_DESCRIPTION);
+                clientLog(
+                    LogLevel::Warn,
+                    std::string("XPC connection to " LOOPZ_ID_MACH_SERVICES_SETUP " reported: ") +
+                        (description ?: "unknown XPC error"));
                 callback();
+            }
         });
         xpc_connection_activate(connection);
     };
@@ -269,6 +320,7 @@ NSDictionary* exchangeAudioMaintenance(NSString* action, double startTimeout,
         dispatch_semaphore_signal(done);
     });
     const bool mutating = ![action isEqual:@"status"];
+    const auto exchangeStart = CFAbsoluteTimeGetCurrent();
     transport.send(action, [result, done](NSDictionary* reply) {
         std::lock_guard lock(result->mutex);
         result->received = true;
@@ -309,7 +361,16 @@ NSDictionary* exchangeAudioMaintenance(NSString* action, double startTimeout,
         }
     }
     transport.cancel();
-    return value;
+    if (mutating || [value[@"code"] length]) {
+        // Status probes are logged here only when they fail; mutating requests always.
+        const bool ok = [value[@"ok"] isEqual:@YES] || (!mutating && !value[@"code"]);
+        clientLog(ok ? LogLevel::Info : LogLevel::Warn,
+                  "XPC " + std::string(action.UTF8String) + " exchange finished in " +
+                      millis(exchangeStart) +
+                      " (startTimeout=" + std::to_string((int)startTimeout) + "s, inFlight=" +
+                      (inFlight ? "yes" : "no") + "): " + describeMaintenanceResult(value));
+    }
+    return ingestHelperLog(value);
 }
 
 NSDictionary* requestAudioMaintenance(NSString* action, AudioMaintenanceClientOperations& ops) {
@@ -324,6 +385,9 @@ NSDictionary* requestAudioMaintenance(NSString* action, AudioMaintenanceClientOp
             @"maintenancePhase" : maintaining.load() ? @"maintaining" : @"checking"
         };
     }
+    const auto requestStart = CFAbsoluteTimeGetCurrent();
+    clientLog(LogLevel::Info, "request " + std::string(action.UTF8String) + " begins; helper " +
+                                  "SMAppService status=" + serviceStatusName(ops.service().status));
     struct PhaseReset {
         PhaseReset() {
             maintaining.store(false);
@@ -333,6 +397,9 @@ NSDictionary* requestAudioMaintenance(NSString* action, AudioMaintenanceClientOp
         }
     } reset;
     NSData* fingerprint = ops.fingerprint();
+    if (!fingerprint)
+        clientLog(LogLevel::Error, "the bundled helper or its launchd plist cannot be read "
+                                   "(code=incomplete-app)");
     if (!fingerprint)
         return @{
             @"ok" : @NO,
@@ -350,8 +417,11 @@ NSDictionary* requestAudioMaintenance(NSString* action, AudioMaintenanceClientOp
     observeApproval(*ops.state, ops.service().status);
     bool registeredThisCall = false;
     NSDictionary* registration = ensureRegistration(ops, fingerprint, false, registeredThisCall);
-    if (![registration[@"ok"] isEqual:@YES])
+    if (![registration[@"ok"] isEqual:@YES]) {
+        clientLog(LogLevel::Warn, "registration stopped the request after " + millis(requestStart) +
+                                      ": " + describeMaintenanceResult(registration));
         return registration;
+    }
     bool justApproved;
     {
         std::lock_guard guard(ops.state->mutex);
@@ -363,11 +433,22 @@ NSDictionary* requestAudioMaintenance(NSString* action, AudioMaintenanceClientOp
     // but do not diagnose a healthy throttled helper as a stale registration.
     constexpr double launchDeadline = 15.0;
     for (int attempt = 0; attempt < 2; ++attempt) {
+        const auto probeStart = CFAbsoluteTimeGetCurrent();
         NSDictionary* health = ops.exchange(@"status", launchDeadline, 0, [] {});
-        if (health && !health[@"code"])
-            return ops.exchange(action, launchDeadline, 150.0, [] {
+        clientLog(health && !health[@"code"] ? LogLevel::Info : LogLevel::Warn,
+                  "helper health probe " + std::to_string(attempt + 1) + "/2 (" +
+                      millis(probeStart) + "): " +
+                      (health && !health[@"code"] ? "helper replied"
+                                                  : describeMaintenanceResult(health)));
+        if (health && !health[@"code"]) {
+            const auto reply = ops.exchange(action, launchDeadline, 150.0, [] {
                 maintaining.store(true);
             });
+            clientLog([reply[@"ok"] isEqual:@YES] ? LogLevel::Info : LogLevel::Error,
+                      "request " + std::string(action.UTF8String) + " completed after " +
+                          millis(requestStart) + ": " + describeMaintenanceResult(reply));
+            return reply;
+        }
         if (health && ![health[@"code"] isEqual:@"helper-unavailable"])
             return health;
         if (attempt == 1 || registeredThisCall || justApproved)
@@ -376,13 +457,22 @@ NSDictionary* requestAudioMaintenance(NSString* action, AudioMaintenanceClientOp
             std::lock_guard guard(ops.state->mutex);
             // Persist across bridge auto-continuation and manual retries. Even
             // approval followed by another failed probe cannot form a loop.
-            if (!ops.state->recoveredFingerprints.insert(key).second)
+            if (!ops.state->recoveredFingerprints.insert(key).second) {
+                clientLog(LogLevel::Warn, "helper unresponsive; automatic unregister/register "
+                                          "already attempted for this helper fingerprint in this "
+                                          "run, not repeating");
                 break;
+            }
         }
+        clientLog(LogLevel::Warn, "helper unresponsive; forcing one unregister/register recovery");
         registration = ensureRegistration(ops, fingerprint, true, registeredThisCall);
         if (![registration[@"ok"] isEqual:@YES])
             return registration;
     }
+    clientLog(LogLevel::Error, "request " + std::string(action.UTF8String) + " failed after " +
+                                   millis(requestStart) +
+                                   ": helper never replied "
+                                   "(code=helper-unavailable)");
     return helperUnavailable();
 }
 
@@ -425,6 +515,10 @@ NSDictionary* requestAudioMaintenance(NSString* action) {
     };
     ops.exchange = exchange;
     NSDictionary* value = requestAudioMaintenance(action, ops);
+    if ([action isEqual:@"status"] == NO && !kMigrateIdentity)
+        AppLog::shared().logChanged(LogLevel::Info, "identity", "identity-migration",
+                                    "identity migration disabled (kMigrateIdentity=false): the "
+                                    "legacy helper registration is left untouched");
     if (kMigrateIdentity && targetIdentityBuild && identityHelperRetirementAllowed(value)) {
         // Updating/approving the active helper precedes every file transaction.
         // The legacy registration is retired only after verified target success.

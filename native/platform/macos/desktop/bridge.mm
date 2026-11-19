@@ -2,6 +2,7 @@
 #include "desktop.hpp"
 #include "release_updates.hpp"
 #include "audio_maintenance_service.hpp"
+#include "app_log_bridge.hpp"
 #include <loopz/macos/device_inventory.hpp>
 #include "session.hpp"
 #include "login.hpp"
@@ -52,6 +53,12 @@ NSString* failureCode(EditorFailure code) {
     }
     return @"failed";
 }
+std::string describeMaintenance(NSDictionary* result) {
+    return describeMaintenanceResult(result);
+}
+double elapsedMs(CFAbsoluteTime start) {
+    return (CFAbsoluteTimeGetCurrent() - start) * 1000.0;
+}
 NSDictionary* failure(NSString* code, NSString* detail) {
     return @{@"ok" : @NO, @"code" : code, @"detail" : detail};
 }
@@ -91,6 +98,7 @@ struct Worker {
     std::atomic<unsigned> pending{0};
     std::atomic<bool> requestingMicrophone{false};
     std::atomic<bool> installingAudio{false};
+    const std::string serviceName;
     std::unique_ptr<EditorConnection> connection;
     DeviceInventory inventory{{},
                               {},
@@ -104,7 +112,8 @@ struct Worker {
     uint64_t nextInstallationCheck{0}; // Transport queue only.
     Worker(EditorServiceEndpoint endpoint, std::unique_ptr<SessionHost> host, MicrophoneSetup setup,
            InstallationProbe probe)
-        : connection(std::make_unique<EditorConnection>(std::move(endpoint))),
+        : serviceName(endpoint.serviceName),
+          connection(std::make_unique<EditorConnection>(std::move(endpoint))),
           session(std::move(host)), microphoneSetup(std::move(setup)),
           installationProbe(std::move(probe)) {
         if (!microphoneSetup || !installationProbe)
@@ -125,7 +134,16 @@ void refreshInstallation(std::shared_ptr<Worker> state, uint64_t now) {
             try {
                 if (state->running.load())
                     *snapshot = state->installationProbe();
+            } catch (const std::exception& error) {
+                loopz::AppLog::shared().error(
+                    "installation", std::string("installation probe threw: ") + error.what());
+                for (auto& component : snapshot->components)
+                    component = {
+                        InstallationState::Unknown,
+                        "LoopZ could not check its audio components. Retry the setup check."};
             } catch (...) {
+                loopz::AppLog::shared().error("installation", "installation probe threw an "
+                                                              "unknown exception");
                 for (auto& component : snapshot->components)
                     component = {
                         InstallationState::Unknown,
@@ -147,6 +165,91 @@ void refreshInstallation(std::shared_ptr<Worker> state, uint64_t now) {
     CFAbsoluteTime _nextApplications;
     bool _choosing;
     NSDictionary* _editingContext;
+    loopz::macos::LogSaveChooser _logSaveChooser;
+    bool _savingLog;
+    std::unique_ptr<loopz::macos::LogPusher> _logPusher;
+}
+- (void)setLogSaveChooser:(loopz::macos::LogSaveChooser)chooser {
+    _logSaveChooser = std::move(chooser);
+}
+- (loopz::macos::LogPusher*)logPusherFor:(WKWebView*)webView {
+    if (!_logPusher) {
+        __weak WKWebView* weakView = webView;
+        _logPusher = std::make_unique<loopz::macos::LogPusher>(
+            loopz::AppLog::shared(),
+            [weakView](const std::vector<loopz::LogEntry>& batch) {
+                // Always on the main queue: that is where the scheduler runs pumps.
+                [weakView evaluateJavaScript:loopz::macos::logPushScript(batch)
+                           completionHandler:nil];
+            },
+            [](double seconds, std::function<void()> work) {
+                dispatch_after(
+                    dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(seconds * NSEC_PER_SEC)),
+                    dispatch_get_main_queue(), ^{
+                        work();
+                    });
+            },
+            [weakView] {
+                NSWindow* window = weakView.window;
+                return weakView &&
+                       (!window || (window.visible && !window.miniaturized &&
+                                    (window.occlusionState & NSWindowOcclusionStateVisible)));
+            });
+    }
+    return _logPusher.get();
+}
+- (void)handleLogs:(NSString*)operation
+              body:(NSDictionary*)body
+           webView:(WKWebView*)webView
+             reply:(void (^)(id, NSString*))reply {
+    loopz::macos::LogPusher* pusher = [self logPusherFor:webView];
+    loopz::macos::LogSaveChooser chooser = _logSaveChooser;
+    if (!chooser && [operation isEqual:@"logs.save"]) {
+        __weak NSWindow* window = webView.window;
+        // The Save panel is AppKit UI: hop to the main queue from the worker.
+        chooser = [window](NSString* name, void (^done)(NSURL*)) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                NSSavePanel* panel = NSSavePanel.savePanel;
+                panel.nameFieldStringValue = name;
+                panel.allowedContentTypes = @[ UTTypePlainText ];
+                panel.canCreateDirectories = YES;
+                const auto finish = ^(NSModalResponse result) {
+                    done(result == NSModalResponseOK ? panel.URL : nil);
+                };
+                if (window)
+                    [panel beginSheetModalForWindow:window completionHandler:finish];
+                else
+                    [panel beginWithCompletionHandler:finish];
+            });
+        };
+    }
+    if ([operation isEqual:@"logs.save"]) {
+        if (_savingLog) {
+            reply(failure(@"busy", @"A log save is already open."), nil);
+            return;
+        }
+        _savingLog = true;
+    }
+    const auto answer = ^(NSDictionary* result) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if ([operation isEqual:@"logs.save"])
+                self->_savingLog = false;
+            reply(result, nil);
+        });
+    };
+    const bool memoryOnly =
+        [@[ @"logs.get", @"logs.unwatch", @"logs.note" ] containsObject:operation];
+    if (memoryOnly) {
+        loopz::macos::handleLogsOperation(loopz::AppLog::shared(), operation, body, chooser, pusher,
+                                          answer);
+        return;
+    }
+    // Listing, reading and saving touch the disk (flush can wait, a replaced
+    // file can be slow): never on the WebKit main-thread handler.
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        loopz::macos::handleLogsOperation(loopz::AppLog::shared(), operation, body, chooser,
+                                          nullptr, answer);
+    });
 }
 - (NSDictionary*)editingContext {
     return _editingContext ?: @{};
@@ -179,6 +282,7 @@ void refreshInstallation(std::shared_ptr<Worker> state, uint64_t now) {
     return self;
 }
 - (void)shutdown:(dispatch_block_t)completion {
+    _logPusher.reset();
     const auto state = _worker;
     state->running.store(false);
     dispatch_async(state->queue, ^{
@@ -210,12 +314,20 @@ void refreshInstallation(std::shared_ptr<Worker> state, uint64_t now) {
             reply(nil, @"Unsupported desktop message");
             return;
         }
+        if (loopz::macos::isLogsOperation(operation)) {
+            // Handled before the generic field/busy gates: logs must stay readable
+            // while audio maintenance is stuck or the editor is busy.
+            [self handleLogs:operation body:body webView:message.webView reply:reply];
+            return;
+        }
         if ([operation isEqual:@"audio-setup"]) {
             const auto state = _worker;
             NSString* action = body[@"action"] ?: @"install";
             if ((body.count != 2 && body.count != 3) || (body.count == 3 && !body[@"action"]) ||
                 ![@[ @"install", @"update", @"repair", @"activate", @"status" ]
                     containsObject:action]) {
+                loopz::AppLog::shared().warn(
+                    "maintenance", "audio-setup request rejected: invalid fields or action");
                 reply(nil, @"Invalid audio maintenance request");
                 return;
             }
@@ -232,21 +344,41 @@ void refreshInstallation(std::shared_ptr<Worker> state, uint64_t now) {
                 });
                 return;
             }
+            auto& applog = loopz::AppLog::shared();
+            const std::string actionName(action.UTF8String);
             if (state->installingAudio.exchange(true)) {
+                applog.warn("maintenance", actionName + " requested, skipped because audio setup "
+                                                        "is already running (code=busy)");
                 reply(failure(@"busy", @"Audio setup is already running."), nil);
                 return;
             }
             NSString* helper = @"/Applications/LoopZ.app/Contents/Library/Helpers/LoopZSetup";
             if (![NSFileManager.defaultManager isExecutableFileAtPath:helper]) {
+                applog.warn("maintenance",
+                            actionName +
+                                " requested, skipped because the setup helper is not "
+                                "executable at " +
+                                std::string(helper.UTF8String) + " (code=unavailable)");
                 state->installingAudio.store(false);
                 reply(failure(@"unavailable", @"Install the complete LoopZ download in "
                                               @"Applications before setting up audio."),
                       nil);
                 return;
             }
+            applog.info("maintenance", actionName + " requested from the UI; starting");
+            const auto started = CFAbsoluteTimeGetCurrent();
             dispatch_async(state->setupQueue, ^{
                 @autoreleasepool {
                     NSDictionary* result = requestAudioMaintenance(action);
+                    {
+                        const bool ok = [result isKindOfClass:NSDictionary.class] &&
+                                        [result[@"ok"] isEqual:@YES];
+                        char timing[48];
+                        std::snprintf(timing, sizeof(timing), " (%.0f ms)", elapsedMs(started));
+                        applog.log(
+                            ok ? loopz::LogLevel::Info : loopz::LogLevel::Error, "maintenance",
+                            actionName + " finished" + timing + ": " + describeMaintenance(result));
+                    }
                     dispatch_async(state->queue, ^{
                         state->nextInstallationCheck = 0;
                         dispatch_async(dispatch_get_main_queue(), ^{
@@ -499,6 +631,21 @@ void refreshInstallation(std::shared_ptr<Worker> state, uint64_t now) {
                         throw std::runtime_error("The editor is closing");
                     if ([operation isEqual:@"state"]) {
                         state->connection->poll();
+                        {
+                            auto& applog = loopz::AppLog::shared();
+                            const bool up = state->connection->connected();
+                            const bool ready = state->connection->ready();
+                            applog.logChanged(
+                                up && ready ? loopz::LogLevel::Info : loopz::LogLevel::Warn,
+                                "engine-control", "connection",
+                                std::string("Engine control service (") + state->serviceName +
+                                    "): connected=" + (up ? "yes" : "no") +
+                                    " ready=" + (ready ? "yes" : "no") +
+                                    (state->connection->lastError().empty()
+                                         ? ""
+                                         : " lastError=\"" + state->connection->lastError() +
+                                               "\""));
+                        }
                         const auto now = loopz::hostNowNs() / 1000000;
                         refreshInstallation(state, now);
                         if (!state->installingAudio.load())
@@ -516,6 +663,18 @@ void refreshInstallation(std::shared_ptr<Worker> state, uint64_t now) {
                         inventory[@"bufferSettingsAvailable"] =
                             @(engineBuffers && state->connection->ready());
                         inventory[@"applications"] = apps ?: @[];
+                        {
+                            NSString* devicesError = inventory[@"devicesError"];
+                            const bool failing =
+                                [devicesError isKindOfClass:NSString.class] && devicesError.length;
+                            loopz::AppLog::shared().logChanged(
+                                failing ? loopz::LogLevel::Warn : loopz::LogLevel::Info, "devices",
+                                "inventory",
+                                failing
+                                    ? std::string("device inventory: ") + devicesError.UTF8String +
+                                          " (retries back off automatically)"
+                                    : "device inventory: ok");
+                        }
                         const auto installation = state->installation;
                         value = @{
                             @"version" : @1,

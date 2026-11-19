@@ -19,6 +19,55 @@ minimize, full/partial occlusion and reload against a synthetic, nonpersistent
 WebKit fixture. It requires an interactive macOS session and opens only its own
 test windows; no production Engine, audio endpoint or saved mix is accessed.
 
+## Application log operations
+
+The desktop keeps an application log for diagnostics (`app_log.hpp`): a bounded
+in-memory ring of 4000 entries and one file per launch,
+`~/Library/Logs/LoopZ/app-<UTC time>.log`, with lines `ISO [level] source: message`
+(`info`, `warn`, `error`). The last 10 launches are kept, each capped at 8 MB.
+Lines are written by a separate writer thread and flushed one by one, so a disk
+error never blocks the editor. Values that look like tokens, passwords or
+authorization headers are replaced by `<redacted>`. Only the windowed editor
+opens a launch file; command-line modes and the root helper log to memory only.
+
+Sources: `app`, `installation`, `maintenance` (setup-helper registration, XPC
+probes and every maintenance request/reply with timings), `login`, `session`,
+`engine-control`, `devices`, `identity`, `ui` (what a click did), `helper` (the
+root helper's lines, returned in the optional `helperLog` array of a maintenance
+reply; the helper collects lines per accepted request, only after the caller is
+authorized, so a rejected caller gets none. The whole serialized reply, JSON
+escaping included, is kept under 60 KiB by trimming the optional lines first,
+never the result; an editor or helper without the key is unaffected) and `engine` (the Engine job's output).
+The Engine job definition still sends launchd stdout/stderr to `/dev/null`,
+because the definition is compared exactly. When launchd started the Engine
+that way, the Engine appends to `~/Library/Logs/LoopZ/engine.log` (rotated while running at
+8 MB, keeping three files: `engine.log`, `.1`, `.2`; status is logged when it
+changes and as a 60-second heartbeat) and the editor follows that file. An Engine installed
+before this change has no such file until it is updated. Core Audio notification
+re-registration is not logged: it lives in the device inventory library.
+Polled conditions (installation check, Engine connection, device inventory,
+login item, session) are logged when they change, not on every poll.
+
+Bridge operations (version 1; handled before the busy and field-count gates, so
+logs stay readable while maintenance is stuck; listing, reading and saving run
+off the main thread and reply asynchronously, and a launch file replaced by a
+non-regular file is refused without blocking). Every failure is
+`{"ok":false,"code":…,"detail":…}`:
+
+| operation | extra fields | reply |
+|---|---|---|
+| `logs.get` | none | `{ok, entries:[{n,t,level,source,line}], last, cap, file}`; subscribes to live pushes before taking the snapshot, so no line is missed (the page de-duplicates by `n`) |
+| `logs.sessions` | none | `{ok, sessions:[{name,startedAt,bytes,current}]}` |
+| `logs.read` | `name` | `{ok, name, text, truncated}` (last 1 MB); `invalid` for any name that is not `app-…log` without path syntax, `not-found` otherwise |
+| `logs.save` | optional `session` | Save panel; `{ok:true,path}`, `{ok:false,code:"cancelled"}`, `write-failed`, `busy` |
+| `logs.note` | `level`, `message` (≤1000 chars) | page records a UI action under source `ui` |
+| `logs.unwatch` | none | stops live pushes |
+
+While watching, new entries reach the page as a `loopz-log` window event whose
+`detail` is an array of at most 10 entries, at most every 100 ms; nothing is
+pushed while the window is hidden. The page de-duplicates by `n` and re-reads
+with `logs.get` if it sees a gap.
+
 ## Editor transport
 
 The portable editor commands, authenticated local transport and EngineRuntime

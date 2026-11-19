@@ -3,6 +3,7 @@
 #include <loopz/macos/bridge.hpp>
 #include "connections.hpp"
 #include "routing_main.hpp"
+#include "engine_log.hpp"
 #include "../probe/routing_io_check.hpp"
 #include "../probe/routing_signal_check.hpp"
 #include "../probe/routing_timing_check.hpp"
@@ -25,8 +26,59 @@
 #include <cmath>
 #include <map>
 #include <string>
+#include <fcntl.h>
+#include <pwd.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace {
+// The background job's launchd definition (pinned, compared exactly by the
+// editor and the maintenance helper) sends stdout/stderr to /dev/null. When
+// launchd started this process that way, append to
+// ~/Library/Logs/LoopZ/engine.log instead so the editor's App logs can show what
+// the Engine printed. Terminals, pipes and test harnesses are left untouched.
+void redirectLaunchdOutput() {
+    struct stat null{}, out{}, err{};
+    if (getppid() != 1 || stat("/dev/null", &null) || fstat(1, &out) || fstat(2, &err) ||
+        !S_ISCHR(out.st_mode) || !S_ISCHR(err.st_mode) || out.st_rdev != null.st_rdev ||
+        err.st_rdev != null.st_rdev)
+        return;
+    const char* home = getenv("HOME");
+    std::string base = home && *home ? home : "";
+    if (base.empty())
+        if (const auto* account = getpwuid(getuid()))
+            base = account->pw_dir;
+    if (base.empty())
+        return;
+    const std::string directory = base + "/Library/Logs/LoopZ";
+    mkdir((base + "/Library/Logs").c_str(), 0755);
+    mkdir(directory.c_str(), 0700);
+    const std::string path = directory + "/engine.log";
+    constexpr off_t kLogCap = 8 * 1024 * 1024; // 8 MB x 3 files
+    constexpr int kLogFiles = 3;
+    // Owned by the heap object and the rotation thread (which lives for the
+    // whole process), never by this function's stack.
+    auto* file = new loopz::macos::EngineLogFile(
+        path, kLogCap, kLogFiles,
+        [](const std::string& live) {
+            return open(live.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
+        },
+        [](int fd) {
+            dup2(fd, 1);
+            dup2(fd, 2);
+            close(fd);
+        });
+    if (!file->start())
+        return;
+    setvbuf(stdout, nullptr, _IOLBF, 0);
+    setvbuf(stderr, nullptr, _IONBF, 0);
+    // Rotation while running, off every audio thread: a background thread checks
+    // the size every 20 seconds and swaps the descriptor under stdout/stderr.
+    new loopz::macos::EngineLogRotation(std::shared_ptr<loopz::macos::EngineLogFile>(file),
+                                        std::chrono::seconds(20));
+    loopz::macos::setStatusLogThrottle(true);
+    std::fprintf(stderr, "LoopZ Engine started: pid=%d\n", getpid());
+}
 volatile sig_atomic_t stopping = 0;
 volatile sig_atomic_t checkpointRequested = 0;
 void stop(int) {
@@ -62,8 +114,10 @@ int main(int argc, char** argv) {
         if (argc > 1 && std::string_view(argv[1]) == "--virtual-input-check")
             return loopz::macos::virtualInputCheck(argc - 1, argv + 1);
         for (int index = 1; index < argc; ++index)
-            if (std::string(argv[index]) == "--routing-document")
+            if (std::string(argv[index]) == "--routing-document") {
+                redirectLaunchdOutput();
                 return loopz::macos::routingMain(argc, argv);
+            }
         std::map<std::string, std::string> options;
         for (int i = 1; i < argc; ++i) {
             std::string key = argv[i];

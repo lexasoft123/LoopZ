@@ -24,6 +24,7 @@ import { initialDeviceRate, sampleRateLabel } from "./sample-rates.js";
 import OutputPairRemoval from "./OutputPairRemoval.jsx";
 import HardwareBufferSettings from "./HardwareBufferSettings.jsx";
 import { installationComponents } from "./installation.js";
+import { LogPanel } from "./LogPanel.jsx";
 function ModalFocus({ returnFocus, kind }) {
     const currentKind = useRef(kind);
     useEffect(() => {
@@ -213,13 +214,14 @@ export default function Dialogs({
         delete: "Delete this item?",
         settings: t("Settings"),
         shortcuts: t("Keyboard & connections"),
+        logs: t("App logs"),
     };
     const writable =
         !state.saving &&
         (state.canEdit || (modal.kind === "create" && state.canCreate));
     const cancel = <Button onClick={close}>{t("Cancel")}</Button>;
     let content, actions;
-    if (!["create", "settings", "shortcuts"].includes(modal.kind) && !d)
+    if (!["create", "settings", "shortcuts", "logs"].includes(modal.kind) && !d)
         content = (
             <p>
                 This device is no longer available. Close this dialog to review
@@ -1099,7 +1101,21 @@ export default function Dialogs({
                     state={state}
                     transport={transport}
                     refresh={refresh}
+                    onShowLogs={() => setModal({ kind: "logs" })}
                 />
+                <div className="lz-setting-row">
+                    <div>
+                        <strong>{t("App logs")}</strong>
+                        <p>
+                            {t(
+                                "What LoopZ, its audio engine and setup helper did, in order. Open this to find out why something did not work.",
+                            )}
+                        </p>
+                    </div>
+                    <Button onClick={() => setModal({ kind: "logs" })}>
+                        {t("Open app logs")}
+                    </Button>
+                </div>
                 {installationComponents(state).map((component) => (
                     <div className="lz-setting-row" key={component.id}>
                         <div>
@@ -1282,6 +1298,8 @@ export default function Dialogs({
                 </ModalActions>
             </>
         );
+    else if (modal.kind === "logs")
+        content = <LogPanel transport={transport} onClose={close} />;
     else if (modal.kind === "shortcuts")
         content = (
             <>
@@ -1324,9 +1342,11 @@ export default function Dialogs({
             busy={state.saving}
             aria-label={titles[modal.kind]}
             cardClassName={
-                ["mapping", "settings", "add-source"].includes(modal.kind)
-                    ? "lz-wide-modal"
-                    : "lz-modal"
+                modal.kind === "logs"
+                    ? "lz-log-modal"
+                    : ["mapping", "settings", "add-source"].includes(modal.kind)
+                      ? "lz-wide-modal"
+                      : "lz-modal"
             }
         >
             <ModalFocus kind={modal.kind} returnFocus={returnFocus} />

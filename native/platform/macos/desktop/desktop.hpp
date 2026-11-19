@@ -6,6 +6,7 @@
 #include "session.hpp"
 #include "microphone_setup.hpp"
 #include "installation_setup.hpp"
+#include "app_log_bridge.hpp"
 
 @interface LZResources : NSObject <WKURLSchemeHandler>
 - (instancetype)initWithRoot:(NSURL*)root;
@@ -26,6 +27,8 @@
                installationProbe:(loopz::macos::InstallationProbe)installationProbe;
 - (void)shutdown:(dispatch_block_t)completion;
 - (NSDictionary*)editingContext;
+// Replaces the Save panel (isolated fixtures and tests only).
+- (void)setLogSaveChooser:(loopz::macos::LogSaveChooser)chooser;
 @end
 
 bool loopzLocalUIURL(NSURL* url);

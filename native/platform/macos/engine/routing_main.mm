@@ -1,4 +1,7 @@
 #include "routing_main.hpp"
+#include "engine_log.hpp"
+#include <atomic>
+#include <chrono>
 #include "validation_control.hpp"
 #include <loopz/macos/engine_runtime.hpp>
 #include <loopz/macos/routing_service.hpp>
@@ -78,6 +81,26 @@ NSString* phaseName(RestorationPhase phase) {
         return @"configured";
     }
     return @"unknown";
+}
+std::atomic<bool> throttleStatus{false};
+// Everything that matters for reading a log, minus the counters that change
+// every second.
+NSString* statusKey(const NSDictionary* object) {
+    NSMutableString* key = [NSMutableString string];
+    for (NSString* name in @[
+             @"phase", @"started", @"restored", @"desiredGeneration", @"activeGeneration",
+             @"revision", @"recoveredBackup", @"configurationDetail", @"documentError",
+             @"controlError", @"serviceError", @"audioStatusError"
+         ])
+        [key appendFormat:@"%@=%@;", name, object[name] ?: @""];
+    NSDictionary* render = object[@"render"];
+    [key appendFormat:@"render=%@/%@/%@;", render[@"running"], render[@"error"],
+                      render[@"workgroupError"]];
+    for (NSString* list in @[ @"sources", @"monitors" ])
+        for (NSDictionary* item in object[list])
+            [key appendFormat:@"%@:%@/%@/%@;", list, item[@"connected"], item[@"complete"],
+                              item[@"error"]];
+    return key;
 }
 void emit(const EngineRuntimeStatus& state, std::span<const DeviceTransport> devices,
           const std::string& serviceError, uint64_t session, const EngineRuntimeOptions& options,
@@ -195,6 +218,15 @@ void emit(const EngineRuntimeStatus& state, std::span<const DeviceTransport> dev
             object[@"audioStatusError"] = @(error.what());
         }
     }
+    if (throttleStatus.load()) {
+        static StatusLogThrottle throttle;
+        const auto nowMs =
+            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::steady_clock::now().time_since_epoch())
+                                      .count());
+        if (!throttle.due(statusKey(object).UTF8String, nowMs))
+            return;
+    }
     NSData* data = [NSJSONSerialization dataWithJSONObject:object options:0 error:nil];
     if (data) {
         std::fwrite(data.bytes, 1, data.length, stdout);
@@ -203,6 +235,9 @@ void emit(const EngineRuntimeStatus& state, std::span<const DeviceTransport> dev
     }
 }
 } // namespace
+void setStatusLogThrottle(bool enabled) {
+    throttleStatus.store(enabled);
+}
 int routingMain(int argc, char** argv) {
     @autoreleasepool {
         try {

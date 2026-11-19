@@ -4,6 +4,7 @@ import "@singz/ui/kit.css";
 import "./layout.css";
 import "./routing.css";
 import "./dialogs.css";
+import "./log-panel.css";
 import "./desktop.css";
 import "./components/switch.css";
 import "./components/startup-tour.css";

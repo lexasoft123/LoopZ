@@ -98,12 +98,13 @@ if(LOOPZ_BUILD_MACOS_BACKEND)
     ../../native/platform/macos/desktop/editing_actions.mm
     ../../native/platform/macos/desktop/audio_maintenance_client.mm
     ../../native/platform/macos/desktop/bridge.mm
+    ../../native/platform/macos/desktop/app_log_bridge.mm
     ../../native/platform/macos/desktop/release_updates.mm
     ../../native/platform/macos/desktop/resources.mm
     ../../native/platform/macos/desktop/login.mm)
   loopz_macos_objc(loopz-webkit-engine-tests)
   loopz_test_target(loopz-webkit-engine-tests)
-  target_link_libraries(loopz-webkit-engine-tests PRIVATE loopz_editor_service
+  target_link_libraries(loopz-webkit-engine-tests PRIVATE loopz_app_log loopz_editor_service
     loopz_desktop_permissions loopz_desktop_setup "-framework WebKit" "-framework Security"
     "-framework UniformTypeIdentifiers" "-framework ServiceManagement" "-framework CoreServices")
   add_executable(loopz-desktop-inventory-tests desktop_inventory_tests.mm)
@@ -160,6 +161,28 @@ if(LOOPZ_BUILD_MACOS_BACKEND)
     "${PROJECT_SOURCE_DIR}/interface/tests/model.test.mjs")
 endif()
 if(LOOPZ_BUILD_MACOS_BACKEND)
+  add_executable(loopz-app-log-tests app_log_tests.cpp)
+  loopz_test_target(loopz-app-log-tests)
+  target_link_libraries(loopz-app-log-tests PRIVATE loopz_app_log)
+  add_test(NAME loopz-app-log COMMAND loopz-app-log-tests)
+  set_tests_properties(loopz-app-log PROPERTIES TIMEOUT 60)
+  add_executable(loopz-app-log-bridge-tests app_log_bridge_tests.mm
+    ../../native/platform/macos/desktop/app_log_bridge.mm)
+  loopz_macos_objc(loopz-app-log-bridge-tests)
+  loopz_test_target(loopz-app-log-bridge-tests)
+  target_link_libraries(loopz-app-log-bridge-tests PRIVATE loopz_app_log "-framework Foundation")
+  add_test(NAME loopz-app-log-bridge COMMAND loopz-app-log-bridge-tests)
+  add_executable(loopz-helper-reply-tests helper_reply_tests.mm)
+  loopz_macos_objc(loopz-helper-reply-tests)
+  loopz_test_target(loopz-helper-reply-tests)
+  target_link_libraries(loopz-helper-reply-tests PRIVATE loopz_app_log "-framework Foundation")
+  add_test(NAME loopz-helper-reply COMMAND loopz-helper-reply-tests)
+  add_executable(loopz-engine-log-tests engine_log_tests.cpp)
+  loopz_test_target(loopz-engine-log-tests)
+  add_test(NAME loopz-engine-log COMMAND loopz-engine-log-tests)
+  set_tests_properties(loopz-app-log-bridge PROPERTIES TIMEOUT 60)
+endif()
+if(LOOPZ_BUILD_MACOS_BACKEND)
   add_executable(loopz-release-updates-tests release_updates_tests.mm
     ../../native/platform/macos/desktop/release_updates.mm)
   loopz_macos_objc(loopz-release-updates-tests)
@@ -174,7 +197,7 @@ if(LOOPZ_BUILD_MACOS_BACKEND)
     ../../native/platform/macos/desktop/audio_maintenance_client.mm)
   loopz_macos_objc(loopz-audio-maintenance-client-tests)
   loopz_test_target(loopz-audio-maintenance-client-tests)
-  target_link_libraries(loopz-audio-maintenance-client-tests PRIVATE "-framework Foundation"
+  target_link_libraries(loopz-audio-maintenance-client-tests PRIVATE loopz_app_log "-framework Foundation"
     "-framework ServiceManagement" "-framework CoreServices")
   add_test(NAME loopz-audio-maintenance-client COMMAND loopz-audio-maintenance-client-tests)
   add_test(NAME loopz-install-caveats-contract COMMAND "${Python3_EXECUTABLE}"

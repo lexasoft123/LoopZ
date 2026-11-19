@@ -13,16 +13,22 @@ add_custom_command(
           "${PROJECT_SOURCE_DIR}/interface/package-lock.json" "${PROJECT_SOURCE_DIR}/interface/packages/singz-ui-1.9.5.tgz"
   VERBATIM)
 add_custom_target(loopz-interface DEPENDS "${LOOPZ_INTERFACE_OUTPUT}/index.html" "${LOOPZ_INTERFACE_OUTPUT}/loopz.js" "${LOOPZ_INTERFACE_OUTPUT}/loopz.css")
+# Portable application log: ring, per-launch file, retention and file tailing.
+add_library(loopz_app_log STATIC app_log.cpp)
+loopz_strict_target(loopz_app_log)
+target_include_directories(loopz_app_log PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+find_package(Threads REQUIRED)
+target_link_libraries(loopz_app_log PUBLIC Threads::Threads)
 add_library(loopz_desktop_session STATIC session.cpp session_host.mm session_process.cpp)
 loopz_macos_objc(loopz_desktop_session)
-target_link_libraries(loopz_desktop_session PUBLIC "-framework Foundation" "-framework Security")
+target_link_libraries(loopz_desktop_session PUBLIC loopz_app_log "-framework Foundation" "-framework Security")
 add_library(loopz_desktop_permissions STATIC microphone_setup.mm)
 loopz_macos_objc(loopz_desktop_permissions)
 target_include_directories(loopz_desktop_permissions PUBLIC "${PROJECT_SOURCE_DIR}/native/platform/macos/include")
 target_link_libraries(loopz_desktop_permissions PUBLIC loopz_desktop_session)
 add_library(loopz_desktop_setup STATIC installation_setup.mm)
 loopz_macos_objc(loopz_desktop_setup)
-target_link_libraries(loopz_desktop_setup PUBLIC "-framework Foundation" "-framework Security")
+target_link_libraries(loopz_desktop_setup PUBLIC loopz_app_log "-framework Foundation" "-framework Security")
 add_executable(loopz-login login_main.mm)
 loopz_macos_objc(loopz-login)
 target_link_libraries(loopz-login PRIVATE loopz_desktop_session)
@@ -35,11 +41,12 @@ add_executable(loopz-desktop MACOSX_BUNDLE
   login.mm
   identity_account.mm
   diagnostics.mm
+  app_log_bridge.mm
   release_updates.mm
   audio_maintenance_client.mm)
 target_sources(loopz-desktop PRIVATE editing_actions.mm)
 loopz_macos_objc(loopz-desktop)
-target_link_libraries(loopz-desktop PRIVATE loopz_editor_service loopz_desktop_permissions loopz_desktop_setup "-framework WebKit" "-framework Security" "-framework UniformTypeIdentifiers" "-framework ServiceManagement" "-framework CoreServices")
+target_link_libraries(loopz-desktop PRIVATE loopz_app_log loopz_editor_service loopz_desktop_permissions loopz_desktop_setup "-framework WebKit" "-framework Security" "-framework UniformTypeIdentifiers" "-framework ServiceManagement" "-framework CoreServices")
 set_target_properties(loopz-desktop PROPERTIES OUTPUT_NAME "LoopZ"
   MACOSX_BUNDLE_INFO_PLIST "${PROJECT_BINARY_DIR}/packaging/desktop.plist")
 add_dependencies(loopz-desktop loopz-interface loopz-login)
@@ -80,7 +87,7 @@ endif()
 # Managed privileged maintenance service; the packager supplies its sealed payload.
 add_library(loopz_audio_maintenance STATIC audio_maintenance.mm audio_maintenance_service.mm catalog_channel.cpp maintenance_files.mm maintenance_host_policy.cpp)
 loopz_macos_objc(loopz_audio_maintenance)
-target_link_libraries(loopz_audio_maintenance PUBLIC loopz_desktop_session loopz_route_store
+target_link_libraries(loopz_audio_maintenance PUBLIC loopz_app_log loopz_desktop_session loopz_route_store
   "-framework Foundation" "-framework Security" "-framework CoreAudio")
 add_executable(loopz-audio-setup audio_setup_main.mm)
 loopz_macos_objc(loopz-audio-setup)

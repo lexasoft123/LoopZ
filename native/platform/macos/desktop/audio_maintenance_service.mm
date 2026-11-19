@@ -66,8 +66,10 @@ void serveAudioMaintenance() {
             auto reply = xpc_dictionary_create_reply(message);
             if (!reply)
                 return;
-            const auto respond = ^(NSDictionary* result) {
-                NSData* data = [NSJSONSerialization dataWithJSONObject:result options:0 error:nil];
+            // Log lines are attached only for an authorized, accepted request;
+            // rejected callers get the bare result.
+            const auto respond = ^(NSDictionary* result, bool withLog) {
+                NSData* data = encodeReply(AppLog::shared(), result, withLog);
                 xpc_dictionary_set_data(reply, "result", data.bytes, data.length);
                 xpc_connection_send_message(peer, reply);
             };
@@ -83,15 +85,26 @@ void serveAudioMaintenance() {
                 (std::string_view(action) == "install" || std::string_view(action) == "update" ||
                  std::string_view(action) == "repair" || std::string_view(action) == "activate");
             if (!valid) {
-                respond(@{@"ok" : @NO, @"detail" : @"Audio maintenance request was rejected."});
+                respond(
+                    @{@"ok" : @NO,
+                      @"detail" : @"Audio maintenance request was rejected."},
+                    false);
                 return;
             }
             if (busy->exchange(true)) {
-                respond(@{@"ok" : @NO, @"detail" : @"Audio maintenance is already running."});
+                respond(
+                    @{@"ok" : @NO,
+                      @"detail" : @"Audio maintenance is already running."},
+                    false);
                 return;
             }
             generation->fetch_add(1);
+            // Authorized and accepted: only now start collecting this request's lines.
+            AppLog::shared().beginCapture(400);
             const bool activate = std::string_view(action) == "activate";
+            AppLog::shared().info("helper", std::string("request accepted: action=") + action +
+                                                " editorUid=" + std::to_string(console.st_uid) +
+                                                " pid=" + std::to_string(getpid()));
             dispatch_async(work, ^{
                 @autoreleasepool {
                     try {
@@ -101,10 +114,18 @@ void serveAudioMaintenance() {
                             throw std::runtime_error(
                                 "The active user changed. Retry audio maintenance.");
                         verifyAudioPayload("/Applications/LoopZ.app");
-                        respond(maintainAudioComponents("/Applications/LoopZ.app", activate,
-                                                        console.st_uid));
+                        AppLog::shared().info("helper", "app payload verified; starting file "
+                                                        "transaction");
+                        const auto result = maintainAudioComponents("/Applications/LoopZ.app",
+                                                                    activate, console.st_uid);
+                        AppLog::shared().log(
+                            [result[@"ok"] isEqual:@YES] ? LogLevel::Info : LogLevel::Error,
+                            "helper", "maintenance finished: " + describeMaintenanceResult(result));
+                        respond(result, true);
                     } catch (const std::exception& error) {
-                        respond(audioMaintenanceFailureResult(error));
+                        AppLog::shared().error("helper",
+                                               std::string("maintenance failed: ") + error.what());
+                        respond(audioMaintenanceFailureResult(error), true);
                     }
                     // Exit only after the reply is sent. The next request loads the
                     // helper from the current signed app, including after updates.

@@ -5,6 +5,7 @@
 #include <sys/xattr.h>
 #include <loopz/macos/audio_host_identity.hpp>
 #include "audio_maintenance.hpp"
+#include "app_log.hpp"
 #include "audio_maintenance_testing.hpp"
 #include "maintenance_files.hpp"
 #include "maintenance_host_policy.hpp"
@@ -1168,6 +1169,16 @@ NSDictionary* maintainAudioComponents(const fs::path& app, bool allowAudioActiva
              fs::copy_options::recursive | fs::copy_options::copy_symlinks);
     protectAudioTree(snapshot / "LoopZ.app", installOwner(), installGroup());
     verifyAudioPayload(snapshot / "LoopZ.app");
+    AppLog::shared().info("helper",
+                          "payload snapshot verified; maintenance lock held; editor uid=" +
+                              std::to_string(console.st_uid) +
+                              " activate=" + (allowAudioActivation ? "yes" : "no"));
+    AppLog::shared().info(
+        "helper",
+        (targetIdentityBuild && (fixture ? fixture->migrateIdentity : kMigrateIdentity))
+            ? "identity migration enabled for this build"
+            : std::string("identity migration disabled (kMigrateIdentity=false or non-target "
+                          "build): repair keeps the existing identities"));
     const auto payload = snapshot / "LoopZ.app/Contents/Resources/AudioComponents";
     chmod(snapshot.c_str(), 0711); // Signed, root-owned binaries may run as the console account.
     const auto staleLocationContext = support / "maintenance-session.plist";
@@ -1380,6 +1391,12 @@ NSDictionary* maintainAudioComponents(const fs::path& app, bool allowAudioActiva
     validateInstalledEntry(legacy, true, console.st_uid);
     if (retireLegacy)
         plan.push_back({{}, legacy});
+    AppLog::shared().info("helper", "transaction plan: entries=" + std::to_string(plan.size()) +
+                                        " engineTarget=" + engine.string() +
+                                        " rewriteJob=" + (rewriteJob ? "yes" : "no") +
+                                        " retireLegacy=" + (retireLegacy ? "yes" : "no") +
+                                        " sessionLoaded=" + (session.loaded ? "yes" : "no") +
+                                        " pendingMigration=" + (pendingMigration ? "yes" : "no"));
     AudioInstallTransaction transaction(support, plan);
     NSMutableDictionary* record = [@{
         @"version" : @2,

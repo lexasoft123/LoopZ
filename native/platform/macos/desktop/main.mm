@@ -1,5 +1,7 @@
 #include "desktop.hpp"
 #include "audio_maintenance_service.hpp"
+#include "app_log.hpp"
+#include "identity_migration.hpp"
 #include "login.hpp"
 #include "identity_account.hpp"
 #include "editing_actions.hpp"
@@ -7,6 +9,7 @@
 #include "window_visibility.hpp"
 
 #include <cstdio>
+#include <unistd.h>
 
 @interface LZApplication : NSObject <NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate,
                                      LZEditingActionTarget, NSMenuItemValidation, NSWindowDelegate>
@@ -48,7 +51,15 @@
 }
 - (void)applicationDidFinishLaunching:(NSNotification*)notification {
     (void)notification;
+    const auto verifyStart = CFAbsoluteTimeGetCurrent();
     loopzValidateDesktopBundleAsync(loopzValidateDesktopBundle, ^(bool valid) {
+        char timing[32];
+        std::snprintf(timing, sizeof(timing), "%.0f ms",
+                      (CFAbsoluteTimeGetCurrent() - verifyStart) * 1000);
+        loopz::AppLog::shared().log(valid ? loopz::LogLevel::Info : loopz::LogLevel::Error, "app",
+                                    std::string("interface seal verification ") +
+                                        (valid ? "passed" : "FAILED (the editor will not open)") +
+                                        " in " + timing);
         [self openVerifiedEditor:valid];
     });
 }
@@ -64,7 +75,8 @@
     try {
         _bridge = [[LZBridge alloc] initWithEndpoint:loopz::macos::productionEditorEndpoint()];
     } catch (const std::exception& error) {
-        std::fprintf(stderr, "LoopZ desktop: %s\n", error.what());
+        loopz::AppLog::shared().error("app", std::string("editor bridge could not start: ") +
+                                                 error.what());
         [NSApp terminate:nil];
         return;
     }
@@ -123,6 +135,7 @@
     if (!_bridge || _terminating)
         return NSTerminateNow;
     _terminating = true;
+    loopz::AppLog::shared().info("app", "LoopZ is quitting");
     [_bridge shutdown:^{
         [NSApp replyToApplicationShouldTerminate:YES];
     }];
@@ -151,8 +164,9 @@
                        withError:(NSError*)error {
     (void)webView;
     (void)navigation;
-    std::fprintf(stderr, "LoopZ interface failed to load: %s\n",
-                 error.localizedDescription.UTF8String);
+    loopz::AppLog::shared().error("app",
+                                  std::string("interface failed to load: ") +
+                                      (error.localizedDescription.UTF8String ?: "unknown error"));
 }
 @end
 
@@ -243,6 +257,41 @@ int main(int argc, char** argv) {
             return 2;
         }
         (void)argv;
+        {
+            // Only the windowed editor opens a launch file: command-line modes
+            // must not evict real launches from the kept history.
+            auto& applog = loopz::AppLog::shared();
+            const bool filed = applog.start();
+            NSDictionary* info = NSBundle.mainBundle.infoDictionary;
+#if defined(__arm64__)
+            const char* architecture = "arm64";
+#else
+            const char* architecture = "x86_64";
+#endif
+            applog.info(
+                "app",
+                std::string("LoopZ desktop launching: pid=") + std::to_string(getpid()) +
+                    " version=" +
+                    std::string([info[@"CFBundleShortVersionString"] description].UTF8String
+                                    ?: "?") +
+                    " build=" +
+                    std::string([info[@"CFBundleVersion"] description].UTF8String ?: "?") +
+                    " bundleId=" +
+                    std::string(NSBundle.mainBundle.bundleIdentifier.UTF8String ?: "?") +
+                    " bundle=" + std::string(NSBundle.mainBundle.bundlePath.UTF8String ?: "?") +
+                    " arch=" + architecture + " macOS=" +
+                    std::string(NSProcessInfo.processInfo.operatingSystemVersionString.UTF8String));
+            applog.info("app", std::string("identity migration ") +
+                                   (loopz::macos::kMigrateIdentity ? "enabled"
+                                                                   : "disabled "
+                                                                     "(kMigrateIdentity=false)") +
+                                   "; targetIdentityBuild=" +
+                                   (loopz::macos::targetIdentityBuild ? "yes" : "no"));
+            applog.info("app", filed ? "log file: " + applog.currentFile().string()
+                                     : std::string("log file unavailable; keeping this launch in "
+                                                   "memory only"));
+            applog.tailFile(loopz::AppLog::defaultDirectory() / "engine.log", "engine");
+        }
         NSApplication* application = NSApplication.sharedApplication;
         [application setActivationPolicy:NSApplicationActivationPolicyRegular];
         NSMenu* menu = [NSMenu new];

@@ -1,4 +1,5 @@
 #include "session.hpp"
+#include "app_log.hpp"
 #include <stdexcept>
 #include <utility>
 
@@ -22,6 +23,9 @@ void SessionSupervisor::poll(uint64_t now, bool allowLaunch) {
         if (job == SessionJob::Missing) {
             if (!allowLaunch) {
                 status_ = {false, "Routing is provided by a separate Engine session."};
+                AppLog::shared().logChanged(LogLevel::Info, "session", "session",
+                                            "background session not started: the Engine control "
+                                            "service is already connected (separate session)");
                 return;
             }
             host_->validateEngine();
@@ -32,8 +36,15 @@ void SessionSupervisor::poll(uint64_t now, bool allowLaunch) {
                 throw std::runtime_error("The background engine is still starting.");
         }
         status_ = {true, "The audio engine restarts automatically after an unexpected exit."};
+        AppLog::shared().logChanged(LogLevel::Info, "session", "session",
+                                    std::string("background session: ") +
+                                        (job == SessionJob::Missing ? "was missing; launched and "
+                                                                      "verified"
+                                                                    : "running and managed"));
     } catch (const std::exception& error) {
         status_ = {false, error.what()};
+        AppLog::shared().logChanged(LogLevel::Warn, "session", "session",
+                                    std::string("background session unavailable: ") + error.what());
     }
 }
 const SessionStatus& SessionSupervisor::status() const noexcept {

@@ -58,6 +58,12 @@ import {
     beforeStatusReload,
     afterStatusReload,
 } from "../tests/webkit-status-scenarios.mjs";
+import {
+    beforeLogsReload,
+    afterLogsReload,
+    beforeLogsRuReload,
+    afterLogsRuReload,
+} from "../tests/webkit-logs-scenarios.mjs";
 
 assert.equal(
     process.platform,
@@ -69,6 +75,18 @@ const output = resolve(process.argv[2] || `${root}/artifacts/webkit-interface`);
 const keyboard = process.argv[3] === "keyboard";
 const sanitized = process.argv[4] === "sanitized";
 const profiles = new Map([
+    [
+        "logs",
+        { before: beforeLogsReload, after: afterLogsReload, label: "app-logs" },
+    ],
+    [
+        "logs-ru",
+        {
+            before: beforeLogsRuReload,
+            after: afterLogsRuReload,
+            label: "app-logs-ru",
+        },
+    ],
     [
         "visibility",
         {
@@ -237,6 +255,8 @@ await run("/usr/bin/clang++", [
     `${root}/tests/editor/webkit_fixture.mm`,
     `${root}/native/platform/macos/desktop/resources.mm`,
     `${root}/native/platform/macos/desktop/window_visibility.mm`,
+    `${root}/native/platform/macos/desktop/app_log.cpp`,
+    `${root}/native/platform/macos/desktop/app_log_bridge.mm`,
     "-framework",
     "Cocoa",
     "-framework",
@@ -321,6 +341,7 @@ for (const path of [
     "interface/tests/webkit-recovery-scenarios.mjs",
     "interface/tests/webkit-upstream-recovery-scenarios.mjs",
     "interface/tests/webkit-installation-scenarios.mjs",
+    "interface/tests/webkit-logs-scenarios.mjs",
     "interface/tests/webkit-tour-scenarios.mjs",
     "interface/src/components/StartupTour.jsx",
     "interface/src/components/PassThroughHelp.jsx",

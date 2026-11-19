@@ -5,6 +5,7 @@
 #include <pwd.h>
 #include <unistd.h>
 #include "installation_setup.hpp"
+#include "app_log.hpp"
 #import <Security/Security.h>
 #include <sys/stat.h>
 #include <algorithm>
@@ -167,6 +168,30 @@ bool legacyOnlyDriver(const fs::path& bundle) {
             // A driver of either generation names its own legacy-slot service.
             [info[@"AudioServerPlugIn_MachServices"] isEqual:@[ @LOOPZ_ID_LEGACY_BRIDGE ]]);
 }
+std::string hexDigest(const std::string& bytes) {
+    static const char* digits = "0123456789abcdef";
+    std::string out;
+    for (const unsigned char byte : bytes.substr(0, 32)) {
+        out.push_back(digits[byte >> 4]);
+        out.push_back(digits[byte & 15]);
+    }
+    return out.empty() ? "unreadable" : out;
+}
+const char* plainStateName(InstallationState state) {
+    switch (state) {
+    case InstallationState::Unchecked:
+        return "unchecked";
+    case InstallationState::Installed:
+        return "installed";
+    case InstallationState::Missing:
+        return "missing";
+    case InstallationState::Invalid:
+        return "invalid";
+    case InstallationState::Unknown:
+        return "unknown";
+    }
+    return "unknown";
+}
 NSString* stateName(InstallationState state) {
     switch (state) {
     case InstallationState::Unchecked:
@@ -328,6 +353,7 @@ InstallationProbe makeProductionInstallationProbe(ProductionInstallationPaths pa
                       "support before changing audio components."
                     : "This copy of LoopZ is incomplete. Download the full LoopZ release and "
                       "replace this copy.";
+        std::string hashes;
         if (result.maintenanceAvailable) {
             for (const auto& pair : std::array<std::pair<fs::path, fs::path>, 3>{
                      {{payload / "LoopZ Engine.app", components.engine},
@@ -336,6 +362,11 @@ InstallationProbe makeProductionInstallationProbe(ProductionInstallationPaths pa
                 const auto bundled = digest(pair.first), installed = digest(pair.second);
                 if (!bundled.empty() && !installed.empty() && bundled != installed)
                     result.updateAvailable = true;
+                hashes +=
+                    (hashes.empty() ? "" : "; ") + pair.first.filename().string() +
+                    " bundle=" + hexDigest(bundled) + " installed=" + hexDigest(installed) +
+                    (!bundled.empty() && !installed.empty() && bundled != installed ? " DIFFERENT"
+                                                                                    : "");
             }
         }
         if (fs::exists(paths.support / "maintenance.plist") ||
@@ -343,6 +374,28 @@ InstallationProbe makeProductionInstallationProbe(ProductionInstallationPaths pa
             result.components[2] = {
                 InstallationState::Invalid,
                 "An interrupted audio update needs recovery. Choose Repair audio in Settings."};
+        // The probe repeats every 30 seconds; log only when its outcome changes.
+        std::string summary =
+            std::string("engine=") + plainStateName(result.components[0].state) +
+            " driver=" + plainStateName(result.components[1].state) +
+            " service=" + plainStateName(result.components[2].state) +
+            " updateAvailable=" + (result.updateAvailable ? "yes" : "no") +
+            " maintenanceAvailable=" +
+            (result.maintenanceAvailable ? "yes"
+                                         : "no(" + result.maintenanceUnavailableReason + ")") +
+            " activationRequired=" + (result.activationRequired ? "yes" : "no") +
+            " migrationPending=" + (result.migrationPending ? "yes" : "no") +
+            " app=" + paths.app.string() + " engineAt=" + components.engine.string();
+        for (const auto& component : result.components)
+            if (!component.detail.empty())
+                summary += " detail=\"" + component.detail + "\"";
+        if (!hashes.empty())
+            summary += " | " + hashes;
+        const bool problem = result.components[0].state != InstallationState::Installed ||
+                             result.components[1].state != InstallationState::Installed ||
+                             result.components[2].state != InstallationState::Installed;
+        AppLog::shared().logChanged(problem ? LogLevel::Warn : LogLevel::Info, "installation",
+                                    "installation-check", "check: " + summary);
         return result;
     };
 }

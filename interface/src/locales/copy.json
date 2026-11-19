@@ -639,5 +639,38 @@
     "Waiting to retry the saved hardware buffer": [
         "Ожидание повторной попытки применить сохранённый размер аппаратного буфера",
         "正在等待重试已保存的硬件缓冲区设置"
+    ],
+    "App logs": ["Журнал приложения", "应用日志"],
+    "Open app logs": ["Открыть журнал", "打开应用日志"],
+    "Show logs": ["Показать журнал", "查看日志"],
+    "What LoopZ, its audio engine and setup helper did, in order. Open this to find out why something did not work.": [
+        "Что делали LoopZ, его аудиодвижок и помощник установки, по порядку. Откройте, чтобы выяснить, почему что-то не сработало.",
+        "LoopZ、其音频引擎和安装助手按顺序做了什么。如果某项操作没有生效，请打开查看原因。"
+    ],
+    "Which launch": ["Какой запуск", "哪次启动"],
+    "This launch (live)": ["Этот запуск (онлайн)", "本次启动（实时）"],
+    "{n} lines": ["Строк: {n}", "{n} 行"],
+    "Showing the last {shown} of {total} lines": [
+        "Показаны последние {shown} из {total} строк",
+        "显示最后 {shown} 行，共 {total} 行"
+    ],
+    "Copy all": ["Копировать всё", "全部复制"],
+    "Copied": ["Скопировано", "已复制"],
+    "Save to file…": ["Сохранить в файл…", "保存到文件…"],
+    "Close": ["Закрыть", "关闭"],
+    "Loading…": ["Загрузка…", "正在加载…"],
+    "Nothing has been logged yet.": ["Пока ничего не записано.", "尚无记录。"],
+    "Saved to {path}": ["Сохранено: {path}", "已保存到 {path}"],
+    "The log could not be saved.": [
+        "Не удалось сохранить журнал.",
+        "无法保存日志。"
+    ],
+    "That launch's log is no longer kept.": [
+        "Журнал этого запуска больше не хранится.",
+        "不再保留该次启动的日志。"
+    ],
+    "Copies every row shown, each with its full UTC time and level as saved in the log file. Hover a row to see them.": [
+        "Копирует все показанные строки с полным временем UTC и уровнем, как в файле журнала. Наведите на строку, чтобы их увидеть.",
+        "复制显示的每一行，附带日志文件中的完整 UTC 时间和级别。将鼠标悬停在行上即可查看。"
     ]
 }

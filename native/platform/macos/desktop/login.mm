@@ -1,5 +1,6 @@
 #include "../include/loopz/macos/identities.hpp"
 #include "login.hpp"
+#include "app_log.hpp"
 #import <ServiceManagement/ServiceManagement.h>
 #include <mutex>
 #include <stdexcept>
@@ -31,6 +32,12 @@ SMAppServiceStatus currentStatus() {
     if (cachedAt == 0 || now - cachedAt > 2.0 || now < cachedAt) {
         cachedStatus = service().status;
         cachedAt = now;
+        AppLog::shared().logChanged(
+            cachedStatus == SMAppServiceStatusEnabled ? LogLevel::Info : LogLevel::Warn, "login",
+            "login-item",
+            std::string("editor login item (" LOOPZ_ID_LAUNCHD_PLISTS_LOGIN ") SMAppService "
+                        "status: ") +
+                serviceStatusName(cachedStatus));
     }
     return cachedStatus;
 }
@@ -62,6 +69,14 @@ void setLoginStartup(bool enabled) {
     const bool changed =
         enabled ? [item registerAndReturnError:&error] : [item unregisterAndReturnError:&error];
     invalidateStatus();
+    AppLog::shared().log(
+        changed ? LogLevel::Info : LogLevel::Error, "login",
+        std::string(enabled ? "register" : "unregister") + " editor login item: " +
+            (changed ? "ok" : "failed") + " status=" + serviceStatusName(item.status) +
+            (changed ? ""
+                     : " error=" + std::string(error.domain.UTF8String ?: "") + "/" +
+                           std::to_string(error.code) + " " +
+                           std::string(error.localizedDescription.UTF8String ?: "")));
     if (!changed)
         throw std::runtime_error(error.localizedDescription.UTF8String
                                      ?: "macOS could not update login startup.");

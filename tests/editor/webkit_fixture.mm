@@ -1,11 +1,65 @@
 #include "../../native/platform/macos/desktop/desktop.hpp"
 #include "../../native/platform/macos/desktop/window_visibility.hpp"
+#include "../../native/platform/macos/desktop/app_log_bridge.hpp"
 #include "webkit_page_visibility.hpp"
 
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <unistd.h>
 
 // This fixture deliberately does not construct LZBridge: its session supervisor
 // owns the production Engine. Only the real resource handler is shared here.
+// App-logs fixture: the real log operations of the product bridge run against a
+// private temporary AppLog, so the panel is exercised with genuine native
+// replies. It never reads ~/Library/Logs and starts no Engine or helper.
+static loopz::AppLog* fixtureLog = nullptr;
+static std::filesystem::path fixtureLogDirectory;
+static void seedFixtureLog() {
+    namespace fs = std::filesystem;
+    std::string pattern = (fs::temp_directory_path() / "loopz-webkit-logs-XXXXXX").string();
+    if (!mkdtemp(pattern.data()))
+        return;
+    fixtureLogDirectory = pattern;
+    std::ofstream(fixtureLogDirectory / "app-2026-11-18T09-15-00Z.log")
+        << "2026-11-18T09:15:00.120Z [info] app: LoopZ desktop launching: pid=3811 version=0.2.3\n"
+           "2026-11-18T09:15:02.410Z [info] installation: check: engine=installed driver=installed "
+           "service=installed updateAvailable=no\n"
+           "2026-11-18T09:16:44.002Z [warn] engine-control: Engine control service: connected=no "
+           "ready=no lastError=\"connection interrupted\"\n"
+           "2026-11-18T09:16:49.870Z [info] engine: following new lines\n";
+    loopz::AppLogOptions options;
+    options.directory = fixtureLogDirectory;
+    fixtureLog = new loopz::AppLog(options);
+    fixtureLog->start();
+    using loopz::LogLevel;
+    fixtureLog->info("app",
+                     "LoopZ desktop launching: pid=4242 version=0.2.4 arch=arm64 macOS=Version 26");
+    fixtureLog->info(
+        "app", "identity migration disabled (kMigrateIdentity=false); targetIdentityBuild=yes");
+    fixtureLog->warn("installation",
+                     "check: engine=installed driver=installed service=installed "
+                     "updateAvailable=yes maintenanceAvailable=yes activationRequired=no | LoopZ "
+                     "Engine.app bundle=6f1c2a90 installed=a45be310 DIFFERENT");
+    fixtureLog->info("login",
+                     "editor login item (login-agent.plist) SMAppService status: enabled(1)");
+    fixtureLog->info("ui", "update clicked; sending the request");
+    fixtureLog->info("maintenance", "update requested from the UI; starting");
+    fixtureLog->info("maintenance", "setup helper (audio-maintenance.plist) SMAppService status: "
+                                    "enabled(1) force=no registrationChanged=no");
+    fixtureLog->warn("maintenance",
+                     "helper health probe 1/2 (15012 ms): ok=0 code=helper-unavailable detail=The "
+                     "audio setup helper could not start.");
+    fixtureLog->warn("maintenance",
+                     "helper unresponsive; forcing one unregister/register recovery");
+    fixtureLog->error("maintenance", "update finished (30241 ms): ok=0 code=helper-unavailable");
+    fixtureLog->warn("engine-control", "Engine control service (editor-control): connected=no "
+                                       "ready=no lastError=\"connection interrupted\"");
+    fixtureLog->info("helper", "request accepted: action=update editorUid=501 pid=612");
+    fixtureLog->error("engine", "Error: could not open the audio device (code -50)");
+    fixtureLog->flush();
+}
+
 @interface LZWebKitFixture : NSObject <WKScriptMessageHandlerWithReply, WKNavigationDelegate>
 @property NSDictionary* envelope;
 @property BOOL loaded;
@@ -147,6 +201,20 @@
         }
         return;
     }
+    if (loopz::macos::isLogsOperation(message.body[@"operation"]) && fixtureLog) {
+        loopz::macos::handleLogsOperation(
+            *fixtureLog, message.body[@"operation"], message.body,
+            [](NSString* name, void (^done)(NSURL*)) {
+                done([NSURL fileURLWithPath:@((fixtureLogDirectory /
+                                               ("saved-" + std::string(name.UTF8String)))
+                                                  .c_str())]);
+            },
+            nullptr,
+            ^(NSDictionary* result) {
+                reply(result, nil);
+            });
+        return;
+    }
     if ([message.body[@"operation"] isEqual:@"menu-context"]) {
         reply(@{@"ok" : @YES}, nil);
         return;
@@ -265,6 +333,7 @@ int main(int argc, const char* argv[]) {
                                  "after.js snapshot.png\n");
             return 2;
         }
+        seedFixtureLog();
         const bool visibilityTest =
             [NSProcessInfo.processInfo.environment[@"LOOPZ_WEBKIT_VISIBILITY_TEST"] isEqual:@"1"];
         [NSApplication.sharedApplication

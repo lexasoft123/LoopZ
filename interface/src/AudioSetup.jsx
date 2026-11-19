@@ -1,9 +1,38 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Button } from "@singz/ui";
+import { Button, LinkButton } from "@singz/ui";
 import { installationComponents } from "./installation.js";
 import { t } from "./i18n.js";
 
-export function AudioSetup({ state, transport, refresh }) {
+// Records what the UI did with a click, including no-ops that never reach the
+// native side, so a silent button can be diagnosed from App logs.
+function note(transport, level, message) {
+    try {
+        Promise.resolve(
+            transport?.({
+                version: 1,
+                operation: "logs.note",
+                level,
+                message: message.slice(0, 900),
+            }),
+        ).catch(() => {});
+    } catch {
+        /* logging never affects the action */
+    }
+}
+const brief = (result) =>
+    [
+        "ok",
+        "code",
+        "detail",
+        "stage",
+        "componentsReplaced",
+        "activationRequired",
+    ]
+        .filter((key) => result?.[key] !== undefined)
+        .map((key) => `${key}=${result[key]}`)
+        .join(" ") || "no reply";
+
+export function AudioSetup({ state, transport, refresh, onShowLogs }) {
     const [phase, setPhase] = useState("checking");
     const [helperUnavailable, setHelperUnavailable] = useState(false);
     const [busy, setBusy] = useState(false);
@@ -14,6 +43,21 @@ export function AudioSetup({ state, transport, refresh }) {
     const [retainedForActivation, setRetainedForActivation] = useState(false);
     const waiter = useRef(0);
     const mounted = useRef(true);
+    const unavailableReason =
+        state.installation?.maintenanceAvailable === false
+            ? state.installation?.maintenanceUnavailableReason || "unknown"
+            : "";
+    const reportedReason = useRef("");
+    useEffect(() => {
+        if (unavailableReason === reportedReason.current) return;
+        reportedReason.current = unavailableReason;
+        if (unavailableReason)
+            note(
+                transport,
+                "warn",
+                `Audio maintenance buttons are disabled: ${unavailableReason}`,
+            );
+    }, [unavailableReason, transport]);
     useEffect(() => {
         mounted.current = true;
         return () => {
@@ -101,7 +145,15 @@ export function AudioSetup({ state, transport, refresh }) {
         }
     };
     const maintain = async (choice) => {
-        if (busy) return;
+        if (busy) {
+            note(
+                transport,
+                "warn",
+                `${choice} clicked, skipped because audio maintenance is already running in this window`,
+            );
+            return;
+        }
+        note(transport, "info", `${choice} clicked; sending the request`);
         waiter.current += 1;
         setPhase("checking");
         setHelperUnavailable(false);
@@ -116,6 +168,11 @@ export function AudioSetup({ state, transport, refresh }) {
                 action: choice,
             });
             setDiagnostic(result?.diagnostic || "");
+            note(
+                transport,
+                result?.ok ? "info" : "warn",
+                `${choice} reply received by the UI: ${brief(result)}`,
+            );
             const approval = result?.code === "approval-required";
             setHelperUnavailable(result?.code === "helper-unavailable");
             setApprovalRequired(approval);
@@ -154,6 +211,11 @@ export function AudioSetup({ state, transport, refresh }) {
                 await transport({ version: 1, operation: "retry-session" });
             await refresh();
         } catch (error) {
+            note(
+                transport,
+                "error",
+                `${choice} ended with an error shown in Settings: ${error.message}`,
+            );
             setDetail(t(error.message));
         } finally {
             setBusy(false);
@@ -208,6 +270,21 @@ export function AudioSetup({ state, transport, refresh }) {
                         </p>
                     )}
                 {detail && <p role="status">{detail}</p>}
+                {onShowLogs &&
+                    (busy ||
+                        detail ||
+                        diagnostic ||
+                        approvalRequired ||
+                        helperUnavailable ||
+                        needsActivation ||
+                        update ||
+                        fresh) && (
+                        <p>
+                            <LinkButton onClick={onShowLogs}>
+                                {t("Show logs")}
+                            </LinkButton>
+                        </p>
+                    )}
                 {(diagnostic || state.installation?.migrationPending) && (
                     <details>
                         <summary>{t("Audio setup details")}</summary>
