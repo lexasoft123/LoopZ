@@ -38,12 +38,25 @@ def main():
         environment["LOOPZ_MAC_P12_PASSWORD"] = os.environ[needed[1]]
         environment["SINGZ_ASC_KEY_PATH"] = str(key)
         output = ROOT / "artifacts/release-0.2.4"
+        subprocess.run(["cmake", "--preset", "release-target"], cwd=ROOT, check=True)
+        subprocess.run(["cmake", "--build", "--preset", "release-target"], cwd=ROOT, check=True)
+        subprocess.run(
+            [
+                "ctest",
+                "--preset",
+                "release-target",
+                "-E",
+                "^loopz-(routing-service-process|session-process|editor-service-process)$",
+            ],
+            cwd=ROOT,
+            check=True,
+        )
         subprocess.run(
             [
                 sys.executable,
                 ROOT / "scripts/build_release.py",
                 "--build",
-                ROOT / "build/release",
+                ROOT / "build/release-target",
                 "--output",
                 output,
                 "--config",

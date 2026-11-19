@@ -31,6 +31,16 @@ LEGACY_ROOT = "com.lexasoft.loopz"
 TARGET_ROOT = "io.s-dev.loopz"
 # The editor application (and its defaults domain) is exactly the bare root.
 TARGET_EXACT = {"com.lexasoft.loopz.editor": TARGET_ROOT}
+# Core Audio UIDs are persistent data keys that other apps, aggregate devices and saved mixes
+# store. Whether the target set renames them is one switch (owner decision: keep legacy).
+UID_GENERATION_KEY = "target_core_audio_uid_generation"
+UID_GENERATIONS = ("legacy", "target")
+UID_NAMES = (
+    "CORE_AUDIO_DEVICE_UID_PREFIX",
+    "CORE_AUDIO_LEGACY_DEVICE_UID",
+    "CORE_AUDIO_LEGACY_MODEL_UID",
+    "CORE_AUDIO_MODEL_UID",
+)
 
 
 def derive_target(value):
@@ -40,6 +50,32 @@ def derive_target(value):
     if value == LEGACY_ROOT or value.startswith(LEGACY_ROOT + "."):
         return TARGET_ROOT + value[len(LEGACY_ROOT) :]
     return value
+
+
+def uid_generation(data):
+    return data.get(UID_GENERATION_KEY)
+
+
+def expected_target(data, name, current_value):
+    """Target value for one identity; the UID names follow the generation switch."""
+    if name in UID_NAMES and uid_generation(data) == "legacy":
+        return current_value
+    return derive_target(current_value)
+
+
+def normalized(data):
+    """Copy of data whose four target Core Audio UID values are derived from the single switch."""
+    data = json.loads(json.dumps(data))
+    if uid_generation(data) not in UID_GENERATIONS:
+        return data  # validate() reports the key itself
+    try:
+        current = flatten(data, "current")
+    except ValueError:
+        return data  # validate() reports the collision
+    for name in UID_NAMES:
+        key = name[len("CORE_AUDIO_") :].lower()
+        data["target"]["core_audio"][key] = expected_target(data, name, current[name])
+    return data
 
 
 def flatten(data, which):
@@ -57,6 +93,9 @@ def flatten(data, which):
 def validate(data, golden):
     """Return a list of human-readable problems with the identity source."""
     problems = []
+    data = normalized(data)
+    if uid_generation(data) not in UID_GENERATIONS:
+        problems.append(f"{UID_GENERATION_KEY} must be one of {', '.join(UID_GENERATIONS)}")
     try:
         current = flatten(data, "current")
         target = flatten(data, "target")
@@ -76,7 +115,7 @@ def validate(data, golden):
     for name in sorted(set(target) - set(current)):
         problems.append(f"target value without a current identity: {name}")
     for name in sorted(set(current) & set(target)):
-        expected = derive_target(current[name])
+        expected = expected_target(data, name, current[name])
         if target[name] != expected:
             problems.append(f"target value for {name} is {target[name]!r}, expected {expected!r}")
     # Two different current ids must not collapse into one target id.
@@ -167,8 +206,8 @@ def clause(values):
     return parts[0] if len(parts) == 1 else "(" + " or ".join(parts) + ")"
 
 
-def outputs(data=None):
-    data = data or json.loads(SOURCE.read_text())
+def outputs(data=None, root=ROOT):
+    data = normalized(data or json.loads(SOURCE.read_text()))
     shared = {"TEAM_ID": data["team_id"]}
     shared.update(
         {
@@ -179,6 +218,9 @@ def outputs(data=None):
     current = {**flatten(data, "current"), **shared}
     target = {**flatten(data, "target"), **shared}
     legacy = {"LEGACY_" + key: value for key, value in data["legacy"].items()}
+    # The io.s-dev.loopz spelling of the Core Audio UIDs whatever the generation switch says:
+    # recognition always accepts it, so switching the key later needs no recognition change.
+    mechanical = {name: derive_target(current[name]) for name in UID_NAMES}
     names = sorted(current)
     legacy_names = sorted(legacy)
     p1_policies = data["p1_installed_policies"]
@@ -203,6 +245,11 @@ def outputs(data=None):
         h.append(f"#define LOOPZ_ID_CURRENT_{name} {json.dumps(current[name], ensure_ascii=True)}")
     for name in names:
         h.append(f"#define LOOPZ_ID_TARGET_{name} {json.dumps(target[name], ensure_ascii=True)}")
+    h.append(f"#define LOOPZ_ID_TARGET_UID_GENERATION {json.dumps(uid_generation(data))}")
+    h += [
+        f"#define LOOPZ_ID_MECHANICAL_TARGET_{name} {json.dumps(mechanical[name], ensure_ascii=True)}"
+        for name in UID_NAMES
+    ]
     h.append("#if defined(LOOPZ_IDENTITY_SET_TARGET)")
     h += [f"#define LOOPZ_ID_{name} LOOPZ_ID_TARGET_{name}" for name in names]
     h.append("#else")
@@ -253,6 +300,8 @@ def outputs(data=None):
         "",
         f"CURRENT = {mapping(current)}",
         f"TARGET = {mapping(target)}",
+        f"TARGET_UID_GENERATION = {uid_generation(data)!r}",
+        f"MECHANICAL_TARGET = {mapping(mechanical)}",
         f"LEGACY = {mapping(legacy)}",
         f"LEGACY_MAP = {mapping(legacy_map)}",
         "IDENTITY_SET = os.environ.get('LOOPZ_IDENTITY_SET', 'current') or 'current'",
@@ -283,6 +332,7 @@ def outputs(data=None):
     cmake.append("endif()")
     cmake += [f"set(LOOPZ_ID_CURRENT_{name} {json.dumps(current[name])})" for name in names]
     cmake += [f"set(LOOPZ_ID_TARGET_{name} {json.dumps(target[name])})" for name in names]
+    cmake.append(f"set(LOOPZ_ID_TARGET_UID_GENERATION {json.dumps(uid_generation(data))})")
     cmake += [f"set(LOOPZ_ID_{name} {json.dumps(legacy[name])})" for name in legacy_names]
     cmake.append('if(LOOPZ_IDENTITY_SET STREQUAL "target")')
     cmake += [f"  set(LOOPZ_ID_{name} ${{LOOPZ_ID_TARGET_{name}}})" for name in names]
@@ -290,28 +340,38 @@ def outputs(data=None):
     cmake += [f"  set(LOOPZ_ID_{name} ${{LOOPZ_ID_CURRENT_{name}}})" for name in names]
     cmake += ["endif()", ""]
     return {
-        ROOT / "native/platform/macos/include/loopz/macos/identities.hpp": "\n".join(h),
-        ROOT / "scripts/loopz_identities.py": "\n".join(py),
-        ROOT / "cmake/loopz-identities.cmake": "\n".join(cmake),
+        root / "native/platform/macos/include/loopz/macos/identities.hpp": "\n".join(h),
+        root / "scripts/loopz_identities.py": "\n".join(py),
+        root / "cmake/loopz-identities.cmake": "\n".join(cmake),
     }
+
+
+def with_uid_generation(data, generation):
+    """Copy of data with ONLY the switch changed (the target UID values follow it)."""
+    data = json.loads(json.dumps(data))
+    data[UID_GENERATION_KEY] = generation
+    return data
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--source", type=Path, default=SOURCE, help="identity JSON (tests)")
+    parser.add_argument("--output-root", type=Path, default=ROOT, help="root of generated files")
     args = parser.parse_args()
-    data = json.loads(SOURCE.read_text())
+    data = json.loads(args.source.read_text())
     golden = json.loads(GOLDEN.read_text()) if GOLDEN.exists() else None
     problems = validate(data, golden)
     if problems:
         print("Identity source is invalid:\n  " + "\n  ".join(problems), file=sys.stderr)
         return 1
     stale = []
-    for path, content in outputs(data).items():
+    for path, content in outputs(data, args.output_root).items():
         if args.check:
             if not path.exists() or path.read_text() != content:
-                stale.append(str(path.relative_to(ROOT)))
+                stale.append(str(path.relative_to(args.output_root)))
         else:
+            path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content)
     if stale:
         print("Generated identity files are stale: " + ", ".join(stale), file=sys.stderr)

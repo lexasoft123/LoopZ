@@ -28,14 +28,20 @@ option(LOOPZ_BUILD_CONTROL_LIBRARY "Build the reusable persistent routing contro
 option(LOOPZ_BUILD_RUNTIME_LIBRARY "Build the reusable native routing runtime" OFF)
 find_package(Threads REQUIRED)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
-# current: today's shipped identities. target: the io.s-dev.loopz* values, used only to prove
-# that the flip works (a dedicated ctest preset). Recognition code accepts both either way.
+# current: today's shipped identities. target: the io.s-dev.loopz* values.
+# Recognition code accepts both either way.
 set(LOOPZ_IDENTITY_SET "current" CACHE STRING "Identity set exposed by generated bindings: current or target")
 set_property(CACHE LOOPZ_IDENTITY_SET PROPERTY STRINGS current target)
+option(LOOPZ_MIGRATE_IDENTITY "Enable production identity migration" OFF)
+if(LOOPZ_MIGRATE_IDENTITY AND NOT LOOPZ_IDENTITY_SET STREQUAL "target")
+  message(FATAL_ERROR "LOOPZ_MIGRATE_IDENTITY requires LOOPZ_IDENTITY_SET=target")
+endif()
+add_compile_definitions(LOOPZ_MIGRATE_IDENTITY=$<BOOL:${LOOPZ_MIGRATE_IDENTITY}>)
+message(STATUS "LoopZ identity migration enabled: ${LOOPZ_MIGRATE_IDENTITY}")
 include("${PROJECT_SOURCE_DIR}/cmake/loopz-identities.cmake")
 if(LOOPZ_IDENTITY_SET STREQUAL "target")
   add_compile_definitions(LOOPZ_IDENTITY_SET_TARGET=1)
-  message(STATUS "LoopZ identity set: target (io.s-dev.loopz*) - test builds only")
+  message(STATUS "LoopZ identity set: target (io.s-dev.loopz*)")
 endif()
 file(MAKE_DIRECTORY "${PROJECT_BINARY_DIR}/packaging")
 foreach(plist desktop driver routing-driver routing-migration-driver engine test-source login-agent audio-maintenance legacy-login-agent legacy-audio-maintenance)

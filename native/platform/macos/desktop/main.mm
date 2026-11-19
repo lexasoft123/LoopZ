@@ -205,6 +205,19 @@ int main(int argc, char** argv) {
                 CFRunLoopRun();
             return code;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--identity-info") {
+            NSDictionary* info = @{
+                @"bundleId" : NSBundle.mainBundle.bundleIdentifier ?: @"",
+                @"migrationEnabled" : @(loopz::macos::kMigrateIdentity),
+                @"targetIdentityBuild" : @(loopz::macos::targetIdentityBuild)
+            };
+            NSData* data = [NSJSONSerialization dataWithJSONObject:info options:0 error:nil];
+            if (!data)
+                return 1;
+            std::fwrite(data.bytes, 1, data.length, stdout);
+            std::putchar('\n');
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--verify-interface")
             return loopzValidateDesktopBundle() ? 0 : 3;
         if (argc == 2 && std::string_view(argv[1]) == "--routing-status")

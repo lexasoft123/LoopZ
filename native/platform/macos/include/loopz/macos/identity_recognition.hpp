@@ -33,8 +33,10 @@ inline std::string_view rootOf(std::string_view prefix) {
 
 inline constexpr std::string_view kActiveDevicePrefix = LOOPZ_ID_CORE_AUDIO_DEVICE_UID_PREFIX;
 inline constexpr std::string_view kLegacyDevicePrefix = LOOPZ_ID_LEGACY_DEVICE_PREFIX;
+// The io.s-dev.loopz spelling is always recognized, even while the Core Audio UID generation
+// switch keeps the legacy UIDs (then the target set's UID values equal the legacy ones).
 inline constexpr std::string_view kTargetDevicePrefix =
-    LOOPZ_ID_TARGET_CORE_AUDIO_DEVICE_UID_PREFIX;
+    LOOPZ_ID_MECHANICAL_TARGET_CORE_AUDIO_DEVICE_UID_PREFIX;
 inline constexpr std::string_view kActiveIdPrefix = LOOPZ_ID_PREFIX_PREFIX;
 inline constexpr std::string_view kLegacyIdPrefix = LOOPZ_ID_LEGACY_PREFIX_PREFIX;
 inline constexpr std::string_view kTargetIdPrefix = LOOPZ_ID_TARGET_PREFIX_PREFIX;
@@ -47,7 +49,7 @@ inline bool hasLoopZDevicePrefix(std::string_view uid) {
 // The original single-device UID of either generation.
 inline bool isSingleDeviceUid(std::string_view uid) {
     return uid == LOOPZ_ID_LEGACY_AUDIO_FEASIBILITY_V1 ||
-           uid == LOOPZ_ID_TARGET_CORE_AUDIO_LEGACY_DEVICE_UID;
+           uid == LOOPZ_ID_MECHANICAL_TARGET_CORE_AUDIO_LEGACY_DEVICE_UID;
 }
 // A LoopZ device UID: either generation's per-device prefix (this includes the model UID),
 // or the original single-device UID.
@@ -78,7 +80,8 @@ inline bool isEngineBundleId(std::string_view identifier) {
 // The routing driver's Core Audio model UID, either generation (the original single-device
 // driver's model UIDs are deliberately not included).
 inline bool isLoopZModelUid(std::string_view uid) {
-    return uid == LOOPZ_ID_LEGACY_DEVICE_MODEL_V2 || uid == LOOPZ_ID_TARGET_CORE_AUDIO_MODEL_UID;
+    return uid == LOOPZ_ID_LEGACY_DEVICE_MODEL_V2 ||
+           uid == LOOPZ_ID_MECHANICAL_TARGET_CORE_AUDIO_MODEL_UID;
 }
 // "<root>" (the editor application itself) or "<root>.<anything>" for either generation's root.
 inline bool isLoopZBundleId(std::string_view identifier) {

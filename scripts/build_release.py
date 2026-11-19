@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 """Build a signed, self-contained DMG. Python is a build tool, never shipped."""
+import os
+
+# Release packaging must use the same generated identities as release-target.
+if __name__ == "__main__":
+    os.environ["LOOPZ_IDENTITY_SET"] = "target"
+
 import loopz_identities as loopz_id
 from loopz_recognition import pin_clause
 import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
-import os
 from pathlib import Path
 import plistlib
 import shutil
@@ -50,6 +55,27 @@ def sign(path, identifier, environment, engine=False):
     require_distribution_signature(path, identifier, requirement(identifier), engine=engine)
 
 
+def verify_release_identities(build_dir):
+    app = build_dir / "LoopZ.app"
+    bundles = {
+        app: loopz_id.TARGET["BUNDLES_EDITOR"],
+        build_dir / "LoopZ Engine.app": loopz_id.TARGET["BUNDLES_ENGINE"],
+        build_dir
+        / "routing-migration/LoopZAudio.driver": loopz_id.TARGET["BUNDLES_DRIVER_COMBINED"],
+    }
+    for bundle, expected in bundles.items():
+        with (bundle / "Contents/Info.plist").open("rb") as plist:
+            if plistlib.load(plist).get("CFBundleIdentifier") != expected:
+                raise ValueError("Release bundle identity does not match the target set")
+    identity = json.loads(run([app / "Contents/MacOS/LoopZ", "--identity-info"]).stdout)
+    if identity != {
+        "bundleId": loopz_id.TARGET["BUNDLES_EDITOR"],
+        "migrationEnabled": True,
+        "targetIdentityBuild": True,
+    }:
+        raise ValueError("Release editor does not report target identity migration enabled")
+
+
 def build(build_dir, output, config):
     cache = (build_dir / "CMakeCache.txt").read_text()
     if "CMAKE_BUILD_TYPE:STRING=Release" not in cache:
@@ -68,6 +94,12 @@ def build(build_dir, output, config):
         metadata = run(["/usr/bin/xcrun", "vtool", "-show-build", build_dir / binary]).stdout
         if not any(line.strip() == "minos 14.2" for line in metadata.splitlines()):
             raise ValueError("Every shipped executable must target macOS 14.2")
+    if (
+        "LOOPZ_IDENTITY_SET:STRING=target" not in cache
+        or "LOOPZ_MIGRATE_IDENTITY:BOOL=ON" not in cache
+    ):
+        raise ValueError("Distribution requires the release-target preset")
+    verify_release_identities(build_dir)
     architecture = run(
         ["/usr/bin/lipo", "-archs", build_dir / "LoopZ.app/Contents/MacOS/LoopZ"]
     ).stdout.strip()
@@ -205,7 +237,7 @@ def build(build_dir, output, config):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--build", type=Path, default=ROOT / "build/editor-release")
+    parser.add_argument("--build", type=Path, default=ROOT / "build/release-target")
     parser.add_argument("--output", type=Path, default=ROOT / "artifacts/release-0.2.4")
     parser.add_argument("--config", type=Path, default=ROOT / ".local/macos-signing.json")
     args = parser.parse_args()

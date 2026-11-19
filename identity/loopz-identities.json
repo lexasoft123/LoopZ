@@ -1,6 +1,7 @@
 {
-  "_comment": "current = values the build ships today; target = io.s-dev.loopz* values derived mechanically from current (editor and its defaults domain are exactly io.s-dev.loopz); legacy = frozen record of the shipped com.lexasoft.loopz* values, never edited (pinned by identity/legacy.golden.json); legacy_map names the legacy key for every current/target identity. p1_installed_policies are the exact single-identifier requirement strings written by P1/pre-P2 installers; installed policies of exactly those forms stay valid (frozen by the golden file).",
+  "_comment": "target_core_audio_uid_generation (legacy|target) is the one switch for the four Core Audio UID values of the target set (device_uid_prefix, model_uid, legacy_device_uid, legacy_model_uid), which are therefore not listed under target.core_audio: legacy keeps the shipped com.lexasoft.loopz.* UIDs (owner decision), target derives them mechanically; the generator rejects any other value. current = values the build ships today; target = io.s-dev.loopz* values derived mechanically from current (editor and its defaults domain are exactly io.s-dev.loopz); legacy = frozen record of the shipped com.lexasoft.loopz* values, never edited (pinned by identity/legacy.golden.json); legacy_map names the legacy key for every current/target identity. p1_installed_policies are the exact single-identifier requirement strings written by P1/pre-P2 installers; installed policies of exactly those forms stay valid (frozen by the golden file).",
   "team_id": "USJ7H3X44X",
+  "target_core_audio_uid_generation": "legacy",
   "requirement_templates": {
     "developer_id": "anchor apple generic and identifier \"{identifier}\" and certificate leaf[subject.OU] = \"{team_id}\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists",
     "engine": "identifier \"{identifier}\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"{team_id}\""
@@ -162,11 +163,7 @@
       "setup": "io.s-dev.loopz.setup"
     },
     "core_audio": {
-      "device_uid_prefix": "io.s-dev.loopz.device.",
-      "legacy_box_uid": "LoopZAudioBox_UID",
-      "legacy_device_uid": "io.s-dev.loopz.audio.feasibility.v1",
-      "legacy_model_uid": "io.s-dev.loopz.audio.model.v1",
-      "model_uid": "io.s-dev.loopz.device.model.v2"
+      "legacy_box_uid": "LoopZAudioBox_UID"
     },
     "defaults_suites": {
       "editor_standard_domain": "io.s-dev.loopz"

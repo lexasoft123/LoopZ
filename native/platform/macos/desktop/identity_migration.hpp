@@ -5,11 +5,11 @@
 #include <stdexcept>
 
 namespace loopz::macos {
-// P3 supplies and exercises the transaction; P4 owns enabling it. No request,
-// environment variable or persisted preference may enable production migration.
-inline constexpr bool kMigrateIdentity = false;
+// No request, environment variable or persisted preference may enable production migration.
+inline constexpr bool kMigrateIdentity = LOOPZ_MIGRATE_IDENTITY;
 inline constexpr bool targetIdentityBuild =
     std::string_view(LOOPZ_ID_BUNDLES_EDITOR) == LOOPZ_ID_TARGET_BUNDLES_EDITOR;
+static_assert(!kMigrateIdentity || targetIdentityBuild);
 inline constexpr bool legacyRepairPayloadCompatible(std::string_view engine,
                                                     std::string_view broker,
                                                     std::string_view driver) {

@@ -6,6 +6,7 @@ the native fixture; this runner never drives the installed editor or helper.
 """
 
 import json
+import os
 from pathlib import Path
 import plistlib
 import subprocess
@@ -14,6 +15,11 @@ import unittest
 
 
 BINARY = Path(sys.argv.pop(1)).resolve()
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import loopz_identities as _ids
+
+# The target build's device UID prefix follows the generation switch (legacy = kept).
+TARGET_DEVICE_PREFIX = _ids.TARGET["CORE_AUDIO_DEVICE_UID_PREFIX"]
 
 
 def fixture(scenario):
@@ -37,13 +43,15 @@ class IdentityMigrationTests(unittest.TestCase):
             self.skipTest("full migration runs in the target identity build")
 
     def test_production_gate_remains_closed(self):
-        self.assertFalse(self.happy["productionGate"])
+        self.assertEqual(
+            self.happy["productionGate"], os.environ.get("LOOPZ_EXPECT_MIGRATION", "OFF") == "ON"
+        )
 
     def test_happy_path_and_uid_mapping(self):
         self.require_target()
         result = self.happy
         self.assertTrue(result["result"]["identityMigrated"])
-        self.assertEqual(result["mappedSelector"], "io.s-dev.loopz.device.old")
+        self.assertEqual(result["mappedSelector"], TARGET_DEVICE_PREFIX + "old")
         self.assertEqual(result["driver"], "new-driver")
         self.assertFalse(result["legacyBundle"])
         self.assertFalse(result["legacyJob"])
@@ -53,7 +61,7 @@ class IdentityMigrationTests(unittest.TestCase):
         self.assertTrue(result["legacyPreferences"]["loginChoice"])
         self.assertEqual(
             result["targetPreferences"]["savedMix"]["defaultOutput"],
-            "io.s-dev.loopz.device.fixture",
+            TARGET_DEVICE_PREFIX + "fixture",
         )
         checkpoints = result["checkpoints"]
         self.assertLess(
@@ -125,7 +133,7 @@ class IdentityMigrationTests(unittest.TestCase):
         rerun = fixture("rerun")
         self.assertTrue(rerun["result"]["ok"])
         self.assertEqual(rerun["activationCalls"], 1)
-        self.assertEqual(rerun["mappedSelector"], "io.s-dev.loopz.device.old")
+        self.assertEqual(rerun["mappedSelector"], TARGET_DEVICE_PREFIX + "old")
 
 
 if __name__ == "__main__":

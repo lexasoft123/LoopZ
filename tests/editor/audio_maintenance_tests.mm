@@ -510,6 +510,11 @@ struct IdentityMaintenanceFixture : MaintenanceFixture {
     bool foreignArguments{false};
     bool applicationConsent{true}, microphoneConsent{true}, failLegacyBootstrap{false};
     bool emulateVirtualReload{false};
+    // False when the Core Audio UID generation switch keeps the legacy UIDs: the new driver then
+    // publishes the very UIDs the legacy driver did, so no default is lost across a reload.
+    static constexpr bool deviceUidsDiffer =
+        std::string_view(LOOPZ_ID_TARGET_CORE_AUDIO_DEVICE_UID_PREFIX) !=
+        std::string_view(LOOPZ_ID_LEGACY_DEVICE_PREFIX);
     std::string activeDriver{"old-driver"};
     int registrations{0};
     IdentityAccountOperations account;
@@ -578,11 +583,11 @@ struct IdentityMaintenanceFixture : MaintenanceFixture {
             activeDriver = get(installedDriver / "binary");
             if (emulateVirtualReload)
                 currentDefault = activeDriver == "new-driver"
-                                     ? @"io.s-dev.loopz.device.fixture"
+                                     ? @LOOPZ_ID_TARGET_CORE_AUDIO_DEVICE_UID_PREFIX "fixture"
                                      : @"com.lexasoft.loopz.device.fixture";
         };
         adapters.restoreDefaults = [&](NSDictionary* before) {
-            if (emulateVirtualReload && activeDriver == "new-driver" &&
+            if (emulateVirtualReload && activeDriver == "new-driver" && deviceUidsDiffer &&
                 [before[@"defaultOutput"] hasPrefix:@"com.lexasoft.loopz.device."])
                 throw std::runtime_error("legacy UID unavailable until explicit reload");
             ++defaultsRestored;
@@ -690,7 +695,11 @@ struct IdentityMaintenanceFixture : MaintenanceFixture {
 };
 
 void identityMigrationRegressions() {
+#if LOOPZ_MIGRATE_IDENTITY
+    assert(kMigrateIdentity && targetIdentityBuild);
+#else
     assert(!kMigrateIdentity);
+#endif
     NSDictionary* mapped = identityMappedSettings(@{
         @"defaultOutput" : @"com.lexasoft.loopz.device.fixture",
         @"physical" : @{@"uid" : @"USB:original"},
@@ -700,10 +709,12 @@ void identityMigrationRegressions() {
             @{@"kind" : @"application", @"selector" : @"com.lexasoft.loopz.device.app"}
         ]
     });
-    assert([mapped[@"defaultOutput"] isEqual:@"io.s-dev.loopz.device.fixture"]);
+    assert(
+        [mapped[@"defaultOutput"] isEqual:@LOOPZ_ID_TARGET_CORE_AUDIO_DEVICE_UID_PREFIX "fixture"]);
     assert([mapped[@"physical"][@"uid"] isEqual:@"USB:original"]);
     assert([mapped[@"name"] isEqual:@"com.lexasoft.loopz.device.fixture"]);
-    assert([mapped[@"bindings"][0][@"selector"] isEqual:@"io.s-dev.loopz.device.old"]);
+    assert([mapped[@"bindings"][0][@"selector"]
+        isEqual:@LOOPZ_ID_TARGET_CORE_AUDIO_DEVICE_UID_PREFIX "old"]);
     assert([mapped[@"bindings"][1][@"selector"] isEqual:@"com.lexasoft.loopz.device.app"]);
     if (!targetIdentityBuild)
         return;
@@ -722,8 +733,10 @@ void identityMigrationRegressions() {
         assert(!fs::exists(f.account.snapshot));
         const auto graph = decodeRouteDocumentJSON(get(f.routes));
         const auto backup = decodeRouteDocumentJSON(get(f.routes.string() + ".backup"));
-        assert(graph.devices[0].bindings[0].selector == "io.s-dev.loopz.device.old");
-        assert(backup.devices[0].bindings[0].selector == "io.s-dev.loopz.device.old");
+        assert(graph.devices[0].bindings[0].selector == LOOPZ_ID_TARGET_CORE_AUDIO_DEVICE_UID_PREFIX
+               "old");
+        assert(backup.devices[0].bindings[0].selector ==
+               LOOPZ_ID_TARGET_CORE_AUDIO_DEVICE_UID_PREFIX "old");
         phases = f.phases;
         auto again = f.run();
         assert([again[@"ok"] isEqual:@YES]);
@@ -794,7 +807,8 @@ void identityMigrationRegressions() {
         NSDictionary* copied = [f.defaults
             persistentDomainForName:@LOOPZ_ID_TARGET_DEFAULTS_SUITES_EDITOR_STANDARD_DOMAIN];
         assert([copied[@"AutomaticReleaseChecks"] isEqual:@YES]);
-        assert([copied[@"savedMix"][@"defaultOutput"] isEqual:@"io.s-dev.loopz.device.fixture"]);
+        assert([copied[@"savedMix"][@"defaultOutput"]
+            isEqual:@LOOPZ_ID_TARGET_CORE_AUDIO_DEVICE_UID_PREFIX "fixture"]);
         assert([[f.defaults persistentDomainForName:@LOOPZ_ID_LEGACY_EDITOR_DEFAULTS_SUITE]
             isEqual:originalLegacy]);
         [f.defaults setPersistentDomain:@{
@@ -1126,29 +1140,67 @@ void identityReviewRegressions() {
                 ? other / "Library/Preferences/" LOOPZ_ID_LEGACY_EDITOR_DEFAULTS_SUITE ".plist"
                 : other / "Library/Application Support/LoopZ/routes.json";
         fs::create_directories(path.parent_path());
-        put(path, defaultsOnly ? "legacy account state" : get(f.routes));
+        const auto original = get(f.routes);
+        put(path, defaultsOnly ? "legacy account state" : original);
         auto result = f.run(true);
-        assert([result[@"code"] isEqual:@"repair-payload-unavailable"] &&
-               [result[@"deferredReason"] isEqual:@"other-account-pending"]);
-        assert(f.stops == 0 && f.activations == 0 && f.registrations == 0);
-        assert(!fs::exists(f.support / "identity-migration"));
-        assert(defaultsOnly ? get(path) == "legacy account state" : get(path) == get(f.routes));
+        // A dormant account's routes document counts as legacy data only when the UID mapping
+        // would rewrite it. With the Core Audio UID switch at "legacy" the mapping is the identity:
+        // a routes-only account (no legacy defaults suite, no job) has nothing to migrate, so the
+        // machine migrates and the account's files stay untouched (dormant-account policy).
+        if (defaultsOnly || f.deviceUidsDiffer) {
+            assert([result[@"code"] isEqual:@"repair-payload-unavailable"] &&
+                   [result[@"deferredReason"] isEqual:@"other-account-pending"]);
+            assert(f.stops == 0 && f.activations == 0 && f.registrations == 0);
+            assert(!fs::exists(f.support / "identity-migration"));
+        } else {
+            assert([result[@"identityMigrated"] isEqual:@YES]);
+            assert(!result[@"deferredReason"]);
+        }
+        assert(defaultsOnly ? get(path) == "legacy account state" : get(path) == original);
     }
-    {
+    if (!IdentityMaintenanceFixture::deviceUidsDiffer) {
+        // KEEP: the same routes-only dormant account with a failing post-activation validation.
+        // The machine rolls back to the legacy install and the account's routes stay untouched.
+        IdentityMaintenanceFixture f;
+        const auto path = f.root / "Users/other/Library/Application Support/LoopZ/routes.json";
+        fs::create_directories(path.parent_path());
+        const auto original = get(f.routes);
+        put(path, original);
+        f.adapters.validateGraph = [] {
+            throw std::runtime_error("post-activation failure");
+        };
+        assert([f.run(true)[@"activationRequired"] isEqual:@YES]);
+        f.assertLegacy();
+        assert(get(path) == original);
+    }
+    for (bool routesOnly : {false, true}) {
         IdentityMaintenanceFixture f;
         f.adapters.checkpoint = [&](const char* phase) {
-            if (std::string_view(phase) == "identity-user-started") {
-                const auto path =
-                    f.root / "Users/late/Library/Application Support/LoopZ/routes.json";
-                fs::create_directories(path.parent_path());
-                auto legacyGraph = decodeRouteDocumentJSON(get(f.routes));
-                legacyGraph.devices[0].bindings[0].selector = "com.lexasoft.loopz.device.late";
-                put(path, encodeRouteDocumentJSON(legacyGraph));
+            if (std::string_view(phase) != "identity-user-started")
+                return;
+            if (!routesOnly) {
+                const auto suite =
+                    f.root / "Users/late/Library/Preferences/" LOOPZ_ID_LEGACY_EDITOR_DEFAULTS_SUITE
+                             ".plist";
+                fs::create_directories(suite.parent_path());
+                put(suite, "legacy account state");
+                return;
             }
+            const auto path = f.root / "Users/late/Library/Application Support/LoopZ/routes.json";
+            fs::create_directories(path.parent_path());
+            auto legacyGraph = decodeRouteDocumentJSON(get(f.routes));
+            legacyGraph.devices[0].bindings[0].selector = "com.lexasoft.loopz.device.late";
+            put(path, encodeRouteDocumentJSON(legacyGraph));
         };
-        assert([f.run(true)[@"activationRequired"]
-            isEqual:@YES]); // Must not retire after account admission changes.
-        f.assertLegacy();
+        auto result = f.run(true);
+        if (!routesOnly || f.deviceUidsDiffer) {
+            assert([result[@"activationRequired"]
+                isEqual:@YES]); // Must not retire after account admission changes.
+            f.assertLegacy();
+        } else {
+            // KEEP: a late routes-only account is not legacy data; migration completes.
+            assert([result[@"identityMigrated"] isEqual:@YES]);
+        }
     }
     {
         IdentityMaintenanceFixture f;
@@ -1418,7 +1470,7 @@ void identityRereviewRegressions() {
         assert(f.stops == 0 && f.activations == 0 && f.registrations == 0);
         assert(get(f.installedDriver / "binary") == "old-driver");
         assert(decodeRouteDocumentJSON(get(f.routes)).devices[0].bindings[0].selector ==
-               "io.s-dev.loopz.device.old");
+               LOOPZ_ID_TARGET_CORE_AUDIO_DEVICE_UID_PREFIX "old");
         const auto retained =
             b / "Library/Preferences/" LOOPZ_ID_LEGACY_EDITOR_DEFAULTS_SUITE ".plist";
         fs::create_directories(retained.parent_path());

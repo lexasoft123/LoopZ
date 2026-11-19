@@ -10,9 +10,13 @@ import loopz_recognition as recognition
 
 import copy
 import json
+import os
 import shutil
 import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 SOURCE = json.loads(generator.SOURCE.read_text())
 GOLDEN = json.loads(generator.GOLDEN.read_text())
@@ -41,14 +45,18 @@ class GoldenLiterals(unittest.TestCase):
         self.assertEqual(SOURCE["current"]["core_audio"]["legacy_box_uid"], "LoopZAudioBox_UID")
 
     def test_target_values_are_the_final_decision(self):
-        target = generator.flatten(SOURCE, "target")
+        target = generator.flatten(generator.normalized(SOURCE), "target")
         self.assertEqual(target["BUNDLES_EDITOR"], "io.s-dev.loopz")
         self.assertEqual(target["DEFAULTS_SUITES_EDITOR_STANDARD_DOMAIN"], "io.s-dev.loopz")
         self.assertEqual(target["BUNDLES_ENGINE"], "io.s-dev.loopz.engine")
         self.assertEqual(target["BUNDLES_ROUTING_BROKER"], "io.s-dev.loopz.routing.broker")
         self.assertEqual(target["BUNDLES_SETUP_HELPER"], "io.s-dev.loopz.setup")
-        self.assertEqual(target["CORE_AUDIO_DEVICE_UID_PREFIX"], "io.s-dev.loopz.device.")
-        self.assertEqual(target["CORE_AUDIO_MODEL_UID"], "io.s-dev.loopz.device.model.v2")
+        # The Core Audio UIDs follow the generation switch (UidGeneration below).
+        generation = SOURCE["target_core_audio_uid_generation"]
+        self.assertIn(generation, ("legacy", "target"))
+        root = OLD if generation == "legacy" else NEW
+        self.assertEqual(target["CORE_AUDIO_DEVICE_UID_PREFIX"], root + ".device.")
+        self.assertEqual(target["CORE_AUDIO_MODEL_UID"], root + ".device.model.v2")
         self.assertEqual(target["MACH_SERVICES_EDITOR_CONTROL"], "io.s-dev.loopz.editor.control")
         self.assertEqual(target["LAUNCHD_LABELS_ROUTING_DAEMON"], "io.s-dev.loopz.routing")
         self.assertEqual(target["EDITOR_CLIENT"], "io.s-dev.loopz.editor.client")
@@ -163,6 +171,165 @@ class GeneratorChecks(unittest.TestCase):
         self.assertTrue(any("without being declared" in problem for problem in problems), problems)
 
 
+UID_VALUES = {
+    "legacy": {
+        "device_uid_prefix": "com.lexasoft.loopz.device.",
+        "model_uid": "com.lexasoft.loopz.device.model.v2",
+        "legacy_device_uid": "com.lexasoft.loopz.audio.feasibility.v1",
+        "legacy_model_uid": "com.lexasoft.loopz.audio.model.v1",
+    },
+    "target": {
+        "device_uid_prefix": "io.s-dev.loopz.device.",
+        "model_uid": "io.s-dev.loopz.device.model.v2",
+        "legacy_device_uid": "io.s-dev.loopz.audio.feasibility.v1",
+        "legacy_model_uid": "io.s-dev.loopz.audio.model.v1",
+    },
+}
+
+
+class UidGeneration(unittest.TestCase):
+    """The single Core Audio UID switch, exercised in both positions."""
+
+    def variant(self, generation):
+        return generator.with_uid_generation(SOURCE, generation)
+
+    def test_committed_key_and_bindings_agree(self):
+        # The owner decision is KEEP ("legacy"); the suite also runs with the key flipped, so it
+        # asserts agreement between the key, the source values and the generated bindings.
+        generation = SOURCE[generator.UID_GENERATION_KEY]
+        self.assertIn(generation, ("legacy", "target"))
+        self.assertEqual(ids.TARGET_UID_GENERATION, generation)
+        for key, value in UID_VALUES[generation].items():
+            self.assertEqual(
+                generator.flatten(generator.normalized(SOURCE), "target")[
+                    "CORE_AUDIO_" + key.upper()
+                ],
+                value,
+            )
+            self.assertEqual(ids.TARGET["CORE_AUDIO_" + key.upper()], value)
+            # The shipped (current) set never moves.
+            self.assertEqual(SOURCE["current"]["core_audio"][key], UID_VALUES["legacy"][key])
+
+    def test_both_generations_validate_and_generate_distinct_bindings(self):
+        for generation in ("legacy", "target"):
+            data = self.variant(generation)
+            self.assertEqual(generator.validate(data, GOLDEN), [], generation)
+            for key, value in UID_VALUES[generation].items():
+                derived = generator.flatten(generator.normalized(data), "target")
+                self.assertEqual(derived["CORE_AUDIO_" + key.upper()], value, (generation, key))
+                # The shipped (current) set never moves.
+                self.assertEqual(data["current"]["core_audio"][key], UID_VALUES["legacy"][key], key)
+            header = generator.outputs(data)[
+                generator.ROOT / "native/platform/macos/include/loopz/macos/identities.hpp"
+            ]
+            self.assertIn(f'#define LOOPZ_ID_TARGET_UID_GENERATION "{generation}"', header)
+            self.assertIn(
+                f'#define LOOPZ_ID_TARGET_CORE_AUDIO_DEVICE_UID_PREFIX "{UID_VALUES[generation]["device_uid_prefix"]}"',
+                header,
+            )
+            # Recognition always has the io spelling, whatever the switch says.
+            self.assertIn(
+                f'#define LOOPZ_ID_MECHANICAL_TARGET_CORE_AUDIO_MODEL_UID "{UID_VALUES["target"]["model_uid"]}"',
+                header,
+            )
+
+    def test_flipping_only_the_key_is_sufficient_and_overrides_stale_values(self):
+        # The target UID values are not in the JSON at all: nothing else needs editing.
+        for key in UID_VALUES["legacy"]:
+            self.assertNotIn(key, SOURCE["target"]["core_audio"])
+        # A hand-written stale value cannot make the build disagree with the key.
+        for generation in ("legacy", "target"):
+            data = self.variant(generation)
+            data["target"]["core_audio"]["device_uid_prefix"] = "org.example.device."
+            self.assertEqual(generator.validate(data, GOLDEN), [])
+            derived = generator.flatten(generator.normalized(data), "target")
+            self.assertEqual(
+                derived["CORE_AUDIO_DEVICE_UID_PREFIX"], UID_VALUES[generation]["device_uid_prefix"]
+            )
+
+    def test_cli_generate_and_check_with_only_the_key_flipped(self):
+        script = str(generator.ROOT / "scripts/generate_identities.py")
+        for generation in ("legacy", "target"):
+            with tempfile.TemporaryDirectory() as tmp:
+                copy = json.loads(generator.SOURCE.read_text())  # untouched except the key
+                copy[generator.UID_GENERATION_KEY] = generation
+                source = Path(tmp) / "identities.json"
+                source.write_text(json.dumps(copy, indent=2))
+                root = Path(tmp) / "out"
+                args = [sys.executable, script, "--source", str(source), "--output-root", str(root)]
+                for extra in ([], ["--check"]):
+                    result = subprocess.run(args + extra, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, (generation, extra, result.stderr))
+                header = (
+                    root / "native/platform/macos/include/loopz/macos/identities.hpp"
+                ).read_text()
+                self.assertIn(
+                    f'LOOPZ_ID_TARGET_CORE_AUDIO_MODEL_UID "{UID_VALUES[generation]["model_uid"]}"',
+                    header,
+                )
+                # A stale output is detected by --check.
+                (root / "cmake/loopz-identities.cmake").write_text("stale")
+                result = subprocess.run(args + ["--check"], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 1, generation)
+
+    def test_missing_or_unknown_switch_is_rejected(self):
+        for change in (
+            lambda data: data.pop(generator.UID_GENERATION_KEY),
+            lambda data: data.update({generator.UID_GENERATION_KEY: "both"}),
+        ):
+            problems = mutated(change)
+            self.assertTrue(any("must be one of" in problem for problem in problems), problems)
+
+    def test_only_the_four_uid_values_follow_the_switch(self):
+        legacy = generator.flatten(generator.normalized(self.variant("legacy")), "target")
+        target = generator.flatten(generator.normalized(self.variant("target")), "target")
+        differing = {name for name in legacy if legacy[name] != target[name]}
+        self.assertEqual(differing, set(generator.UID_NAMES))
+
+    def test_recognition_accepts_both_spellings_in_either_position(self):
+        # Regenerate the bindings for each key value in a scratch tree and run the real recognition
+        # module against them: com and io UIDs are recognised and canonicalised either way.
+        script = str(generator.ROOT / "scripts/generate_identities.py")
+        probe = (
+            "import json, loopz_recognition as r, loopz_identities as i\n"
+            "u = ['com.lexasoft.loopz.device.x', 'io.s-dev.loopz.device.x',\n"
+            "     'com.lexasoft.loopz.audio.feasibility.v1', 'io.s-dev.loopz.audio.feasibility.v1']\n"
+            "m = ['com.lexasoft.loopz.device.model.v2', 'io.s-dev.loopz.device.model.v2']\n"
+            "print(json.dumps([[r.is_loopz_device_uid(x) for x in u],\n"
+            "  [r.is_loopz_model_uid(x) for x in m], i.TARGET_UID_GENERATION,\n"
+            "  r.canonical_device_uid('com.lexasoft.loopz.device.x'),\n"
+            "  r.canonical_device_uid('io.s-dev.loopz.device.x')]))\n"
+        )
+        for generation in ("legacy", "target"):
+            with tempfile.TemporaryDirectory() as tmp:
+                copy = json.loads(generator.SOURCE.read_text())
+                copy[generator.UID_GENERATION_KEY] = generation
+                source = Path(tmp) / "identities.json"
+                source.write_text(json.dumps(copy))
+                subprocess.run(
+                    [sys.executable, script, "--source", str(source), "--output-root", tmp],
+                    check=True,
+                )
+                shutil.copy(generator.ROOT / "scripts/loopz_recognition.py", Path(tmp) / "scripts")
+                env = {k: v for k, v in os.environ.items() if k != "LOOPZ_IDENTITY_SET"}
+                result = subprocess.run(
+                    [sys.executable, "-c", probe],
+                    cwd=Path(tmp) / "scripts",
+                    env={**env, "PYTHONPATH": str(Path(tmp) / "scripts")},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                devices, models, reported, from_com, from_io = json.loads(result.stdout)
+                self.assertEqual(devices, [True] * 4, generation)
+                self.assertEqual(models, [True, True], generation)
+                self.assertEqual(reported, generation)
+                # Active set is current (legacy prefix) in this scratch import: both normalise to it.
+                self.assertEqual(from_com, from_io, generation)
+        for key, value in UID_VALUES["target"].items():
+            self.assertEqual(ids.MECHANICAL_TARGET["CORE_AUDIO_" + key.upper()], value)
+
+
 # Literal values of both generations, deliberately independent of the selected set: every
 # test below must pass in the current build AND in the target build.
 OLD = "com.lexasoft.loopz"
@@ -266,11 +433,15 @@ class Recognition(unittest.TestCase):
             clause = ids.pin(name)
             self.assertIn(ids.LEGACY["LEGACY_" + SOURCE["legacy_map"][name]], clause)
             self.assertIn(ids.TARGET[name], clause)
+            if name in generator.UID_NAMES:
+                continue  # Core Audio UIDs are data keys, not signing identifiers.
             self.assertTrue(clause.startswith("("), name)
 
     def test_every_generated_pin_matches_the_runtime_rule_and_compiles(self):
         csreq = shutil.which("csreq")
         for name in SOURCE["legacy_map"]:
+            if name in generator.UID_NAMES:
+                continue  # Core Audio UIDs are data keys, not signing identifiers.
             clause = ids.pin(name)
             self.assertEqual(clause, recognition.pin_clause(ids.ACTIVE[name]), name)
             self.assertIn(ids.ACTIVE[name], clause)

@@ -35,8 +35,9 @@ static void seedFixtureLog() {
     using loopz::LogLevel;
     fixtureLog->info("app",
                      "LoopZ desktop launching: pid=4242 version=0.2.4 arch=arm64 macOS=Version 26");
-    fixtureLog->info(
-        "app", "identity migration disabled (kMigrateIdentity=false); targetIdentityBuild=yes");
+    // Synthetic historical log content for the viewer, independent of this fixture build.
+    fixtureLog->info("app",
+                     "identity migration enabled (kMigrateIdentity=true); targetIdentityBuild=yes");
     fixtureLog->warn("installation",
                      "check: engine=installed driver=installed service=installed "
                      "updateAvailable=yes maintenanceAvailable=yes activationRequired=no | LoopZ "

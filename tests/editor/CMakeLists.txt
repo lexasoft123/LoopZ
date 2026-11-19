@@ -211,6 +211,7 @@ if(LOOPZ_BUILD_MACOS_BACKEND)
   add_test(NAME loopz-audio-maintenance COMMAND loopz-audio-maintenance-tests)
   add_test(NAME loopz-identity-migration COMMAND "${Python3_EXECUTABLE}"
     "${PROJECT_SOURCE_DIR}/tests/identity_migration_tests.py" "$<TARGET_FILE:loopz-audio-maintenance-tests>")
+  set_tests_properties(loopz-identity-migration PROPERTIES ENVIRONMENT "LOOPZ_EXPECT_MIGRATION=${LOOPZ_MIGRATE_IDENTITY}")
 endif()
 
 if(LOOPZ_BUILD_MACOS_BACKEND)

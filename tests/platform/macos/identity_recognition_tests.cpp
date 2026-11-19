@@ -40,8 +40,13 @@ void deviceUids() {
         assert(!recognition::isLoopZDeviceUid(other));
     }
     assert(recognition::canonicalDeviceUid("BuiltInSpeakerDevice") == "BuiltInSpeakerDevice");
-    // The active prefix is the selected set's, and both sets are accepted.
-    assert(activePrefix == (targetSet ? newRoot : oldRoot) + ".device.");
+    // The active prefix is the selected set's (UIDs follow the generation switch: with "legacy"
+    // the target set keeps the legacy device prefix), and both spellings are accepted.
+    const std::string targetPrefix = LOOPZ_ID_TARGET_CORE_AUDIO_DEVICE_UID_PREFIX;
+    assert(targetPrefix ==
+           (std::string_view(LOOPZ_ID_TARGET_UID_GENERATION) == "legacy" ? oldRoot : newRoot) +
+               ".device.");
+    assert(activePrefix == (targetSet ? targetPrefix : oldRoot + ".device."));
 }
 
 void modelUids() {

@@ -13,7 +13,7 @@ contract are described in [identity-migration.md](identity-migration.md).
 | Block | Meaning |
 |---|---|
 | `current` | The values this build ships (still `com.lexasoft.loopz*`). Selected by default. |
-| `target` | `io.s-dev.loopz*`, derived mechanically from `current` (`com.lexasoft.loopz` → `io.s-dev.loopz`; the editor application and its defaults domain are exactly `io.s-dev.loopz`). Same Team ID `USJ7H3X44X`. |
+| `target` | `io.s-dev.loopz*`, derived mechanically from `current` (`com.lexasoft.loopz` → `io.s-dev.loopz`; the editor application and its defaults domain are exactly `io.s-dev.loopz`). Same Team ID `USJ7H3X44X`. Exception: the four Core Audio UID values follow `target_core_audio_uid_generation` (below). |
 | `legacy` | Frozen record of the shipped `com.lexasoft.loopz*` values. Never edited; pinned by `identity/legacy.golden.json`, which also freezes `legacy_map` and every identity outside the old namespace (`invariant`). |
 | `legacy_map` | Names the `legacy` key of every `current`/`target` identity. |
 | `declared_current_differences` | Identities whose `current` value may differ from `legacy` (empty). |
@@ -21,7 +21,7 @@ contract are described in [identity-migration.md](identity-migration.md).
 `python3 scripts/generate_identities.py --check` fails on key collisions, a missing or non-mechanical
 `target`, targets that collide, `legacy` drifting from the golden file, an undeclared
 `current != legacy`, and stale generated files. `tests/identity_tests.py` pins key legacy and target
-values as literals. `scripts/check_configured_plists.py` fails if a configured plist keeps
+values as literals and runs with either UID generation. `scripts/check_configured_plists.py` fails if a configured plist keeps
 `@LOOPZ_ID_` or an empty `<string>` (except the driver's deliberately empty `CFBundleIconFile`).
 
 `-DLOOPZ_IDENTITY_SET=target` (default `current`) makes the unprefixed bindings (`LOOPZ_ID_*`,
@@ -29,6 +29,41 @@ values as literals. `scripts/check_configured_plists.py` fails if a configured p
 only to prove the flip: `cmake --preset target-identities`, build, `ctest --preset target-identities`
 runs the same tests with target values (Python tests inherit `LOOPZ_IDENTITY_SET=target`).
 `LOOPZ_ID_CURRENT_*`, `LOOPZ_ID_TARGET_*` and `LOOPZ_ID_LEGACY_*` stay available explicitly.
+
+## Core Audio UIDs: one generation switch
+
+Device UIDs and the model UID are persistent data keys (other apps, aggregate devices, saved
+mixes and macOS defaults store them), not code identities. Owner decision (recorded 2026-11-20):
+**keep** the legacy values. The key `target_core_audio_uid_generation` in
+`identity/loopz-identities.json` (`legacy` | `target`, committed value `legacy`) is the only switch.
+It alone decides the four target Core Audio values (they are not listed in the JSON: the generator derives them from the key, so flipping only the key is sufficient) `device_uid_prefix`, `model_uid`, `legacy_device_uid`
+and `legacy_model_uid`:
+
+| Key | Those four `target` values | `current` set | P3 `identityMappedSettings` for LoopZ device UIDs |
+|---|---|---|---|
+| `legacy` | equal the legacy/current values (`com.lexasoft.loopz.device.`, `...device.model.v2`, `...audio.feasibility.v1`, `...audio.model.v1`) | unchanged | no-op: saved mixes and defaults keep their device references |
+| `target` | derived mechanically (`io.s-dev.loopz.device.` ...) | unchanged | maps `com...` to `io...` as in P3 |
+
+`generate_identities.py` rejects a missing or unknown key value and still requires every other target identity to be mechanical.
+`LOOPZ_ID_TARGET_UID_GENERATION` / `loopz_identities.TARGET_UID_GENERATION` expose the key.
+Recognition does not depend on the switch: `LOOPZ_ID_MECHANICAL_TARGET_CORE_AUDIO_*` /
+`loopz_identities.MECHANICAL_TARGET` are always the `io.s-dev.loopz` spelling, so a `com` or `io` UID
+is recognised in every build and flipping the key later needs no recognition change. Flipping it
+would be its own user-visible migration (apps lose their selected device).
+
+Every driver, Engine, interface and tooling string that carries these values is generated from the
+same source:
+
+| String | Used by |
+|---|---|
+| `CORE_AUDIO_DEVICE_UID_PREFIX` | Engine device UID `prefix + id` (`transport_pool.cpp`, `transport_message.mm`, `public_timing.mm`); editor catalogs and maintenance (`audio_maintenance.mm`, `identity_maintenance.hpp`); the P3 mapper (`identity_migration.hpp`, `TARGET` side); recognition; developer scripts (`check_*.py`, `install_routing.py`) |
+| `CORE_AUDIO_MODEL_UID` | routing driver model UID property (`driver/routing/properties.cpp`) |
+| `CORE_AUDIO_LEGACY_DEVICE_UID`, `CORE_AUDIO_LEGACY_MODEL_UID` | original single-device driver (`driver/LoopZAudio.c`, `driver_protocol.hpp`) and install check (`install/check.mm`) |
+| `LOOPZ_ID_LEGACY_DEVICE_PREFIX`, `..._AUDIO_FEASIBILITY_V1`, `..._DEVICE_MODEL_V2` | frozen legacy record: mapper source side, recognition |
+| `LOOPZ_ID_MECHANICAL_TARGET_CORE_AUDIO_*` | recognition only (`identity_recognition.hpp`, `loopz_recognition.py`) |
+| `LoopZAudioBox_UID` | namespace-free box UID; not affected |
+
+The interface has no UID prefix literal; it receives UIDs from the Engine.
 
 ## What recognition accepts
 

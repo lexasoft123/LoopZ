@@ -271,7 +271,81 @@ def main():
         if result.returncode:
             raise RuntimeError(f"{name}: compile failure is not a detected behavior mutation")
 
+    # The two independent guards must each reject an ON/current build. Remove
+    # one at a time and require its negative check to turn red.
+    cmake_file = root / "CMakeLists.txt"
+    cmake_original = cmake_file.read_text()
+    header_file = directory / "identity_migration.hpp"
+    header_original = originals["identity_migration.hpp"]
+    guard = (
+        'if(LOOPZ_MIGRATE_IDENTITY AND NOT LOOPZ_IDENTITY_SET STREQUAL "target")\n'
+        '  message(FATAL_ERROR "LOOPZ_MIGRATE_IDENTITY requires LOOPZ_IDENTITY_SET=target")\n'
+        "endif()\n"
+    )
+    configure_guard = [
+        "cmake",
+        "-S",
+        ".",
+        "-B",
+        str(build / "guard-probe"),
+        "-DLOOPZ_IDENTITY_SET=current",
+        "-DLOOPZ_MIGRATE_IDENTITY=ON",
+    ]
+    probe = artifact / "gate-probe.mm"
+    probe.write_text('#include "native/platform/macos/desktop/identity_migration.hpp"\n')
+    compile_guard = [
+        "/usr/bin/clang++",
+        "-x",
+        "objective-c++",
+        "-std=c++20",
+        "-fsyntax-only",
+        "-DLOOPZ_MIGRATE_IDENTITY=1",
+        "-I",
+        str(root),
+        str(probe),
+    ]
     try:
+        for name, path, original, removed, command, expected in (
+            (
+                "configure_gate_removed",
+                cmake_file,
+                cmake_original,
+                guard,
+                configure_guard,
+                "requires LOOPZ_IDENTITY_SET=target",
+            ),
+            (
+                "static_assert_removed",
+                header_file,
+                header_original,
+                "static_assert(!kMigrateIdentity || targetIdentityBuild);\n",
+                compile_guard,
+                "static assertion failed",
+            ),
+        ):
+            baseline = run(command, name + "-baseline.log")
+            if (
+                baseline.returncode == 0
+                or expected not in (artifact / (name + "-baseline.log")).read_text()
+            ):
+                raise AssertionError(f"{name}: baseline did not reject the invalid build")
+            try:
+                path.write_text(replace_once(original, removed, ""))
+                mutant = run(command, name + "-mutant.log")
+            finally:
+                path.write_text(original)
+            # The guard check is now red: it expected rejection but got success.
+            detected = mutant.returncode == 0
+            report.setdefault("guard_mutations", []).append(
+                {
+                    "name": name,
+                    "baseline_exit": baseline.returncode,
+                    "mutant_exit": mutant.returncode,
+                    "detected": detected,
+                }
+            )
+            if not detected:
+                raise AssertionError(f"{name}: invalid build still failed for another reason")
         configured = run(
             [
                 "cmake",
@@ -281,6 +355,7 @@ def main():
                 str(build),
                 "-DCMAKE_BUILD_TYPE=Release",
                 "-DLOOPZ_IDENTITY_SET=target",
+                "-DLOOPZ_MIGRATE_IDENTITY=OFF",
             ],
             "configure.log",
         )
