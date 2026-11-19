@@ -80,3 +80,83 @@ check(button("Копировать всё") && button("Сохранить в ф�
 await new Promise(resolve => setTimeout(resolve, 600));
 return {checks};
 `;
+
+// The titlebar Logs button: present and usable in every window state, and the
+// header still fits at narrow widths (profiles set the viewport width).
+const headerHelpers = `${helpers}
+const state = () => bridge({operation: "state"});
+const fixture = envelope => window.webkit.messageHandlers.fixture.postMessage({operation: "replace-envelope", envelope});
+const ready = () => ({checked: true, maintenanceAvailable: true, components: Object.fromEntries(["engine", "driver", "service"].map(id => [id, {state: "installed", detail: ""}]))});
+const logsButton = () => document.querySelector(".lz-titlebar .lz-logs-trigger");
+const fits = description => {
+    const bar = document.querySelector(".lz-titlebar");
+    check(bar.scrollWidth <= bar.clientWidth + 1, description + ": the titlebar does not overflow (" + bar.scrollWidth + " > " + bar.clientWidth + ")");
+    for (const item of bar.querySelectorAll(".lz-title-actions button, .lz-title-actions .lang")) {
+        const box = item.getBoundingClientRect();
+        if (!box.width) continue;
+        check(box.left >= 0 && box.right <= window.innerWidth + 0.5, description + ": " + (item.textContent.trim() || item.className) + " is inside the window");
+    }
+    const logs = logsButton().getBoundingClientRect();
+    for (const other of bar.querySelectorAll(".lz-title-actions button")) {
+        if (other === logsButton() || !other.getBoundingClientRect().width) continue;
+        const box = other.getBoundingClientRect();
+        check(box.right <= logs.left + 0.5 || box.left >= logs.right - 0.5, description + ": Logs does not overlap " + other.textContent.trim());
+    }
+};
+const opensPanel = async description => {
+    const button = logsButton();
+    check(button && button.getClientRects().length > 0, description + ": the Logs button is visible in the titlebar");
+    check(button.getAttribute("aria-label") && button.title, description + ": it has an accessible name and a tooltip");
+    button.click();
+    await until(() => document.querySelector('[role="dialog"] .lz-log-panel') && rows().length >= 10);
+    check(true, description + ": it opens the App logs panel");
+    [...document.querySelectorAll('[role="dialog"] button')].find(item => ["Close", "Закрыть"].includes(item.textContent.trim())).click();
+    await until(() => !document.querySelector('[role="dialog"]'));
+    await until(() => document.activeElement === button);
+    check(document.activeElement === logsButton(), description + ": closing the panel returns focus to the titlebar Logs button");
+};
+const devicesListed = () => document.querySelectorAll(".lz-device-list > *").length;
+await until(() => logsButton());
+`;
+
+export const beforeLogsHeaderReload = `${headerHelpers}
+const base = await state();
+await opensPanel("Normal window");
+fits("Normal window");
+const disconnected = structuredClone(base);
+disconnected.connection = {connected: false, ready: false};
+await fixture(disconnected);
+await until(() => document.body.innerText.includes("Connecting to LoopZ"));
+check(document.body.innerText.includes("Connecting to LoopZ"), "Engine unreachable is actually rendered (Connecting banner)");
+await opensPanel("Engine unreachable");
+const setup = structuredClone(base);
+setup.installation = ready();
+setup.installation.components.engine = {state: "missing", detail: "Install the matching LoopZ Engine apps."};
+setup.connection = {connected: false, ready: false};
+await fixture(setup);
+await until(() => document.body.innerText.includes("Finish LoopZ setup"));
+await opensPanel("Setup view (components missing)");
+fits("Setup view");
+const none = structuredClone(base);
+none.snapshot.document.devices = [];
+await fixture(none);
+await until(() => devicesListed() === 0);
+check(devicesListed() === 0 && !document.body.innerText.includes("Connecting to LoopZ"), "No-devices state is actually rendered (empty device list, engine connected)");
+await opensPanel("No devices");
+await fixture(base);
+await until(() => devicesListed() > 0);
+return {checks};
+`;
+
+export const afterLogsHeaderReload = `${headerHelpers}
+fits("After reload");
+await opensPanel("After reload");
+await new Promise(resolve => setTimeout(resolve, 600));
+check(logsButton(), "The header is shown for the snapshot");
+return {checks};
+`;
+
+export const beforeLogsHeaderRuReload = `${helpers}
+localStorage.setItem("loopz-language", "ru");
+return {checks: ["Russian selected before reload"]};
+`;

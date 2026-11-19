@@ -672,5 +672,10 @@
     "Copies every row shown, each with its full UTC time and level as saved in the log file. Hover a row to see them.": [
         "Копирует все показанные строки с полным временем UTC и уровнем, как в файле журнала. Наведите на строку, чтобы их увидеть.",
         "复制显示的每一行，附带日志文件中的完整 UTC 时间和级别。将鼠标悬停在行上即可查看。"
+    ],
+    "Logs": ["Журнал", "日志"],
+    "Logs: what LoopZ, its audio engine and setup helper did": [
+        "Журнал: что делали LoopZ, его аудиодвижок и помощник установки",
+        "日志：LoopZ、其音频引擎和安装助手做了什么"
     ]
 }

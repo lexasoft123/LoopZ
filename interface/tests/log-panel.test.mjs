@@ -213,10 +213,15 @@ test("every string the panel uses is translated, and none is orphaned", () => {
     const copy = JSON.parse(
         readFileSync(new URL("../src/locales/copy.json", import.meta.url)),
     );
-    const sources = ["LogPanel.jsx", "AudioSetup.jsx", "Dialogs.jsx"].map((f) =>
-        readFileSync(new URL(`../src/${f}`, import.meta.url), "utf8"),
-    );
+    const sources = [
+        "LogPanel.jsx",
+        "AudioSetup.jsx",
+        "Dialogs.jsx",
+        "App.jsx",
+    ].map((f) => readFileSync(new URL(`../src/${f}`, import.meta.url), "utf8"));
     const keys = [
+        "Logs",
+        "Logs: what LoopZ, its audio engine and setup helper did",
         "App logs",
         "Open app logs",
         "Show logs",
@@ -243,4 +248,34 @@ test("every string the panel uses is translated, and none is orphaned", () => {
             `orphan key: ${key}`,
         );
     }
+});
+
+test("the titlebar Logs button is unconditional, next to Language, and opens the panel", () => {
+    const app = readFileSync(
+        new URL("../src/App.jsx", import.meta.url),
+        "utf8",
+    );
+    const actions = app.indexOf('className="lz-title-actions"');
+    const language = app.indexOf("<Language compact />", actions);
+    const logs = app.indexOf('className="lz-logs-trigger"', actions);
+    const update = app.indexOf('t("Download update")', actions);
+    assert(
+        actions > 0 && language > actions && logs > language && logs < update,
+    );
+    // No `cond && (` or ternary between Language and the button: it renders in
+    // every window state (no devices, engine unreachable, setup views).
+    assert(!/&&\s*\(|\?\s*\(/.test(app.slice(language, logs)));
+    const block = app.slice(logs, app.indexOf("</Button>", logs));
+    assert.match(block, /aria-label=\{t\("Open app logs"\)\}/);
+    assert.match(block, /title=\{t\(/);
+    assert.match(block, /open\(\{ kind: "logs" \}, event\.currentTarget\)/);
+    // The Settings entry and the Show logs link remain.
+    assert.match(
+        readFileSync(new URL("../src/Dialogs.jsx", import.meta.url), "utf8"),
+        /setModal\(\{ kind: "logs" \}\)/,
+    );
+    assert.match(
+        readFileSync(new URL("../src/AudioSetup.jsx", import.meta.url), "utf8"),
+        /Show logs/,
+    );
 });

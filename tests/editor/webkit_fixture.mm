@@ -376,7 +376,10 @@ int main(int argc, const char* argv[]) {
             addScriptMessageHandlerWithReply:fixture
                                 contentWorld:WKContentWorld.pageWorld
                                         name:@"fixture"];
-        auto* webView = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 1360, 860)
+        // Optional viewport width (e.g. the 1080 pt native minimum) for layout checks.
+        const double width =
+            [NSProcessInfo.processInfo.environment[@"LOOPZ_WEBKIT_WIDTH"] doubleValue] ?: 1360;
+        auto* webView = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, width, 860)
                                            configuration:configuration];
         webView.navigationDelegate = fixture;
         auto* window = [[NSWindow alloc]

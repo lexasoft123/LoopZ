@@ -308,6 +308,21 @@ export default function App({
                     </div>
                     <div className="lz-title-actions">
                         <Language compact />
+                        {/* Always rendered: logs matter most when something is broken. */}
+                        <Button
+                            size="sm"
+                            className="lz-logs-trigger"
+                            data-tour="logs"
+                            aria-label={t("Open app logs")}
+                            title={t(
+                                "Logs: what LoopZ, its audio engine and setup helper did",
+                            )}
+                            onClick={(event) =>
+                                open({ kind: "logs" }, event.currentTarget)
+                            }
+                        >
+                            {t("Logs")}
+                        </Button>
                         {releaseUpdates.updates?.state === "available" && (
                             <Button
                                 size="sm"

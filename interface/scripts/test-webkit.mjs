@@ -63,6 +63,9 @@ import {
     afterLogsReload,
     beforeLogsRuReload,
     afterLogsRuReload,
+    beforeLogsHeaderReload,
+    afterLogsHeaderReload,
+    beforeLogsHeaderRuReload,
 } from "../tests/webkit-logs-scenarios.mjs";
 
 assert.equal(
@@ -78,6 +81,50 @@ const profiles = new Map([
     [
         "logs",
         { before: beforeLogsReload, after: afterLogsReload, label: "app-logs" },
+    ],
+    [
+        "logs-header",
+        {
+            before: beforeLogsHeaderReload,
+            after: afterLogsHeaderReload,
+            label: "app-logs-header",
+        },
+    ],
+    [
+        "logs-min",
+        {
+            before: beforeLogsHeaderReload,
+            after: afterLogsHeaderReload,
+            label: "app-logs-header-min",
+            width: 1080,
+        },
+    ],
+    [
+        "logs-min-ru",
+        {
+            before: beforeLogsHeaderRuReload,
+            after: afterLogsHeaderReload,
+            label: "app-logs-header-min-ru",
+            width: 1080,
+        },
+    ],
+    [
+        "logs-680",
+        {
+            before: beforeLogsHeaderReload,
+            after: afterLogsHeaderReload,
+            label: "app-logs-header-680",
+            width: 680,
+        },
+    ],
+    [
+        "logs-680-ru",
+        {
+            before: beforeLogsHeaderRuReload,
+            after: afterLogsHeaderReload,
+            label: "app-logs-header-680-ru",
+            width: 680,
+        },
     ],
     [
         "logs-ru",
@@ -199,6 +246,7 @@ const profiles = new Map([
 const profile = profiles.get(process.argv[3] ?? "appearance");
 process.env.LOOPZ_WEBKIT_VISIBILITY_TEST =
     profile?.label === "window-visibility" ? "1" : "0";
+process.env.LOOPZ_WEBKIT_WIDTH = String(profile?.width ?? "");
 assert(profile, "Unknown WebKit validation profile");
 assert([undefined, "sanitized"].includes(process.argv[4]));
 await mkdir(output, { recursive: true });
