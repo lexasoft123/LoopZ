@@ -6,20 +6,33 @@
 #include <filesystem>
 #include <functional>
 #include <vector>
+#include <stdexcept>
 
 namespace loopz::macos {
 struct SessionCommandResult {
     int exitCode;
     std::string output;
+    std::string launchMechanism{"posix-spawn-inherited"};
 };
 enum class SessionCommandOutput { Combined, StandardOutput };
+enum class SessionCommandResponsibility { Inherit, Disclaim };
+enum class SessionCommandFailure { Cancelled, TimedOut, InvalidResponse, LaunchFailed };
+class SessionCommandError : public std::runtime_error {
+  public:
+    SessionCommandFailure failure;
+    bool launched;
+    SessionCommandError(SessionCommandFailure value, const char* message, bool didLaunch = false)
+        : std::runtime_error(message), failure(value), launched(didLaunch) {}
+};
 // Cancellation terminates only this invocation's unreaped child. Normal
 // session commands retain their five-second limit; explicit consent may wait.
-SessionCommandResult sessionCommand(const std::vector<std::string>& arguments,
-                                    std::chrono::milliseconds timeout = std::chrono::seconds(5),
-                                    const std::atomic<bool>* running = nullptr,
-                                    SessionCommandOutput output = SessionCommandOutput::Combined,
-                                    size_t maximumOutputBytes = 65536);
+SessionCommandResult
+sessionCommand(const std::vector<std::string>& arguments,
+               std::chrono::milliseconds timeout = std::chrono::seconds(5),
+               const std::atomic<bool>* running = nullptr,
+               SessionCommandOutput output = SessionCommandOutput::Combined,
+               size_t maximumOutputBytes = 65536,
+               SessionCommandResponsibility responsibility = SessionCommandResponsibility::Inherit);
 struct SessionPaths {
     std::filesystem::path engine, document, directory;
     std::string label, service;

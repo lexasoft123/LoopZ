@@ -69,8 +69,11 @@ if(LOOPZ_BUILD_MACOS_BACKEND)
   add_executable(loopz-microphone-setup-tests microphone_setup_tests.mm)
   loopz_macos_objc(loopz-microphone-setup-tests)
   loopz_test_target(loopz-microphone-setup-tests)
-  target_link_libraries(loopz-microphone-setup-tests PRIVATE loopz_desktop_permissions Threads::Threads)
+  target_link_libraries(loopz-microphone-setup-tests PRIVATE loopz_desktop_permissions loopz_capture Threads::Threads)
   add_test(NAME loopz-microphone-setup COMMAND loopz-microphone-setup-tests)
+  add_test(NAME loopz-consent-commands COMMAND "${Python3_EXECUTABLE}"
+    "${PROJECT_SOURCE_DIR}/tests/platform/macos/consent_commands_tests.py"
+    "$<TARGET_FILE:loopz-engine>")
   set_tests_properties(loopz-microphone-setup PROPERTIES TIMEOUT 15)
   add_executable(loopz-session-fixture session_fixture.cpp)
   loopz_test_target(loopz-session-fixture)

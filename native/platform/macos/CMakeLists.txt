@@ -37,7 +37,7 @@ target_link_libraries(loopz_device_inventory PUBLIC loopz_macos_headers SingZ::z
   "-framework Foundation" "-framework CoreAudio")
 
 add_library(loopz_capture STATIC capture.mm capture_layout.mm application_routes.mm
-  application_ownership.mm permissions.mm)
+  application_ownership.mm permissions.mm application_capture_permission.mm)
 loopz_macos_objc(loopz_capture)
 target_link_libraries(loopz_capture PUBLIC LoopZ::Core loopz_macos_headers SingZ::zcore_device
   "-framework Foundation" "-framework AppKit" "-framework AVFoundation" "-framework CoreAudio" "-framework AudioToolbox")

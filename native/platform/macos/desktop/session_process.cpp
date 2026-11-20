@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cerrno>
 #include <fcntl.h>
+#include <dlfcn.h>
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
@@ -16,7 +17,8 @@ namespace loopz::macos {
 SessionCommandResult sessionCommand(const std::vector<std::string>& arguments,
                                     std::chrono::milliseconds timeout,
                                     const std::atomic<bool>* running,
-                                    SessionCommandOutput outputMode, size_t maximumOutputBytes) {
+                                    SessionCommandOutput outputMode, size_t maximumOutputBytes,
+                                    SessionCommandResponsibility responsibility) {
     if (arguments.empty() || arguments[0].empty())
         throw std::invalid_argument("Missing session command");
     if (!maximumOutputBytes || maximumOutputBytes > 32 * 1024 * 1024)
@@ -24,7 +26,7 @@ SessionCommandResult sessionCommand(const std::vector<std::string>& arguments,
     if (timeout <= std::chrono::milliseconds::zero() || timeout > std::chrono::seconds(70))
         throw std::invalid_argument("The command timeout must be positive and at most 70 seconds.");
     if (running && !running->load())
-        throw std::runtime_error("The request was canceled.");
+        throw SessionCommandError(SessionCommandFailure::Cancelled, "The request was canceled.");
     int pipes[2];
     if (pipe(pipes))
         throw std::runtime_error("The engine launcher could not create a response pipe.");
@@ -66,16 +68,34 @@ SessionCommandResult sessionCommand(const std::vector<std::string>& arguments,
     for (const auto& item : arguments)
         argv.push_back(const_cast<char*>(item.c_str()));
     argv.push_back(nullptr);
+    posix_spawnattr_t attributes;
+    int prepared = posix_spawnattr_init(&attributes);
+    const bool initialized = !prepared;
+    if (!prepared && responsibility == SessionCommandResponsibility::Disclaim) {
+        // Private Darwin SPI, resolved at runtime. Never silently fall back to
+        // inherited editor/helper responsibility for an explicit consent request.
+        using Disclaim = int (*)(posix_spawnattr_t*, bool);
+        const auto disclaim = reinterpret_cast<Disclaim>(
+            dlsym(RTLD_DEFAULT, "responsibility_spawnattrs_setdisclaim"));
+        prepared = disclaim ? disclaim(&attributes, true) : ENOTSUP;
+    }
     pid_t child = 0;
-    const auto launched =
-        posix_spawn(&child, arguments[0].c_str(), &actions, nullptr, argv.data(), environ);
+    const auto launched = prepared ? prepared
+                                   : posix_spawn(&child, arguments[0].c_str(), &actions,
+                                                 &attributes, argv.data(), environ);
+    if (initialized)
+        posix_spawnattr_destroy(&attributes);
     posix_spawn_file_actions_destroy(&actions);
     close(pipes[1]);
     if (launched) {
         close(pipes[0]);
-        throw std::runtime_error("The engine launcher could not start its command.");
+        throw SessionCommandError(
+            SessionCommandFailure::LaunchFailed,
+            "The engine launcher could not start its command with the requested responsibility.");
     }
     SessionCommandResult result{-1, {}};
+    if (responsibility == SessionCommandResponsibility::Disclaim)
+        result.launchMechanism = "posix-spawn-disclaimed";
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     int status = 0;
     bool finished = false, invalid = false, lostChild = false;
@@ -123,9 +143,12 @@ SessionCommandResult sessionCommand(const std::vector<std::string>& arguments,
     }
     close(pipes[0]);
     if (running && !running->load())
-        throw std::runtime_error("The request was canceled.");
+        throw SessionCommandError(SessionCommandFailure::Cancelled, "The request was canceled.",
+                                  true);
     if (!finished || invalid)
-        throw std::runtime_error("The engine launcher response timed out or exceeded its limit.");
+        throw SessionCommandError(
+            invalid ? SessionCommandFailure::InvalidResponse : SessionCommandFailure::TimedOut,
+            "The engine launcher response timed out or exceeded its limit.", true);
     if (WIFEXITED(status))
         result.exitCode = WEXITSTATUS(status);
     return result;

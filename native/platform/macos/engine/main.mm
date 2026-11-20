@@ -90,6 +90,56 @@ void requestCheckpoint(int) {
 } // namespace
 int main(int argc, char** argv) {
     @autoreleasepool {
+        const auto consent = loopz::macos::consentCommand(argc, argv);
+        if (consent == loopz::macos::ConsentCommand::Invalid) {
+            std::fputs("Consent commands require exactly one mode and no other arguments.\n",
+                       stderr);
+            return 2;
+        }
+        if (consent == loopz::macos::ConsentCommand::TestSource)
+            return loopz::macos::applicationCaptureTestSource();
+        if (consent == loopz::macos::ConsentCommand::ApplicationCapture) {
+            try {
+                const auto result = loopz::macos::verifyApplicationCapture();
+                const auto status = loopz::macos::applicationCapturePermission(result.evidence);
+                NSDictionary* object = @{
+                    @"version" : @1,
+                    @"applicationCapture" : @(loopz::macos::permissionName(status)),
+                    @"tapStarted" : @(result.evidence.tapStarted),
+                    @"sourceStarted" : @(result.evidence.sourceStarted),
+                    @"knownSignal" : @(result.evidence.knownSignal),
+                    @"denied" : @(result.evidence.denied),
+                    @"detail" : @(result.detail.c_str())
+                };
+                NSData* data = [NSJSONSerialization dataWithJSONObject:object
+                                                               options:NSJSONWritingSortedKeys
+                                                                 error:nil];
+                if (!data)
+                    return 1;
+                std::fwrite(data.bytes, 1, data.length, stdout);
+                std::putchar('\n');
+                return status == loopz::macos::ApplicationCapturePermission::Authorized ? 0 : 1;
+            } catch (const std::exception&) {
+                std::puts("{\"version\":1,\"applicationCapture\":\"unverified\",\"tapStarted\":"
+                          "false,\"sourceStarted\":false,\"knownSignal\":false,\"denied\":false,"
+                          "\"detail\":\"probe-failed\"}");
+                return 1;
+            }
+        }
+        if (consent == loopz::macos::ConsentCommand::Status ||
+            consent == loopz::macos::ConsentCommand::Microphone) {
+            const bool request = consent == loopz::macos::ConsentCommand::Microphone;
+            const auto result =
+                request ? loopz::macos::requestMicrophonePermission(std::chrono::seconds(60))
+                        : loopz::macos::PermissionRequest{loopz::macos::microphonePermission(),
+                                                          false, true};
+            std::printf("{\"microphone\":\"%s\",\"requested\":%s,\"requestCompleted\":%s}\n",
+                        loopz::macos::permissionName(result.status),
+                        result.requested ? "true" : "false",
+                        result.requested && result.completed ? "true" : "false");
+            return request && result.status != loopz::macos::MicrophonePermission::Authorized ? 1
+                                                                                              : 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--runtime-capabilities") {
             std::fputs("{\"version\":1,\"backgroundSession\":1,\"routingDocument\":true,"
                        "\"editorService\":true,\"hardwareBufferPersistence\":1,"
@@ -122,8 +172,7 @@ int main(int argc, char** argv) {
         for (int i = 1; i < argc; ++i) {
             std::string key = argv[i];
             if (key == "--list" || key == "--bridge-status" || key == "--tone" ||
-                key == "--mute-app" || key == "--no-pass-through" || key == "--app-mixdown" ||
-                key == "--permission-status" || key == "--request-microphone")
+                key == "--mute-app" || key == "--no-pass-through" || key == "--app-mixdown")
                 options[key] = "1";
             else if (i + 1 < argc && key.starts_with("--"))
                 options[key] = argv[++i];
@@ -131,25 +180,6 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "Invalid argument: %s\n", key.c_str());
                 return 2;
             }
-        }
-        if (options.contains("--permission-status") || options.contains("--request-microphone")) {
-            if (options.contains("--permission-status") &&
-                options.contains("--request-microphone")) {
-                std::fprintf(stderr,
-                             "Choose permission status or an explicit permission request\n");
-                return 2;
-            }
-            const bool request = options.contains("--request-microphone");
-            const auto result =
-                request ? loopz::macos::requestMicrophonePermission(std::chrono::seconds(60))
-                        : loopz::macos::PermissionRequest{loopz::macos::microphonePermission(),
-                                                          false, true};
-            std::printf("{\"microphone\":\"%s\",\"requested\":%s,\"requestCompleted\":%s}\n",
-                        loopz::macos::permissionName(result.status),
-                        result.requested ? "true" : "false",
-                        result.requested && result.completed ? "true" : "false");
-            return request && result.status != loopz::macos::MicrophonePermission::Authorized ? 1
-                                                                                              : 0;
         }
         if (options.contains("--bridge-status")) {
             std::string message;

@@ -1,6 +1,7 @@
 #include "../../native/platform/macos/include/loopz/macos/identities.hpp"
 #import <Foundation/Foundation.h>
 #include <loopz/macos/editor_service.hpp>
+#include <loopz/macos/permissions.hpp>
 #include <loopz/macos/engine_runtime.hpp>
 #include <loopz/macos/capture.hpp>
 #include "../platform/macos/test_code_identity.hpp"
@@ -479,6 +480,21 @@ void idleSnapshotAndImmediateEnable(const std::string& requirement,
         return client.snapshot();
     }));
     assert(![before[@"runtime"][@"rendering"] boolValue]);
+    assert([before[@"runtime"][@"permissions"][@"applicationCapture"] isEqual:@"unverified"]);
+    recordApplicationCaptureProof({true, true, true, false});
+    assert([parsed(operations.snapshot())[@"runtime"][@"permissions"][@"applicationCapture"]
+        isEqual:@"authorized"]);
+    // A cached idle snapshot must not retain an expired authorization.
+    std::this_thread::sleep_for(std::chrono::milliseconds(5100));
+    assert([parsed(operations.snapshot())[@"runtime"][@"permissions"][@"applicationCapture"]
+        isEqual:@"unverified"]);
+    recordApplicationCaptureProof({true, true, true, true});
+    assert([parsed(operations.snapshot())[@"runtime"][@"permissions"][@"applicationCapture"]
+        isEqual:@"denied"]);
+    recordApplicationCaptureProof({});
+    assert([parsed(operations.snapshot())[@"runtime"][@"permissions"][@"applicationCapture"]
+        isEqual:@"unverified"]);
+
     const auto rename = request(
         before, @[ @{@"type" : @"renameDevice", @"device" : @"mix", @"name" : @"Idle renamed"} ]);
     perform(*service, &runtime, [&] {

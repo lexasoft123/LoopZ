@@ -374,3 +374,38 @@ therefore collide; stored uid and exact-home validation rejects the second
 account rather than modifying the first account's data. This is a denial of
 account finish, not cross-account data access. A future format should key these
 paths by a stable uid plus home identity and explicitly migrate old metadata.
+
+## WP5 review limits before gate enablement
+
+The production defaults remain unchanged by this review follow-up, and the
+migration gate stays off. The explicit application-capture probe still opens
+the system's default output device in its source process; that device may be a
+LoopZ virtual device feeding a routed mix. If `CATapMuted` fails to suppress a
+denied stream or an interval before its reader starts, the -80 dBFS test tone
+can enter the routed mix for up to approximately two seconds. Muted-tap startup
+ordering and a low amplitude are not proof of silence. Decision section 7.6's
+fallback remains a destination demonstrably reaching no hardware. The current
+seam does not supply such a destination: an existing virtual device can itself
+be monitored to hardware, and choosing it by transport type does not prove
+isolation. No unqualified destination substitution is introduced here.
+
+The probe reports `denied` only for `kAudioDevicePermissionsError`. A denied tap
+that returns silence, a generic error or no known signal reports `unverified`;
+that state must never be displayed or handled as a definitive denial. The source
+waits up to five seconds for its start handshake, so a blocking first consent
+prompt lasting longer than five seconds can make the first **Ask now** return
+`unverified`, even when the user eventually grants consent. WP6 must offer
+**Retry** after `unverified` and keep it distinct from `denied`. Retry after a
+grant can then verify the known signal. Neither state may bypass the helper's
+non-waived live-session consent check.
+
+T3/T4 must record actual prompt attribution, responsible PID, executable hash
+and macOS version; ordinary microphone setup also launches disclaimed outside
+the migration gate and needs the same acceptance. T4 must measure absence of the
+tone at both hardware output and the LoopZ virtual device for granted, denied,
+first-prompt-pending and Engine-SIGKILL cases. Record the denied result together
+with its raw tap error code, process-object visibility before playback, first
+click behavior while a prompt is pending, and whether
+`applicationCaptureRestored` detects a revoked grant. JSON status or connected
+sources alone cannot supply this hardware evidence. The detailed unperformed
+procedure is kept in the WP5 artifacts, not presented as release qualification.

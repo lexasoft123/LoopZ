@@ -226,7 +226,10 @@ std::string runtimeSnapshot(EngineRuntime& runtime) {
         @"devices" : devices,
         @"sources" : sources,
         @"monitors" : monitors,
-        @"permissions" : @{@"microphone" : @(permissionName(microphonePermission()))}
+        @"permissions" : @{
+            @"microphone" : @(permissionName(microphonePermission())),
+            @"applicationCapture" : @(permissionName(liveApplicationCapturePermission()))
+        }
     };
     const auto hardware = runtime.hardwareSnapshot();
     result[@"hardware"] = [NSJSONSerialization
@@ -246,15 +249,22 @@ EditorOperations runtimeEditorOperations(EngineRuntime& runtime) {
     struct IdleSnapshot {
         std::optional<uint64_t> token;
         std::string bytes;
+        MicrophonePermission microphone{MicrophonePermission::Unknown};
+        ApplicationCapturePermission application{ApplicationCapturePermission::Unverified};
     };
     const auto cache = std::make_shared<IdleSnapshot>();
     return {[&runtime, cache] {
                 @autoreleasepool {
                     const auto token = runtime.idleStatusToken();
-                    if (token && token == cache->token)
+                    const auto microphone = microphonePermission();
+                    const auto application = liveApplicationCapturePermission();
+                    if (token && token == cache->token && microphone == cache->microphone &&
+                        application == cache->application)
                         return cache->bytes;
                     auto bytes = runtimeSnapshot(runtime);
                     cache->token = token;
+                    cache->microphone = microphone;
+                    cache->application = application;
                     if (token)
                         cache->bytes = bytes;
                     else
