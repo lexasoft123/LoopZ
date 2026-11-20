@@ -238,6 +238,25 @@ if(LOOPZ_BUILD_MACOS_BACKEND)
   target_link_libraries(loopz-identity-editor-tests PRIVATE "-framework Foundation" "-framework ServiceManagement")
   add_test(NAME loopz-identity-editor COMMAND loopz-identity-editor-tests)
   set_tests_properties(loopz-identity-editor PROPERTIES TIMEOUT 20)
+  if(LOOPZ_NODE_EXECUTABLE)
+    # The interface's reachability tests drive this very fixture. With
+    # LOOPZ_REQUIRE_BRIDGE_FIXTURE=1 a missing fixture fails instead of skipping,
+    # so macOS CI (ctest) enforces them; Linux npm test skips them.
+    # ctest builds the fixture itself (a nested build step) before the Node tests,
+    # so the test is valid after a partial build and fails with a clear Node
+    # message, not a skip, if the build step cannot produce it.
+    add_test(NAME loopz-migration-ui-bridge-build
+      COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}" --target loopz-identity-editor-tests)
+    set_tests_properties(loopz-migration-ui-bridge-build PROPERTIES
+      FIXTURES_SETUP loopz-identity-editor-fixture TIMEOUT 900)
+    add_test(NAME loopz-migration-ui-bridge
+      COMMAND "${CMAKE_COMMAND}" -E env LOOPZ_REQUIRE_BRIDGE_FIXTURE=1
+        "LOOPZ_IDENTITY_EDITOR_TESTS=$<TARGET_FILE:loopz-identity-editor-tests>"
+        "${LOOPZ_NODE_EXECUTABLE}" --test "${PROJECT_SOURCE_DIR}/interface/tests/migration-bridge.test.mjs"
+      WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/interface")
+    set_tests_properties(loopz-migration-ui-bridge PROPERTIES
+      FIXTURES_REQUIRED loopz-identity-editor-fixture TIMEOUT 180)
+  endif()
 endif()
 
 if(LOOPZ_BUILD_MACOS_BACKEND)

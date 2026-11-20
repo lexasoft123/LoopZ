@@ -1,0 +1,1144 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { build } from "esbuild";
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import copy from "../src/locales/copy.json" with { type: "json" };
+import {
+    loginUnknown,
+    blocksMaintenance,
+    consentRows,
+    loginRowState,
+    migrationView,
+    unreachableCodes,
+} from "../src/migration.js";
+
+// Decision record section 11, written out independently of the implementation.
+// Each entry is the exact English string (one full sentence per kind, because
+// Russian and Chinese cannot interpolate "{the microphone / app audio}").
+const section11 = [
+    "Finish updating LoopZ. Your audio keeps playing with the previous version until you do.",
+    "LoopZ has a new app identity. Updating replaces its background audio components.",
+    "macOS will ask again for microphone and app audio access. Your earlier choices cannot be carried over.",
+    "macOS may ask you to allow LoopZ in Login Items.",
+    "Start LoopZ at login.",
+    "We could not read your previous setting.",
+    "Select your LoopZ devices again in apps such as Zoom or OBS after the update.",
+    "Other accounts on this Mac need to open LoopZ once to finish the update. LoopZ will not start at login for them until then.",
+    "Sign out of {names} or quit LoopZ there, then try again.",
+    "Allow LoopZ Engine to use the microphone to continue.",
+    "Allow LoopZ Engine to use app audio to continue.",
+    "Update anyway. Microphone sources stay silent until you allow LoopZ Engine in Privacy settings.",
+    "Update anyway. App audio sources stay silent until you allow LoopZ Engine in Privacy settings.",
+    "Reload audio to finish. Sound from all apps pauses briefly.",
+    "Allow LoopZ in Login Items to start it at login.",
+    "Continue without start at login",
+    "macOS could not add LoopZ to Login Items. You can turn it on later in Settings.",
+    "Finish the update for this account.",
+    "An update was interrupted. Recover to continue.",
+    "The update did not finish. LoopZ restored the previous version. Nothing was lost.",
+    "LoopZ Engine was not allowed to use the microphone, so LoopZ restored the previous version.",
+    "LoopZ Engine was not allowed to use app audio, so LoopZ restored the previous version.",
+    "The previous LoopZ Engine is missing, so there is no earlier version to return to. Your mixes are kept.",
+    "The previous audio components changed. Reinstall LoopZ before finishing setup.",
+    "An earlier update is unfinished and could not be recovered here.",
+    "LoopZ could not verify the installed audio components. Remove them and install again.",
+    "An old LoopZ background item is still registered. LoopZ will retry.",
+    "Some settings could not be restored. Open LoopZ again to retry.",
+    "LoopZ kept a copy of a mix you changed during the update: {path}.",
+    "LoopZ is up to date.",
+    // Buttons the brief names.
+    "Open Login Items settings",
+    "Reload audio to finish",
+    "Show logs",
+];
+// Strings this package adds beyond the table (headings, buttons, step labels).
+const extras = [
+    "Finish updating LoopZ",
+    "Microphone",
+    "App audio",
+    "Allowed",
+    "Update anyway chosen",
+    "Turned off in Privacy settings",
+    "LoopZ could not check this. Try again.",
+    "Not asked yet",
+    "Allow the setup helper",
+    "Prepare this account",
+    "Set up start at login",
+    "Check access",
+    "Replace audio components",
+    "Remove old items",
+    "Restore previous version",
+    "Not started",
+    "In progress",
+    "Waiting for you",
+    "Blocked",
+    "Needs approval",
+    "Skipped",
+    "Needs attention",
+    "Update steps",
+    "another account",
+    "{names} and another account",
+    "LoopZ could not find the record of the interrupted update. Quit LoopZ and open it again to continue.",
+    "Continue",
+    "Update LoopZ",
+    "Ask now",
+    "Retry",
+    "Recover",
+    "Try again",
+    "Open Privacy settings",
+    "Allow the LoopZ setup helper in System Settings, then continue.",
+    "LoopZ could not finish the update. Show logs for details.",
+    "An unreadable update record was set aside. You can start the update again.",
+    "The update was applied, but LoopZ has not confirmed it yet. Continue to check again.",
+];
+
+const temporary = await mkdtemp(join(tmpdir(), "loopz-migration-"));
+try {
+    const output = join(temporary, "render.mjs");
+    await build({
+        stdin: {
+            contents: `import React from 'react'; import {renderToStaticMarkup} from 'react-dom/server';
+import {MigrationPanel, MigrationBanners} from './src/Migration.jsx';
+import {AudioSetup} from './src/AudioSetup.jsx';
+import {setLanguage} from './src/i18n.js';
+export function render(state, language = 'en') {
+    setLanguage(language);
+    const calls = [];
+    const transport = request => { calls.push(request); return Promise.resolve({ok: true}); };
+    const html = renderToStaticMarkup(React.createElement(React.Fragment, null,
+        React.createElement(MigrationPanel, {state, transport, refresh() {}, onShowLogs() {}}),
+        React.createElement(MigrationBanners, {state, transport, refresh() {}, onShowLogs() {}})));
+    return {html, calls};
+}
+export function renderSetup(state) {
+    setLanguage('en');
+    return renderToStaticMarkup(React.createElement(AudioSetup, {state}));
+}`,
+            resolveDir: new URL("..", import.meta.url).pathname,
+            loader: "jsx",
+        },
+        bundle: true,
+        platform: "node",
+        format: "esm",
+        outfile: output,
+        banner: {
+            js: "import {createRequire} from 'node:module'; const require = createRequire(import.meta.url);",
+        },
+    });
+    const { render, renderSetup } = await import(pathToFileURL(output));
+
+    const steps = (status = "pending") =>
+        [
+            "setup-helper",
+            "pending-account",
+            "target-login",
+            "consent",
+            "helper-migration",
+            "retire-legacy",
+            "rollback",
+        ].map((id) => ({ id, status }));
+    const snapshot = (code, extra = {}, result) => ({
+        version: 1,
+        state: code,
+        busy: false,
+        loginChoice: "on",
+        legacyLoginKnown: false,
+        requiredConsent: [],
+        consent: {},
+        consentWaived: {},
+        steps: steps(),
+        ...(result ? { result } : {}),
+        ...extra,
+    });
+    const state = (migration, probe) => ({
+        connected: false,
+        installation: {
+            checked: true,
+            maintenanceAvailable: true,
+            components: Object.fromEntries(
+                ["engine", "driver", "service"].map((key) => [
+                    key,
+                    { state: "installed", detail: "" },
+                ]),
+            ),
+            ...(probe ? { identityMigrationState: probe } : {}),
+        },
+        background: {},
+        identityMigration: migration,
+    });
+    const screen = (migration, probe) =>
+        migrationView(state(migration, probe))?.id ?? null;
+
+    test("every section 11 string has copy in en, ru and zh, and none is orphaned", async () => {
+        for (const key of [...section11, ...extras]) {
+            const entry = copy[key];
+            assert(entry, `missing copy: ${key}`);
+            assert.equal(entry.length, 2, key);
+            for (const [index, name] of ["ru", "zh"].entries()) {
+                assert(
+                    typeof entry[index] === "string" && entry[index].trim(),
+                    `${name} translation: ${key}`,
+                );
+                assert.notEqual(
+                    entry[index],
+                    key,
+                    `${name} untranslated: ${key}`,
+                );
+                for (const variable of key.match(/\{\w+\}/g) ?? [])
+                    assert(
+                        entry[index].includes(variable),
+                        `${name} keeps ${variable}: ${key}`,
+                    );
+            }
+        }
+        // Each key is referenced by the interface (no orphan keys).
+        const files = (
+            await readdir(new URL("../src", import.meta.url))
+        ).filter((name) => /\.(jsx?)$/.test(name));
+        let source = "";
+        for (const file of files)
+            source += await readFile(
+                new URL(`../src/${file}`, import.meta.url),
+                "utf8",
+            );
+        for (const key of [...section11, ...extras]) {
+            if (key === "Show logs") continue;
+            assert(
+                source.includes(JSON.stringify(key).slice(1, -1)),
+                `orphan key: ${key}`,
+            );
+        }
+    });
+    test("the two removed codes have no user copy and no UI mapping", async () => {
+        assert.deepEqual(unreachableCodes, [
+            "btm-migration-preflight-required",
+            "repair-payload-unavailable",
+        ]);
+        const files = (
+            await readdir(new URL("../src", import.meta.url))
+        ).filter(
+            (name) => /\.(jsx?|json)$/.test(name) || name.endsWith(".json"),
+        );
+        for (const file of [...files, "locales/copy.json"]) {
+            if (file === "locales") continue;
+            let text;
+            try {
+                text = await readFile(
+                    new URL(`../src/${file}`, import.meta.url),
+                    "utf8",
+                );
+            } catch {
+                continue;
+            }
+            for (const code of unreachableCodes)
+                if (file !== "migration.js")
+                    assert(!text.includes(code), `${file} mentions ${code}`);
+        }
+        // In every gate-on state they render the generic failure, never their name
+        // and never a Repair or Update action.
+        for (const code of unreachableCodes) {
+            const { html } = render(
+                state(snapshot(code, {}, { ok: false, code })),
+            );
+            assert(!html.includes(code));
+            assert(
+                html.includes(
+                    "LoopZ could not finish the update. Show logs for details.",
+                ),
+            );
+            assert(!/Repair|Update audio components/.test(html));
+        }
+    });
+    test("gate-off leaves the interface alone", () => {
+        assert.equal(migrationView(state(null)), null);
+        assert.equal(
+            migrationView(state(null, "consent-reprompt-expected")),
+            null,
+        );
+        assert.equal(
+            blocksMaintenance(state(null, "identity-migration-required")),
+            false,
+        );
+        const { html } = render(state(null, "identity-migration-required"));
+        assert.equal(html, "");
+        // Existing audio maintenance is untouched.
+        assert(renderSetup(state(null)).includes("Repair audio"));
+    });
+    test("which screen shows is decided by state, discriminating overloaded codes", () => {
+        assert.equal(
+            screen(snapshot("idle"), "identity-migration-required"),
+            "sheet",
+        );
+        // WP4b still reports the legacy install as consent-reprompt-expected.
+        assert.equal(
+            screen(snapshot("idle"), "consent-reprompt-expected"),
+            "sheet",
+        );
+        assert.equal(
+            screen(snapshot("idle"), "account-finish-required"),
+            "sheet",
+        );
+        assert.equal(
+            screen(snapshot("idle"), "identity-recovery-required"),
+            "recovery",
+        );
+        assert.equal(screen(snapshot("idle")), null);
+        assert.equal(screen(snapshot("awaiting-choices")), "sheet-prepared");
+        assert.equal(screen(snapshot("migrating")), "busy");
+        assert.equal(
+            screen(
+                snapshot("complete", {}, { ok: true, identityMigrated: true }),
+            ),
+            "success",
+        );
+        const code = "consent-reprompt-expected";
+        assert.equal(
+            screen(snapshot(code, {}, { ok: true, identityMigrated: true })),
+            "success",
+        );
+        assert.equal(
+            screen(snapshot(code, {}, { ok: false })),
+            "consent-rolled-back",
+        );
+        assert.equal(
+            screen(
+                snapshot(
+                    code,
+                    {},
+                    {
+                        ok: false,
+                        consentWaiverRequired: true,
+                        requiredConsentWaivers: ["microphone"],
+                    },
+                ),
+            ),
+            "sheet-prepared",
+        );
+        assert.equal(
+            screen(
+                snapshot(
+                    "other-account-active",
+                    {},
+                    { otherAccountsLegacyActive: ["ana"] },
+                ),
+            ),
+            "other-account-active",
+        );
+        assert.equal(
+            screen(
+                snapshot(
+                    "login-item-approval-required",
+                    {},
+                    { accountCommitted: true },
+                ),
+            ),
+            "login-approval",
+        );
+        assert.equal(
+            screen(snapshot("login-item-unavailable")),
+            "login-unavailable",
+        );
+        assert.equal(
+            screen(snapshot("account-finish-required")),
+            "account-finish",
+        );
+        assert.equal(screen(snapshot("recovery-required")), "recovery");
+        assert.equal(
+            screen(snapshot("identity-recovered", {}, { ok: false })),
+            "recovered",
+        );
+        assert.equal(
+            screen(
+                snapshot(
+                    "identity-recovered",
+                    {},
+                    { activationRequired: true },
+                ),
+            ),
+            "activation-required",
+        );
+        assert.equal(
+            screen(
+                snapshot(
+                    "activation-required",
+                    {},
+                    { activationRequired: true },
+                ),
+            ),
+            "activation-required",
+        );
+        assert.equal(
+            screen(snapshot("committed-pending-proof")),
+            "committed-pending-proof",
+        );
+        assert.equal(
+            screen(
+                snapshot(
+                    "retirement-pending",
+                    {},
+                    { ok: true, code: "legacy-helper-retirement-pending" },
+                ),
+            ),
+            "retirement-pending",
+        );
+        for (const code of [
+            "legacy-reload-state-changed",
+            "engine-location-recovery-required",
+            "legacy-component-untrusted",
+            "account-settings-conflict",
+            "account-rollback-pending",
+        ])
+            assert.equal(screen(snapshot(code)), "final-notice", code);
+        assert.equal(screen(snapshot("something-new")), "failed");
+        assert.equal(screen(snapshot("approval-required")), "sheet");
+    });
+    test("unverified, timed out and denied are different outcomes", () => {
+        const rows = (status) =>
+            consentRows(
+                snapshot("awaiting-choices", {
+                    requiredConsent: ["microphone"],
+                    consent: { microphone: status },
+                }),
+                {},
+            );
+        assert.equal(rows("unverified")[0].group, "unverified");
+        assert.equal(rows("timed-out")[0].group, "unverified");
+        assert.equal(rows("denied")[0].group, "denied");
+        assert.equal(rows("restricted")[0].group, "denied");
+        assert.equal(rows("authorized")[0].group, "allowed");
+        assert.equal(rows(undefined)[0].group, "pending");
+        const page = (status) =>
+            render(
+                state(
+                    snapshot("awaiting-choices", {
+                        requiredConsent: ["microphone"],
+                        consent: { microphone: status },
+                    }),
+                ),
+            ).html;
+        const unverified = page("unverified");
+        assert(unverified.includes("LoopZ could not check this. Try again."));
+        assert(unverified.includes(">Retry<"));
+        assert(!unverified.includes("Turned off in Privacy settings"));
+        assert(!unverified.includes("Open Privacy settings"));
+        const denied = page("denied");
+        assert(denied.includes("Turned off in Privacy settings"));
+        assert(denied.includes("Open Privacy settings"));
+        assert(!denied.includes("could not check"));
+    });
+    test("waivers are per kind and ask now clears a waiver's display", () => {
+        const html = render(
+            state(
+                snapshot("awaiting-choices", {
+                    requiredConsent: ["microphone", "application-capture"],
+                    consent: { microphone: "denied" },
+                    consentWaived: { "application-capture": true },
+                }),
+            ),
+        ).html;
+        assert(html.includes("Update anyway. Microphone sources stay silent"));
+        assert(!html.includes("Update anyway. App audio sources stay silent"));
+        assert(html.includes("Update anyway chosen"));
+        assert.equal((html.match(/Ask now/g) || []).length, 2);
+    });
+    test("the sheet shows its warnings, the login switch and the device warning only on target", () => {
+        const page = (extra = {}, probe = "identity-migration-required") =>
+            render(state(snapshot("idle", extra), probe)).html;
+        const html = page();
+        for (const text of [
+            "Finish updating LoopZ. Your audio keeps playing",
+            "LoopZ has a new app identity.",
+            "macOS will ask again for microphone and app audio access.",
+            "macOS may ask you to allow LoopZ in Login Items.",
+            "Start LoopZ at login.",
+        ])
+            assert(html.includes(text), text);
+        assert(
+            !html.includes("Select your LoopZ devices again"),
+            "default KEEP has no device warning",
+        );
+        assert(
+            !html.includes("We could not read your previous setting"),
+            "unknown is only known after prepare",
+        );
+        assert(
+            page({ deviceUidGeneration: "target" }).includes(
+                "Select your LoopZ devices again",
+            ),
+        );
+        assert(
+            !page({ deviceUidGeneration: "legacy" }).includes(
+                "Select your LoopZ devices again",
+            ),
+        );
+        const prepared = render(
+            state(
+                snapshot("awaiting-choices", {
+                    legacyLoginKnown: false,
+                    legacyLoginObserved: "not-registered",
+                    loginChoice: "off",
+                }),
+            ),
+        ).html;
+        assert(prepared.includes("We could not read your previous setting."));
+        assert(prepared.includes('aria-checked="false"'));
+        assert(
+            render(
+                state(
+                    snapshot("awaiting-choices", {
+                        legacyLoginKnown: true,
+                        legacyLoginObserved: "enabled",
+                    }),
+                ),
+            ).html.includes('aria-checked="true"'),
+        );
+        assert(
+            !render(
+                state(
+                    snapshot("awaiting-choices", {
+                        legacyLoginKnown: true,
+                        legacyLoginObserved: "enabled",
+                    }),
+                ),
+            ).html.includes("We could not read"),
+        );
+        const dormant = render(
+            state(
+                snapshot(
+                    "awaiting-choices",
+                    {},
+                    { otherAccountsLegacyDormant: ["ben"] },
+                ),
+            ),
+        ).html;
+        assert(
+            dormant.includes(
+                "Other accounts on this Mac need to open LoopZ once",
+            ),
+        );
+    });
+    test("update stays disabled until every required kind is allowed or waived", () => {
+        const html = (extra) =>
+            render(
+                state(
+                    snapshot("awaiting-choices", {
+                        requiredConsent: ["microphone"],
+                        ...extra,
+                    }),
+                ),
+            ).html;
+        const disabled = (page) => {
+            const chunk = page
+                .split("<button")
+                .find((part) => part.includes("Update LoopZ"));
+            assert(chunk, "Update LoopZ button exists");
+            return chunk.split(">")[0].includes("disabled");
+        };
+        assert(disabled(html({})));
+        assert(disabled(html({ consent: { microphone: "unverified" } })));
+        assert(!disabled(html({ consent: { microphone: "authorized" } })));
+        assert(!disabled(html({ consentWaived: { microphone: true } })));
+    });
+    test("final-state screens carry their copy, names and one explicit action", () => {
+        const page = (code, result, extra = {}) =>
+            render(state(snapshot(code, extra, result))).html;
+        assert(
+            page("other-account-active", {
+                otherAccountsLegacyActive: ["ana", "ben"],
+            }).includes(
+                "Sign out of ana, ben or quit LoopZ there, then try again.",
+            ),
+        );
+        const waiver = page(
+            "consent-reprompt-expected",
+            {
+                ok: false,
+                consentWaiverRequired: true,
+                requiredConsentWaivers: ["microphone"],
+            },
+            { requiredConsent: ["microphone"] },
+        );
+        assert(
+            waiver.includes(
+                "Allow LoopZ Engine to use the microphone to continue.",
+            ),
+        );
+        assert(
+            waiver.includes("Update anyway. Microphone sources stay silent"),
+        );
+        const login = page("login-item-approval-required", {
+            accountCommitted: true,
+            ok: false,
+        });
+        for (const text of [
+            "Allow LoopZ in Login Items to start it at login.",
+            "Open Login Items settings",
+            "Continue without start at login",
+            ">Continue<",
+        ])
+            assert(login.includes(text), text);
+        assert(
+            page("account-finish-required", { ok: false }).includes(
+                "Finish the update for this account.",
+            ),
+        );
+        const recovery = page("recovery-required", { ok: false });
+        assert(
+            recovery.includes(
+                "An update was interrupted. Recover to continue.",
+            ),
+        );
+        assert(recovery.includes(">Recover<"));
+        assert(
+            page("identity-recovered", { ok: false }).includes(
+                "The update did not finish. LoopZ restored the previous version. Nothing was lost.",
+            ),
+        );
+        const reload = page("activation-required", {
+            activationRequired: true,
+        });
+        assert(
+            reload.includes(
+                "Reload audio to finish. Sound from all apps pauses briefly.",
+            ),
+        );
+        assert(reload.includes(">Reload audio to finish<"));
+        assert(
+            page(
+                "consent-reprompt-expected",
+                { ok: false },
+                { requiredConsent: ["application-capture"] },
+            ).includes(
+                "LoopZ Engine was not allowed to use app audio, so LoopZ restored the previous version.",
+            ),
+        );
+        assert(
+            page("complete", {
+                ok: true,
+                identityMigrated: true,
+                forwardOnly: true,
+                preservedUserEdits: ["/Users/a/mix.json.identity-edit-1"],
+            }).includes("there is no earlier version to return to"),
+        );
+        assert(
+            page("complete", {
+                ok: true,
+                identityMigrated: true,
+                preservedUserEdits: ["/p/x"],
+            }).includes(
+                "LoopZ kept a copy of a mix you changed during the update: /p/x.",
+            ),
+        );
+        assert(
+            page("complete", { ok: true, identityMigrated: true }).includes(
+                "LoopZ is up to date.",
+            ),
+        );
+        assert(
+            page("retirement-pending", {
+                ok: true,
+                code: "legacy-helper-retirement-pending",
+            }).includes(
+                "An old LoopZ background item is still registered. LoopZ will retry.",
+            ),
+        );
+        assert(
+            page("committed-pending-proof", {}).includes(
+                "LoopZ has not confirmed it yet",
+            ),
+        );
+        for (const [code, text] of [
+            [
+                "legacy-reload-state-changed",
+                "The previous audio components changed. Reinstall LoopZ before finishing setup.",
+            ],
+            [
+                "engine-location-recovery-required",
+                "An earlier update is unfinished and could not be recovered here.",
+            ],
+            [
+                "legacy-component-untrusted",
+                "LoopZ could not verify the installed audio components. Remove them and install again.",
+            ],
+            [
+                "account-settings-conflict",
+                "Some settings could not be restored. Open LoopZ again to retry.",
+            ],
+            [
+                "account-rollback-pending",
+                "Some settings could not be restored. Open LoopZ again to retry.",
+            ],
+        ])
+            assert(page(code, {}).includes(text), code);
+    });
+    test("codes and paths stay out of every screen but each has a Show logs link", () => {
+        const codes = [
+            "other-account-active",
+            "consent-reprompt-expected",
+            "login-item-approval-required",
+            "account-finish-required",
+            "identity-recovery-required",
+            "identity-recovered",
+            "activation-required",
+            "committed-pending-proof",
+            "legacy-reload-state-changed",
+            "engine-location-recovery-required",
+            "legacy-component-untrusted",
+            "legacy-helper-retirement-pending",
+            "identity-editor-failed",
+            "failed",
+        ];
+        for (const code of codes) {
+            const { html } = render(
+                state(
+                    snapshot(
+                        code,
+                        {
+                            notice: {
+                                code: "identity-account-pending-quarantined",
+                                path: "/Users/a/Library/x.invalid-1",
+                                detail: "boom",
+                            },
+                        },
+                        {
+                            ok: false,
+                            code,
+                            detail: "internal detail",
+                            path: "/Users/a/secret",
+                        },
+                    ),
+                ),
+            );
+            const visible = html.replace(/<[^>]*>/g, " ");
+            assert(!visible.includes(code) || code === "failed", code);
+            assert(
+                !visible.includes("internal detail") &&
+                    !visible.includes("/Users/a/secret") &&
+                    !visible.includes(".invalid-1") &&
+                    !visible.includes("boom"),
+                code,
+            );
+            assert(html.includes("Show logs"), `${code} offers logs`);
+        }
+    });
+    test("adversarial native strings in every rendered field never leak a path outside the preserved sentence", () => {
+        const adversarial = [
+            "/tmp",
+            "/etc/passwd",
+            "~/x",
+            "~",
+            "/",
+            "C:\\Users\\a",
+            "\\\\server\\share",
+            "../../etc",
+            "./secret",
+            "file:///tmp/a",
+            "/Users/ana/Library/Application Support/LoopZ/routes.json",
+            "btm-migration-preflight-required",
+            "repair-payload-unavailable",
+        ];
+        const codes = [
+            "idle",
+            "awaiting-choices",
+            "migrating",
+            "asking-consent",
+            "other-account-active",
+            "consent-reprompt-expected",
+            "consent-required",
+            "login-item-approval-required",
+            "login-item-unavailable",
+            "account-finish-required",
+            "recovery-required",
+            "identity-recovered",
+            "activation-required",
+            "committed-pending-proof",
+            "retirement-pending",
+            "legacy-reload-state-changed",
+            "engine-location-recovery-required",
+            "legacy-component-untrusted",
+            "account-settings-conflict",
+            "account-rollback-pending",
+            "complete",
+            "failed",
+            "approval-required",
+        ];
+        // Anything path-like in text or an attribute value.
+        const pathLike = (text) =>
+            /(?:^|[^A-Za-z0-9<])(?:~(?![A-Za-z0-9])|~\/|\/(?=[A-Za-z0-9._~-])|\/(?:\s|$)|[A-Za-z]:[\\/]|\\\\|\.{1,2}\/|file:)/.test(
+                text,
+            );
+        const attributes = (html) =>
+            [...html.matchAll(/\s[\w:-]+="([^"]*)"/g)].map((match) => match[1]);
+        const preservedKey =
+            "LoopZ kept a copy of a mix you changed during the update: {path}.";
+        const sentence = (path, language) =>
+            (language === "ru" ? copy[preservedKey][0] : preservedKey).replace(
+                "{path}",
+                path,
+            );
+        let rendered = 0;
+        for (const language of ["en", "ru"])
+            for (const bad of adversarial)
+                for (const code of codes)
+                    for (const withPreserved of [false, true]) {
+                        // A real account name may be any short login name, so a
+                        // code-like string is only injected into non-name fields.
+                        const name = /^[a-z]+(-[a-z]+)+$/.test(bad)
+                            ? "ana"
+                            : bad;
+                        const result = {
+                            ok: false,
+                            code: bad,
+                            detail: bad,
+                            path: bad,
+                            otherAccountsLegacyActive: [name, "ana"],
+                            otherAccountsLegacyDormant: [name, "ben"],
+                            identityAccountScanWarnings: [bad],
+                            requiredConsentWaivers: [bad, "microphone"],
+                            requiredConsent: [bad],
+                            consentWaiverRequired: true,
+                            ...(withPreserved
+                                ? { preservedUserEdits: [bad, bad] }
+                                : {}),
+                        };
+                        const migration = snapshot(
+                            code,
+                            {
+                                loginChoice: bad,
+                                loginObserved: bad,
+                                legacyLoginObserved: bad,
+                                requiredConsent: [bad, "microphone"],
+                                consent: { [bad]: bad, microphone: bad },
+                                consentWaived: { [bad]: true },
+                                steps: [{ id: bad, status: bad }, ...steps()],
+                                notice: { code: bad, path: bad, detail: bad },
+                            },
+                            result,
+                        );
+                        const { html } = render(
+                            state(migration, "identity-migration-required"),
+                            language,
+                        );
+                        rendered += 1;
+                        let rest = html;
+                        if (
+                            withPreserved &&
+                            html.includes(sentence(bad, language))
+                        ) {
+                            assert.equal(
+                                html.split(sentence(bad, language)).length - 1,
+                                1,
+                                `${code}: the sentence for ${bad} renders once`,
+                            );
+                            rest = html.replace(sentence(bad, language), "");
+                        }
+                        const where = `${language} ${code} with ${bad}`;
+                        assert(
+                            !pathLike(rest.replace(/<[^>]*>/g, " ")),
+                            `${where}: text leaks a path :: `,
+                        );
+                        for (const value of attributes(rest))
+                            assert(
+                                !pathLike(value),
+                                `${where}: attribute leaks ${value}`,
+                            );
+                        for (const word of [bad.replace(/^[~.]+/, "")].filter(
+                            (value) => value.length > 3,
+                        ))
+                            assert(
+                                !rest.includes(word),
+                                `${where}: leaks ${word}`,
+                            );
+                    }
+        assert(rendered >= 1000, `rendered ${rendered} combinations`);
+        // The detector itself catches the single-component cases.
+        for (const sample of [
+            "see /tmp now",
+            "x ~/x",
+            "at /etc",
+            "a C:\\b",
+            "go ../up",
+            "file:///z",
+        ])
+            assert(pathLike(sample), sample);
+        for (const sample of [
+            "Allow LoopZ Engine to use the microphone to continue.",
+            "Не удалось прочитать",
+            "N/A is not here".replace("N/A", "NA"),
+        ])
+            assert(!pathLike(sample), sample);
+    });
+    test("real helper replies rendered as results never leak paths or removed codes", async () => {
+        const replies = JSON.parse(
+            await readFile(
+                new URL(
+                    "../../tests/editor/fixtures/identity-editor-helper-replies.json",
+                    import.meta.url,
+                ),
+                "utf8",
+            ),
+        );
+        for (const [name, reply] of Object.entries(replies)) {
+            const { html } = render(
+                state(
+                    snapshot(
+                        reply.code || "complete",
+                        {},
+                        { ...reply, detail: "/tmp/" + name },
+                    ),
+                ),
+            );
+            const text = html.replace(/<[^>]*>/g, " ");
+            assert(!text.includes("/tmp"), name);
+            for (const code of unreachableCodes)
+                assert(!text.includes(code), name);
+        }
+    });
+    test("an omitted unsafe account name is always indicated, and the dormant notice follows the original inventory", () => {
+        const names = (active) =>
+            render(
+                state(
+                    snapshot(
+                        "other-account-active",
+                        {},
+                        { ok: false, otherAccountsLegacyActive: active },
+                    ),
+                ),
+            ).html;
+        assert(
+            names(["ana", "ben"]).includes(
+                "Sign out of ana, ben or quit LoopZ there",
+            ),
+        );
+        assert(
+            names(["ana", "/tmp"]).includes(
+                "Sign out of ana and another account or quit LoopZ there",
+            ),
+        );
+        assert(
+            names(["/etc/passwd", "ana", "~/x"]).includes(
+                "ana and another account",
+            ),
+        );
+        assert(
+            names(["/tmp"]).includes(
+                "Sign out of another account or quit LoopZ there",
+            ),
+        );
+        assert(names([42, "ana"]).includes("ana and another account"));
+        for (const [language, text] of [
+            ["ru", "ana и другой учётной записи"],
+            ["zh-CN", "ana 和另一个账户"],
+        ])
+            assert(
+                render(
+                    state(
+                        snapshot(
+                            "other-account-active",
+                            {},
+                            {
+                                ok: false,
+                                otherAccountsLegacyActive: ["ana", "/tmp"],
+                            },
+                        ),
+                    ),
+                    language,
+                ).html.includes(text),
+                language,
+            );
+        const notice = "Other accounts on this Mac need to open LoopZ once";
+        const dormant = (list) =>
+            render(
+                state(
+                    snapshot(
+                        "awaiting-choices",
+                        {},
+                        { otherAccountsLegacyDormant: list },
+                    ),
+                ),
+            ).html;
+        assert(dormant(["ben"]).includes(notice));
+        assert(dormant(["ben", "/tmp"]).includes(notice));
+        assert(
+            dormant(["/tmp"]).includes(notice),
+            "all-unsafe dormant list still warns",
+        );
+        assert(dormant(["~/x", "/etc"]).includes(notice));
+        assert(!dormant([]).includes(notice));
+        // Success and sheet states use the same rule.
+        assert(
+            render(
+                state(
+                    snapshot(
+                        "complete",
+                        {},
+                        {
+                            ok: true,
+                            identityMigrated: true,
+                            otherAccountsLegacyDormant: ["/tmp"],
+                        },
+                    ),
+                ),
+            ).html.includes(notice),
+        );
+        assert(!dormant(["/tmp"]).includes("/tmp"));
+    });
+    test("rendering a state never sends a request: every state needs a new click", () => {
+        const all = [
+            ["idle", "identity-migration-required"],
+            ["awaiting-choices"],
+            ["migrating"],
+            ["other-account-active"],
+            ["consent-reprompt-expected"],
+            ["login-item-approval-required"],
+            ["account-finish-required"],
+            ["recovery-required"],
+            ["identity-recovered"],
+            ["activation-required"],
+            ["committed-pending-proof"],
+            ["retirement-pending"],
+            ["complete"],
+            ["failed"],
+        ];
+        for (const [code, probe] of all) {
+            const { calls } = render(
+                state(
+                    snapshot(
+                        code,
+                        {},
+                        {
+                            ok: false,
+                            activationRequired: code === "activation-required",
+                            consentWaiverRequired:
+                                code === "consent-reprompt-expected",
+                        },
+                    ),
+                    probe,
+                ),
+            );
+            assert.equal(calls.length, 0, code);
+        }
+    });
+    test("effects only log: no effect reaches a mutating request", async () => {
+        const source = await readFile(
+            new URL("../src/Migration.jsx", import.meta.url),
+            "utf8",
+        );
+        const effects = [
+            ...source.matchAll(/useEffect\(([\s\S]*?)\n    \}, \[/g),
+        ].map((match) => match[1]);
+        assert(effects.length >= 2);
+        for (const body of effects)
+            assert(!/send\(|requests\.|identity-migration/.test(body), body);
+    });
+    test("Repair and Update on a legacy install cannot reach the maintenance path with the gate on", () => {
+        for (const probe of [
+            "identity-migration-required",
+            "consent-reprompt-expected",
+            "account-finish-required",
+            "identity-recovery-required",
+        ]) {
+            const view = state(snapshot("idle"), probe);
+            view.installation.updateAvailable = true;
+            assert(blocksMaintenance(view), probe);
+            const html = renderSetup(view);
+            assert(
+                !/Repair audio|Update audio components|Install audio components/.test(
+                    html,
+                ),
+                probe,
+            );
+            assert(html.includes("Finish updating LoopZ."));
+        }
+        assert(
+            !blocksMaintenance(
+                state(
+                    snapshot(
+                        "complete",
+                        {},
+                        { ok: true, identityMigrated: true },
+                    ),
+                ),
+            ),
+        );
+        assert(
+            !blocksMaintenance(state(snapshot("login-item-approval-required"))),
+        );
+    });
+    test("an unread previous login setting is derived from legacyLoginKnown, absent means unknown", () => {
+        assert.equal(loginUnknown({ legacyLoginKnown: false }), true);
+        assert.equal(loginUnknown({}), true);
+        assert.equal(loginUnknown({ legacyLoginKnown: true }), false);
+        const prepared = (extra) =>
+            render(state(snapshot("awaiting-choices", extra))).html;
+        // No legacyLoginObserved needed: false/absent still explains itself.
+        assert(
+            prepared({ legacyLoginKnown: false }).includes(
+                "We could not read your previous setting.",
+            ),
+        );
+        const absent = snapshot("awaiting-choices");
+        delete absent.legacyLoginKnown;
+        assert(
+            render(state(absent)).html.includes(
+                "We could not read your previous setting.",
+            ),
+        );
+        assert(
+            !prepared({ legacyLoginKnown: true }).includes(
+                "We could not read your previous setting.",
+            ),
+        );
+    });
+    test("an absent deviceUidGeneration means KEEP: no device warning (owner default)", () => {
+        const html = render(
+            state(snapshot("idle"), "identity-migration-required"),
+        ).html;
+        assert(!html.includes("Select your LoopZ devices again"));
+    });
+    test("the Settings start-at-login row reports on, needs approval or off", () => {
+        assert.equal(loginRowState({ registered: true }), "on");
+        assert.equal(
+            loginRowState({ requiresApproval: true, registered: false }),
+            "needs-approval",
+        );
+        assert.equal(loginRowState({ registered: false }), "off");
+        assert.equal(loginRowState(undefined), "off");
+    });
+    test("every screen renders in ru and zh without English leaking from the table", () => {
+        for (const language of ["ru", "zh-CN"]) {
+            const { html } = render(
+                state(
+                    snapshot(
+                        "awaiting-choices",
+                        {
+                            requiredConsent: ["microphone"],
+                            consent: { microphone: "denied" },
+                        },
+                        { otherAccountsLegacyDormant: ["ben"] },
+                    ),
+                ),
+                language,
+            );
+            for (const text of [
+                "LoopZ has a new app identity.",
+                "Start LoopZ at login.",
+                "Ask now",
+                "Update LoopZ",
+                "Open Privacy settings",
+            ])
+                assert(!html.includes(text), `${language}: ${text}`);
+            assert(
+                html.includes(
+                    copy["Start LoopZ at login."][language === "ru" ? 0 : 1],
+                ),
+            );
+        }
+        render(state(snapshot("idle")), "en");
+    });
+} finally {
+    await rm(temporary, { recursive: true, force: true });
+}

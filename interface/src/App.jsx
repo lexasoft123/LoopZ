@@ -36,6 +36,11 @@ import { Switch } from "./components/Switch.jsx";
 import { GearIcon } from "./components/ControlIcons.jsx";
 import { installationCondition } from "./installation.js";
 import { backupRecoveryNotice } from "./document-recovery.js";
+import {
+    MigrationBanners,
+    MigrationPanel,
+    migrationPanelView,
+} from "./Migration.jsx";
 export default function App({
     state: liveState,
     send: sendLive,
@@ -94,7 +99,25 @@ export default function App({
     };
     const returnFocus = useRef(null);
     const d = selected(state);
-    const setupIssue = installationCondition(state);
+    const migrationPanel = !!migrationPanelView(state);
+    const migrationWasOpen = useRef(false);
+    // The panel unmounts with its focused button: put focus back on the
+    // workspace so keyboard users are not left on the document body.
+    useEffect(() => {
+        if (migrationPanel) migrationWasOpen.current = true;
+        else if (migrationWasOpen.current) {
+            migrationWasOpen.current = false;
+            const main = document.querySelector(".lz-main");
+            if (main) {
+                main.tabIndex = -1;
+                main.focus({ preventScroll: true });
+            }
+        }
+    }, [migrationPanel]);
+    // While an identity update is pending the migration screen owns setup
+    // guidance; the generic setup and connection banners would contradict it.
+    const setupIssue = migrationPanel ? null : installationCondition(state);
+    const showLogs = (event) => open({ kind: "logs" }, event?.currentTarget);
     const backupNotice = backupRecoveryNotice(state);
     const layoutIdentity = JSON.stringify(
         d && [
@@ -538,6 +561,12 @@ export default function App({
                                 )}
                             </Banner>
                         )}
+                        <MigrationBanners
+                            state={state}
+                            transport={transport}
+                            refresh={refresh}
+                            onShowLogs={showLogs}
+                        />
                         {backupNotice && (
                             <Banner
                                 tone="warning"
@@ -567,7 +596,7 @@ export default function App({
                                 {setupIssue.detail}
                             </Banner>
                         )}
-                        {!setupIssue && !state.connected && (
+                        {!setupIssue && !migrationPanel && !state.connected && (
                             <Banner
                                 heading={
                                     state.background.detail &&
@@ -638,7 +667,14 @@ export default function App({
                             </Banner>
                         )}
                     </div>
-                    {d ? (
+                    {migrationPanel ? (
+                        <MigrationPanel
+                            state={state}
+                            transport={transport}
+                            refresh={refresh}
+                            onShowLogs={showLogs}
+                        />
+                    ) : d ? (
                         <>
                             <fieldset
                                 className="lz-editing"

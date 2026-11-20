@@ -14,6 +14,8 @@
 // private temporary AppLog, so the panel is exercised with genuine native
 // replies. It never reads ~/Library/Logs and starts no Engine or helper.
 static loopz::AppLog* fixtureLog = nullptr;
+// Directory for fixture-only "screenshot" operations (the snapshot path's parent).
+static std::filesystem::path fixtureShotDirectory;
 static std::filesystem::path fixtureLogDirectory;
 static void seedFixtureLog() {
     namespace fs = std::filesystem;
@@ -197,6 +199,33 @@ static void seedFixtureLog() {
             reply(@{@"ok" : @YES}, nil);
         } else if ([message.body[@"operation"] isEqual:@"commands"]) {
             reply(self.commands ?: @[], nil);
+        } else if ([message.body[@"operation"] isEqual:@"screenshot"] &&
+                   [message.body[@"name"] isKindOfClass:NSString.class] &&
+                   !fixtureShotDirectory.empty() &&
+                   [message.body[@"name"] rangeOfString:@"^[A-Za-z0-9._-]{1,80}$"
+                                                options:NSRegularExpressionSearch]
+                           .location != NSNotFound) {
+            // Fixture-only: writes a PNG of this private WebView next to the
+            // run's snapshot. No such operation exists in the product bridge.
+            NSString* name = message.body[@"name"];
+            [self.webView
+                takeSnapshotWithConfiguration:nil
+                            completionHandler:^(NSImage* image, NSError* failure) {
+                                BOOL saved = NO;
+                                if (!failure && image) {
+                                    auto* bitmap = [NSBitmapImageRep
+                                        imageRepWithData:image.TIFFRepresentation];
+                                    auto* png =
+                                        [bitmap representationUsingType:NSBitmapImageFileTypePNG
+                                                             properties:@{}];
+                                    saved =
+                                        [png writeToFile:@((fixtureShotDirectory /
+                                                            (std::string(name.UTF8String) + ".png"))
+                                                               .c_str())
+                                              atomically:YES];
+                                }
+                                reply(@{@"ok" : @(saved)}, nil);
+                            }];
         } else {
             reply(nil, @"Unknown fixture operation");
         }
@@ -226,6 +255,33 @@ static void seedFixtureLog() {
         [self.commands addObject:message.body];
     }
     if ([message.body[@"operation"] isEqual:@"retry"]) {
+        reply(@{@"ok" : @YES}, nil);
+        return;
+    }
+    // Identity-migration state plumbing (fixture only): the page's request is
+    // recorded above and answered with the envelope's current snapshot, so the
+    // scenario can prove which requests a click sent. No helper, BTM or
+    // consent operation runs.
+    if ([message.body[@"operation"] isEqual:@"identity-migration"]) {
+        // "identityReply" (fixture only) answers with a structured error that
+        // changes no state, as the bridge does for a refused request.
+        id answer = self.envelope[@"identityReply"] ?: self.envelope[@"identityMigration"]
+                        ?: @{@"ok" : @NO, @"code" : @"identity-migration-disabled"};
+        // Optional fixture-only delay keeps a request outstanding, so scenarios
+        // can prove pending state and cancellation during an Ask.
+        const double delay = [self.envelope[@"identityReplyDelay"] doubleValue];
+        if (delay > 0)
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                               reply(answer, nil);
+                           });
+        else
+            reply(answer, nil);
+        return;
+    }
+    // System Settings shortcuts are recorded and acknowledged without opening anything.
+    if ([@[ @"login-settings", @"privacy", @"audio-maintenance-settings" ]
+            containsObject:message.body[@"operation"]]) {
         reply(@{@"ok" : @YES}, nil);
         return;
     }
@@ -335,6 +391,7 @@ int main(int argc, const char* argv[]) {
             return 2;
         }
         seedFixtureLog();
+        fixtureShotDirectory = std::filesystem::path(argv[5]).parent_path();
         const bool visibilityTest =
             [NSProcessInfo.processInfo.environment[@"LOOPZ_WEBKIT_VISIBILITY_TEST"] isEqual:@"1"];
         [NSApplication.sharedApplication

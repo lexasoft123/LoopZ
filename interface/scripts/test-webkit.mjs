@@ -68,6 +68,15 @@ import {
     beforeLogsHeaderRuReload,
 } from "../tests/webkit-logs-scenarios.mjs";
 
+import {
+    beforeMigrationEn,
+    afterMigrationEn,
+    beforeMigrationRu,
+    afterMigrationRu,
+    beforeMigrationZh,
+    afterMigrationZh,
+} from "../tests/webkit-migration-scenarios.mjs";
+
 assert.equal(
     process.platform,
     "darwin",
@@ -78,6 +87,15 @@ const output = resolve(process.argv[2] || `${root}/artifacts/webkit-interface`);
 const keyboard = process.argv[3] === "keyboard";
 const sanitized = process.argv[4] === "sanitized";
 const profiles = new Map([
+    // Identity migration screens at the 1080 pt native minimum width.
+    ...[
+        ["migration", beforeMigrationEn, afterMigrationEn],
+        ["migration-ru", beforeMigrationRu, afterMigrationRu],
+        ["migration-zh", beforeMigrationZh, afterMigrationZh],
+    ].map(([name, before, after]) => [
+        name,
+        { before, after, label: `identity-${name}`, width: 1080 },
+    ]),
     [
         "logs",
         { before: beforeLogsReload, after: afterLogsReload, label: "app-logs" },
@@ -391,6 +409,9 @@ for (const path of [
     "interface/tests/webkit-installation-scenarios.mjs",
     "interface/tests/webkit-logs-scenarios.mjs",
     "interface/tests/webkit-tour-scenarios.mjs",
+    "interface/tests/webkit-migration-scenarios.mjs",
+    "interface/src/Migration.jsx",
+    "interface/src/migration.js",
     "interface/src/components/StartupTour.jsx",
     "interface/src/components/PassThroughHelp.jsx",
     "interface/src/tour.js",
