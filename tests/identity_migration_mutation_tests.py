@@ -115,8 +115,10 @@ def rereview_mutations(sources):
     )
     yield "location_recovery_not_actionable", "identity_maintenance.hpp", replace_once(
         im,
-        'identityPending(@"engine-location-recovery-required")',
-        'identityPending(@"identity-retry-after-repair")',
+        '[identityPending(@"engine-location-recovery-required") mutableCopy];\n'
+        '                    result[@"recoveryAction"] = @"retry-engine-location-rollback";',
+        '[identityPending(@"identity-retry-after-repair") mutableCopy];\n'
+        '                    result[@"recoveryAction"] = @"retry-engine-location-rollback";',
     )
     yield "gate_off_reload_marker_ignored", "audio_maintenance.mm", replace_once(
         gate,
@@ -131,8 +133,8 @@ def third_review_mutations(sources):
 
     yield "ordinary_journal_misclassified", "identity_maintenance.hpp", replace_once(
         im,
-        "// Ordinary target repair must not depend on another account's data.",
-        'if (fs::exists(support / "maintenance.plist")) { NSMutableDictionary* pending=[identityPending(@"engine-location-recovery-required") mutableCopy]; pending[@"recoveryAction"]=@"run-compatible-legacy-repair"; deferral=pending; return nil; }',
+        "return nil; // Ordinary target repair owns its own fixed plan.",
+        'if (fs::exists(support / "maintenance.plist")) { NSMutableDictionary* pending=[identityPending(@"engine-location-recovery-required") mutableCopy]; pending[@"recoveryAction"]=@"run-compatible-legacy-repair"; deferral=pending; return nil; } return nil;',
     )
     yield "account_scan_anomalies_block", "identity_maintenance.hpp", replace_once(
         im, "return legacyActive;", "return legacyActive || (warnings && warnings.count);"
@@ -182,6 +184,11 @@ def third_review_mutations(sources):
         "!fs::exists(oldDaemon) && !fs::exists(bridgeDaemon) &&", "!fs::exists(oldDaemon) &&"
     )
     assert changed != im
+    changed = replace_once(
+        changed,
+        "fs::exists(oldDaemon) || fs::exists(bridgeDaemon) ||",
+        "fs::exists(oldDaemon) ||",
+    )
     yield "bridge_only_install_never_migrates", "identity_maintenance.hpp", changed
     yield "changed_legacy_reload_has_no_finish_path", "identity_maintenance.hpp", replace_once(
         im,
@@ -230,8 +237,8 @@ def machine_first_mutations(sources):
     yield "status_without_receipt_validation", "identity_maintenance.hpp", changed
     yield "status_ignores_target_signatures", "identity_maintenance.hpp", replace_once(
         im,
-        "verify(path, identifier, false, true);",
-        "if (false) verify(path, identifier, false, true);",
+        "verify(path, identifier, false, true);\n    return [plist(daemon) isEqual:identityDaemon(false)];",
+        "if (false) verify(path, identifier, false, true);\n    return [plist(daemon) isEqual:identityDaemon(false)];",
     )
     yield "data_preparation_before_flip", "identity_maintenance.hpp", replace_once(
         im,
@@ -246,11 +253,13 @@ def machine_first_mutations(sources):
     )
     assert count == 1
     yield "missing_pre_activation_account_check", "identity_maintenance.hpp", changed
-    yield "post_commit_account_failure_holds_root_context", "identity_maintenance.hpp", replace_once(
+    changed, count = re.subn(
+        r'fs::remove\(context\);(?=\s*pruneIdentityRecoveryArtifacts\(\);\s*checkpoint\("identity-machine-committed"\);)',
+        "/* leave global login suppressed */",
         im,
-        'fs::remove(context);\n        checkpoint("identity-machine-committed");',
-        '/* leave global login suppressed */\n        checkpoint("identity-machine-committed");',
     )
+    assert count == 2
+    yield "post_commit_account_failure_holds_root_context", "identity_maintenance.hpp", changed
     gate = sources["audio_maintenance.mm"]
     for name, start, end in (
         ("other_account_plist_fifo_blocks", "NSDictionary* plist(", "void saveSessionContext("),

@@ -4,6 +4,11 @@
 #include <vector>
 using namespace loopz::macos;
 
+namespace loopz::macos {
+// The standalone transport fixture does not include the login migration observer.
+void observeIdentityMaintenanceResult(NSDictionary*) {}
+} // namespace loopz::macos
+
 @interface FixtureRegistration : NSObject
 @property SMAppServiceStatus status;
 @property SMAppServiceStatus afterRegistration;

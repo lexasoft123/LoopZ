@@ -3163,6 +3163,7 @@ void identityThirdReviewRegressions() {
         IdentityMaintenanceFixture f;
         f.addLegacyBridge();
         fs::remove(f.oldDaemon);
+        fs::remove(f.support / "loopz-broker");
         [f.jobs removeObjectForKey:@"system/" LOOPZ_ID_LEGACY_ROUTING_DAEMON_LABEL];
         [f.jobs removeObjectForKey:@((std::string("gui/") + std::to_string(getuid()) +
                                       "/" LOOPZ_ID_LEGACY_SESSION_JOB_LABEL)
