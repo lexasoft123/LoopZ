@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Button, LinkButton } from "@singz/ui";
 import { installationComponents } from "./installation.js";
+import { blocksMaintenance } from "./migration.js";
 import { t } from "./i18n.js";
 
 // Records what the UI did with a click, including no-ops that never reach the
@@ -94,6 +95,21 @@ export function AudioSetup({ state, transport, refresh, onShowLogs }) {
         };
     }, [busy, transport]);
     const components = installationComponents(state);
+    // With identity migration on, Repair and Update on a legacy install are the
+    // migration itself and must go through its screen, never this path.
+    if (blocksMaintenance(state))
+        return (
+            <div className="lz-setting-row lz-setting-row-stacked">
+                <div>
+                    <strong>{t("Audio components")}</strong>
+                    <p>
+                        {t(
+                            "Finish updating LoopZ. Your audio keeps playing with the previous version until you do.",
+                        )}
+                    </p>
+                </div>
+            </div>
+        );
     if (!components.length || state.installation?.checked !== true) return null;
     const fresh = components.every(
         (component) => component.status === "missing",

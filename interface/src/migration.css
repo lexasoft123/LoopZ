@@ -1,0 +1,80 @@
+/* Identity update screen. Host layout only; kit primitives are not restyled. */
+.lz-migration {
+    display: grid;
+    align-content: start;
+    justify-items: start;
+    gap: 12px;
+    width: min(560px, 100%);
+    margin: 0 auto;
+    padding: 28px 24px 0;
+    overflow-y: auto;
+    max-height: 100%;
+}
+.lz-main > .lz-migration {
+    height: 100%;
+}
+.lz-migration p {
+    max-width: 60ch;
+    line-height: 1.6;
+}
+.lz-migration .lz-setting-row {
+    width: 100%;
+}
+.lz-mig-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+}
+.lz-mig-footer {
+    margin-top: 8px;
+}
+/* The primary action stays visible when the sheet scrolls. */
+.lz-migration > .lz-mig-footer {
+    position: sticky;
+    bottom: 0;
+    width: 100%;
+    padding: 12px 0 24px;
+    background: var(--sz-bg);
+}
+.lz-mig-consent,
+.lz-mig-steps {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    display: grid;
+    gap: 10px;
+}
+.lz-mig-consent li {
+    display: grid;
+    gap: 8px;
+    padding: 12px 0;
+    border-bottom: 1px solid var(--sz-line);
+}
+.lz-mig-consent p {
+    font-size: 12px;
+    margin: 2px 0 0;
+}
+.lz-mig-waive {
+    white-space: normal;
+    height: auto;
+    min-height: 28px;
+    text-align: left;
+    line-height: 1.4;
+    padding-block: 6px;
+}
+.lz-mig-steps li {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 12px;
+    padding: 4px 0;
+}
+.lz-mig-step-state {
+    color: var(--sz-dim);
+    text-align: right;
+}
+.lz-mig-steps li[data-status="done"] .lz-mig-step-state {
+    color: inherit;
+}

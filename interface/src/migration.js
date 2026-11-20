@@ -1,0 +1,410 @@
+import { t } from "./i18n.js";
+
+// Interface model for the identity migration the installed editor orchestrates
+// (docs/editor-control.md, "Identity migration editor contract"). Everything
+// here is pure: state in, screen description out. Components only render it.
+//
+// Three inputs stay separate and are never merged by code alone:
+//   - installation.identityMigrationState: the probe's advisory screen state;
+//   - identityMigration.state: the editor's progress state;
+//   - identityMigration.result / notice: structured helper fields.
+// "consent-reprompt-expected" is overloaded across them, so it is always
+// discriminated on ok and the accompanying flags, never on the code alone.
+//
+// Technical details (codes, paths) never reach the screen. They are written to
+// the Logs panel by logLine() and every screen offers "Show logs".
+
+export const consentKinds = ["microphone", "application-capture"];
+export const stepIds = [
+    "setup-helper",
+    "pending-account",
+    "target-login",
+    "consent",
+    "helper-migration",
+    "retire-legacy",
+    "rollback",
+];
+const busyStates = new Set([
+    "preparing",
+    "asking-consent",
+    "migrating",
+    "retiring",
+    "rolling-back",
+]);
+// The probe says a legacy install is present and the new app cannot edit it.
+// WP4b still emits consent-reprompt-expected for this; the decision record
+// names it identity-migration-required. Both mean "migration required".
+const probeRequired = new Set([
+    "identity-migration-required",
+    "consent-reprompt-expected",
+]);
+// These two codes must never be reachable in a gate-on build and get no copy.
+export const unreachableCodes = [
+    "btm-migration-preflight-required",
+    "repair-payload-unavailable",
+];
+
+const kindText = {
+    microphone: {
+        name: "Microphone",
+        allow: "Allow LoopZ Engine to use the microphone to continue.",
+        waive: "Update anyway. Microphone sources stay silent until you allow LoopZ Engine in Privacy settings.",
+        rolledBack:
+            "LoopZ Engine was not allowed to use the microphone, so LoopZ restored the previous version.",
+        pane: "microphone",
+    },
+    "application-capture": {
+        name: "App audio",
+        allow: "Allow LoopZ Engine to use app audio to continue.",
+        waive: "Update anyway. App audio sources stay silent until you allow LoopZ Engine in Privacy settings.",
+        rolledBack:
+            "LoopZ Engine was not allowed to use app audio, so LoopZ restored the previous version.",
+        pane: "audio",
+    },
+};
+export const kindCopy = (kind) => kindText[kind] || null;
+
+// Final-state copy for helper codes that need only a sentence.
+const codeCopy = {
+    "login-item-unavailable":
+        "macOS could not add LoopZ to Login Items. You can turn it on later in Settings.",
+    "account-finish-required": "Finish the update for this account.",
+    "identity-recovery-required":
+        "An update was interrupted. Recover to continue.",
+    "recovery-required": "An update was interrupted. Recover to continue.",
+    "identity-recovered":
+        "The update did not finish. LoopZ restored the previous version. Nothing was lost.",
+    "legacy-reload-state-changed":
+        "The previous audio components changed. Reinstall LoopZ before finishing setup.",
+    "engine-location-recovery-required":
+        "An earlier update is unfinished and could not be recovered here.",
+    "legacy-component-untrusted":
+        "LoopZ could not verify the installed audio components. Remove them and install again.",
+    "legacy-helper-retirement-pending":
+        "An old LoopZ background item is still registered. LoopZ will retry.",
+    "legacy-login-retirement-pending":
+        "An old LoopZ background item is still registered. LoopZ will retry.",
+    "account-settings-conflict":
+        "Some settings could not be restored. Open LoopZ again to retry.",
+    "account-rollback-pending":
+        "Some settings could not be restored. Open LoopZ again to retry.",
+    "identity-account-pending-quarantined":
+        "An unreadable update record was set aside. You can start the update again.",
+    "committed-pending-proof":
+        "The update was applied, but LoopZ has not confirmed it yet. Continue to check again.",
+};
+const failedCopy = "LoopZ could not finish the update. Show logs for details.";
+// Non-blocking notices that sit beside any other screen.
+const noticeCodes = new Set([
+    "login-item-unavailable",
+    "legacy-helper-retirement-pending",
+    "legacy-login-retirement-pending",
+    "account-settings-conflict",
+    "account-rollback-pending",
+    "identity-account-pending-quarantined",
+]);
+
+const asArray = (value) => (Array.isArray(value) ? value : []);
+const strings = (value) =>
+    asArray(value).filter((item) => typeof item === "string" && item);
+
+export function consentRows(snapshot, result) {
+    const required = strings(snapshot?.requiredConsent).filter((kind) =>
+        consentKinds.includes(kind),
+    );
+    const extra = strings(result?.requiredConsentWaivers).filter(
+        (kind) => consentKinds.includes(kind) && !required.includes(kind),
+    );
+    return [...required, ...extra].map((kind) => {
+        const status = snapshot?.consent?.[kind];
+        const waived = snapshot?.consentWaived?.[kind] === true;
+        // "unverified" is a failure to learn the answer. It is never denied.
+        const group =
+            status === "authorized"
+                ? "allowed"
+                : waived
+                  ? "waived"
+                  : status === "denied" || status === "restricted"
+                    ? "denied"
+                    : status === "unverified" || status === "timed-out"
+                      ? "unverified"
+                      : "pending";
+        return { kind, status, group, waived };
+    });
+}
+export const consentSatisfied = (rows) =>
+    rows.every((row) => row.group === "allowed" || row.group === "waived");
+export const consentLine = (row) =>
+    ({
+        allowed: "Allowed",
+        waived: "Update anyway chosen",
+        denied: "Turned off in Privacy settings",
+        unverified: "LoopZ could not check this. Try again.",
+        pending: "Not asked yet",
+    })[row.group];
+
+const stepNames = {
+    "setup-helper": "Allow the setup helper",
+    "pending-account": "Prepare this account",
+    "target-login": "Set up start at login",
+    consent: "Check access",
+    "helper-migration": "Replace audio components",
+    "retire-legacy": "Remove old items",
+    rollback: "Restore previous version",
+};
+const stepStatuses = {
+    pending: "Not started",
+    running: "In progress",
+    done: "Done",
+    waiting: "Waiting for you",
+    blocked: "Blocked",
+    "needs-approval": "Needs approval",
+    skipped: "Skipped",
+    warning: "Needs attention",
+};
+export function stepRows(snapshot) {
+    return (
+        asArray(snapshot?.steps)
+            .filter((step) => stepNames[step?.id])
+            .map((step) => ({
+                id: step.id,
+                name: stepNames[step.id],
+                status: stepStatuses[step.status] ? step.status : "pending",
+                label: stepStatuses[step.status] || stepStatuses.pending,
+            }))
+            // The rollback row only matters when a rollback actually started.
+            .filter(
+                (step) => step.id !== "rollback" || step.status !== "pending",
+            )
+    );
+}
+
+// Unknown unless the contract says the previous setting was read: a missing
+// field is unknown too. Callers only ask once the sheet has been prepared.
+export const loginUnknown = (snapshot) => snapshot?.legacyLoginKnown !== true;
+
+// The Settings "Start at login" row: on, needs approval or off.
+export function loginRowState(login) {
+    if (login?.requiresApproval) return "needs-approval";
+    return login?.registered ? "on" : "off";
+}
+
+// Names are supplied by the helper as structured fields, never parsed from text.
+// Account names are short login names. Anything path-like (or otherwise not a
+// plausible short name) is dropped, so a native string can never smuggle a
+// filesystem path onto the screen through the account list.
+const shortName = (value) =>
+    typeof value === "string" &&
+    /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(value);
+export const activeNames = (result) => {
+    const all = asArray(result?.otherAccountsLegacyActive);
+    const safe = all.filter(shortName);
+    if (!safe.length) return t("another account");
+    const names = safe.join(", ");
+    // An omitted (unsafe) name must never make the list look complete.
+    return safe.length < all.length
+        ? t("{names} and another account", { names })
+        : names;
+};
+export const dormantAccounts = (result) =>
+    asArray(result?.otherAccountsLegacyDormant).filter(shortName);
+// The notice depends on the ORIGINAL inventory, not on the filtered names.
+export const dormantAny = (result) =>
+    asArray(result?.otherAccountsLegacyDormant).length > 0;
+export const recordMissingCode = "identity-recovery-record-missing";
+
+// Device selections are kept (owner decision), so the warning needs an explicit
+// bridge field that says the Core Audio UID generation is "target".
+export const deviceWarning = (snapshot) =>
+    snapshot?.deviceUidGeneration === "target" ||
+    snapshot?.result?.deviceUidGeneration === "target";
+
+function make(id, snapshot, extra = {}) {
+    const result = snapshot.result || {};
+    return {
+        id,
+        snapshot,
+        result,
+        busy: snapshot.busy === true || busyStates.has(snapshot.state),
+        consent: consentRows(snapshot, result),
+        steps: stepRows(snapshot),
+        notices: noticeList(snapshot),
+        // One entry per preserved file, so its sentence renders once.
+        preserved: [...new Set(strings(result.preservedUserEdits))],
+        dormant: dormantAccounts(result),
+        dormantAny: dormantAny(result),
+        forwardOnly: result.forwardOnly === true,
+        ...extra,
+    };
+}
+function noticeList(snapshot) {
+    const found = [];
+    for (const code of [snapshot.notice?.code, snapshot.result?.code])
+        if (noticeCodes.has(code) && !found.includes(code)) found.push(code);
+    const state = snapshot.state;
+    // A state or result code that is only a notice never hides the app.
+    if (noticeCodes.has(state) && !found.includes(state)) found.push(state);
+    return found;
+}
+
+// Chooses the one screen to show. Returns null when nothing needs attention
+// (including every gate-off build, where no identityMigration key exists).
+export function migrationView(state) {
+    const snapshot = state?.identityMigration;
+    if (!snapshot || typeof snapshot !== "object") return null;
+    const probe = state.installation?.identityMigrationState;
+    const result = snapshot.result || {};
+    const code = snapshot.state;
+    if (busyStates.has(code)) return make("busy", snapshot);
+    if (code === "awaiting-choices")
+        return make("sheet-prepared", snapshot, {
+            accountFinish: result.accountFinish === true,
+            waiverRequired: result.consentWaiverRequired === true,
+        });
+    if (code === "complete") return make("success", snapshot);
+    if (code === "committed-pending-proof")
+        return make("committed-pending-proof", snapshot, { blocking: true });
+    if (code === "other-account-active")
+        return make("other-account-active", snapshot, {
+            names: activeNames(result),
+            blocking: true,
+        });
+    if (
+        code === "consent-required" ||
+        (code === "consent-reprompt-expected" &&
+            result.consentWaiverRequired === true)
+    )
+        return make("sheet-prepared", snapshot, {
+            waiverRequired: true,
+            accountFinish: result.accountFinish === true,
+        });
+    if (code === "consent-reprompt-expected" && result.ok !== true)
+        return make("consent-rolled-back", snapshot, {
+            rolledBack: consentRows(snapshot, result).map((row) => row.kind),
+            blocking: true,
+        });
+    if (code === "consent-reprompt-expected") return make("success", snapshot);
+    if (code === "login-item-approval-required")
+        return make("login-approval", snapshot, { blocking: true });
+    if (code === "login-item-unavailable")
+        return make("login-unavailable", snapshot, { blocking: true });
+    if (code === "account-finish-required")
+        return make("account-finish", snapshot, { blocking: true });
+    if (code === "recovery-required" || code === "identity-recovery-required")
+        return make("recovery", snapshot, { blocking: true });
+    if (code === "identity-recovered")
+        return make(
+            result.activationRequired === true
+                ? "activation-required"
+                : "recovered",
+            snapshot,
+            { blocking: true, recovery: true },
+        );
+    if (
+        code === "activation-required" ||
+        (result.activationRequired === true && result.ok !== true)
+    )
+        return make("activation-required", snapshot, {
+            blocking: true,
+            recovery: result.recoveredInterruptedUpdate === true,
+        });
+    if (code === "retirement-pending")
+        // Non-blocking: the app stays usable with a notice.
+        return make("retirement-pending", snapshot, { blocking: false });
+    if (
+        code === "legacy-reload-state-changed" ||
+        code === "engine-location-recovery-required" ||
+        code === "legacy-component-untrusted" ||
+        code === "account-settings-conflict" ||
+        code === "account-rollback-pending"
+    )
+        return make("final-notice", snapshot, { blocking: true, code });
+    // Setup-helper approval blocks E1 and keeps the sheet with its own notice.
+    if (code === "approval-required")
+        return make("sheet", snapshot, {
+            approvalRequired: true,
+            blocking: true,
+        });
+    // Anything unrecognised, including the two codes that must never be
+    // reachable, is a generic failure with a logs link and no raw code.
+    if (code && code !== "idle" && code !== "cancelled")
+        return make("failed", snapshot, { blocking: true });
+    // idle: only the probe can say that something is pending.
+    if (probe === "identity-recovery-required")
+        return make("recovery", snapshot, { blocking: true });
+    // No pending file yet: the user picks the login switch in the sheet first.
+    if (probe === "account-finish-required")
+        return make("sheet", snapshot, {
+            blocking: true,
+            accountFinish: true,
+        });
+    if (probeRequired.has(probe))
+        return make("sheet", snapshot, { blocking: true });
+    // A stored non-blocking notice (for example Login Items unavailable).
+    return noticeList(snapshot).length
+        ? make("retirement-pending", snapshot, { blocking: false })
+        : null;
+}
+// Screens that leave the editor usable (banners). Everything else takes over
+// the workspace and also stops the old audio maintenance buttons.
+export const bannerScreens = new Set([
+    "success",
+    "login-approval",
+    "login-unavailable",
+    "retirement-pending",
+]);
+export const blocksMaintenance = (state) => {
+    const view = migrationView(state);
+    return !!view && !bannerScreens.has(view.id);
+};
+export const copyFor = (key) =>
+    codeCopy[key] ? t(codeCopy[key]) : t(failedCopy);
+export const failedText = () => t(failedCopy);
+
+// Requests sent over the identity-migration bridge operation. They are built
+// only by click handlers; nothing in the interface calls them on state change.
+export const request = (message) => ({
+    version: 1,
+    operation: "identity-migration",
+    request: message,
+});
+export const requests = {
+    prepare: (loginOn, accountFinish = false) =>
+        request({
+            action: "prepare",
+            loginChoice: loginOn ? "on" : "off",
+            accountFinish,
+        }),
+    loginChoice: (loginOn) =>
+        request({
+            action: "login-choice",
+            loginChoice: loginOn ? "on" : "off",
+        }),
+    ask: (kind) => request({ action: "ask", kind }),
+    waive: (kind) => request({ action: "waive", kind }),
+    continue: (allowActivation = false) =>
+        request({ action: "continue", allowActivation }),
+    recover: (allowActivation = false) =>
+        request({ action: "recover", allowActivation }),
+    cancel: () => request({ action: "cancel" }),
+};
+
+// One line for the Logs panel. Codes and paths belong here, not on screen.
+export function logLine(snapshot) {
+    const result = snapshot?.result || {};
+    const parts = [`state=${snapshot?.state}`];
+    for (const key of [
+        "code",
+        "ok",
+        "identityMigrated",
+        "forwardOnly",
+        "activationRequired",
+        "consentWaiverRequired",
+    ])
+        if (result[key] !== undefined) parts.push(`${key}=${result[key]}`);
+    if (snapshot?.notice?.code) parts.push(`notice=${snapshot.notice.code}`);
+    if (snapshot?.notice?.path) parts.push(`path=${snapshot.notice.path}`);
+    for (const path of strings(result.preservedUserEdits))
+        parts.push(`preserved=${path}`);
+    return `identity migration: ${parts.join(" ")}`.slice(0, 900);
+}

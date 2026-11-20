@@ -24,6 +24,7 @@ import { initialDeviceRate, sampleRateLabel } from "./sample-rates.js";
 import OutputPairRemoval from "./OutputPairRemoval.jsx";
 import HardwareBufferSettings from "./HardwareBufferSettings.jsx";
 import { installationComponents } from "./installation.js";
+import { loginRowState } from "./migration.js";
 import { LogPanel } from "./LogPanel.jsx";
 function ModalFocus({ returnFocus, kind }) {
     const currentKind = useRef(kind);
@@ -1176,7 +1177,18 @@ export default function Dialogs({
                 </div>
                 <div className="lz-setting-row">
                     <div>
-                        <strong>{t("Start routing at login")}</strong>
+                        <strong>{t("Start routing at login")}</strong>{" "}
+                        {!linux && state.background.login && (
+                            <Badge caps={false}>
+                                {t(
+                                    {
+                                        on: "On",
+                                        "needs-approval": "Needs approval",
+                                        off: "Off",
+                                    }[loginRowState(state.background.login)],
+                                )}
+                            </Badge>
+                        )}
                         <p>
                             {linux
                                 ? t(
