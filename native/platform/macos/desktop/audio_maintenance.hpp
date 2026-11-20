@@ -75,5 +75,6 @@ struct AudioMaintenanceRolledBack : std::runtime_error {
 std::string audioValidationDocument(bool publish);
 void verifyAudioPayload(const std::filesystem::path& app);
 NSDictionary* maintainAudioComponents(const std::filesystem::path& app,
-                                      bool allowAudioActivation = false, uid_t expectedUser = 0);
+                                      bool allowAudioActivation = false, uid_t expectedUser = 0,
+                                      NSDictionary* request = nil);
 } // namespace loopz::macos

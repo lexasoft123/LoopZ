@@ -11,6 +11,124 @@
 #include <stdexcept>
 
 namespace loopz::macos {
+NSDictionary* validateAudioMaintenanceRequest(NSDictionary* request) {
+    const auto invalid = [](NSString* field) {
+        return @{
+            @"ok" : @NO,
+            @"code" : @"invalid-maintenance-request",
+            @"field" : field,
+            @"detail" : @"Audio maintenance request contains an unknown or invalid value."
+        };
+    };
+    if (![request isKindOfClass:NSDictionary.class])
+        return invalid(@"request");
+    for (id key in request)
+        if (![@[
+                @"version", @"action", @"loginChoice", @"loginObserved", @"consent",
+                @"consentWaived", @"allowActivation"
+            ] containsObject:key])
+            return invalid(@"request");
+    id version = request[@"version"], action = request[@"action"];
+    if (![version isKindOfClass:NSNumber.class] ||
+        CFGetTypeID((__bridge CFTypeRef)version) == CFBooleanGetTypeID() || ![version isEqual:@1])
+        return invalid(@"version");
+    if (![@[
+            @"install", @"update", @"repair", @"activate", @"status", @"identity-status",
+            @"migrate", @"identity-account-finish"
+        ] containsObject:action ?: NSNull.null])
+        return invalid(@"action");
+    if (request[@"loginChoice"] && ![@[ @"on", @"off" ] containsObject:request[@"loginChoice"]])
+        return invalid(@"loginChoice");
+    if (request[@"loginObserved"] &&
+        ![@[ @"enabled", @"requires-approval", @"not-registered", @"unavailable" ]
+            containsObject:request[@"loginObserved"]])
+        return invalid(@"loginObserved");
+    if (request[@"allowActivation"] &&
+        CFGetTypeID((__bridge CFTypeRef)request[@"allowActivation"]) != CFBooleanGetTypeID())
+        return invalid(@"allowActivation");
+    for (NSString* field in @[ @"consent", @"consentWaived" ]) {
+        id values = request[field];
+        if (!values)
+            continue;
+        if (![values isKindOfClass:NSDictionary.class])
+            return invalid(field);
+        for (id kind in values) {
+            if (![@[ @"microphone", @"application-capture" ] containsObject:kind])
+                return invalid(field);
+            id value = values[kind];
+            if ([field isEqual:@"consentWaived"]
+                    ? CFGetTypeID((__bridge CFTypeRef)value) != CFBooleanGetTypeID()
+                    : ![@[
+                          @"authorized", @"denied", @"not-determined", @"restricted", @"unverified",
+                          @"timed-out"
+                      ] containsObject:value])
+                return invalid(field);
+        }
+    }
+    if ([@[ @"migrate", @"identity-account-finish" ] containsObject:action] &&
+        !request[@"loginChoice"])
+        return invalid(@"loginChoice");
+    if ([@[ @"status", @"identity-status" ] containsObject:action] && request.count != 2)
+        return invalid(@"request");
+    return nil;
+}
+namespace {
+// Bound the transport shape before Foundation conversion; no arbitrary nesting,
+// binary payload, numeric truthiness or unknown XPC type enters policy code.
+id requestValue(xpc_object_t value, unsigned depth = 0) {
+    const auto type = xpc_get_type(value);
+    if (type == XPC_TYPE_STRING) {
+        const auto length = xpc_string_get_length(value);
+        return length <= 64 ? [[NSString alloc] initWithBytes:xpc_string_get_string_ptr(value)
+                                                       length:length
+                                                     encoding:NSUTF8StringEncoding]
+                                  ?: NSNull.null
+                            : NSNull.null;
+    }
+    if (type == XPC_TYPE_BOOL)
+        return @(xpc_bool_get_value(value));
+    if (type == XPC_TYPE_UINT64 && depth == 0)
+        return @(xpc_uint64_get_value(value));
+    if (type == XPC_TYPE_DICTIONARY && depth < 1 && xpc_dictionary_get_count(value) <= 2) {
+        NSMutableDictionary* result = [NSMutableDictionary dictionary];
+        xpc_dictionary_apply(value, ^bool(const char* key, xpc_object_t item) {
+            if (strlen(key) > 32)
+                return false;
+            NSString* field = [[NSString alloc] initWithBytes:key
+                                                       length:strlen(key)
+                                                     encoding:NSUTF8StringEncoding];
+            if (!field)
+                return false;
+            result[field] = requestValue(item, depth + 1);
+            return true;
+        });
+        return result.count == xpc_dictionary_get_count(value) ? result : NSNull.null;
+    }
+    return NSNull.null;
+}
+} // namespace
+NSDictionary* audioMaintenanceRequestFromXPC(xpc_object_t message) {
+    if (xpc_get_type(message) != XPC_TYPE_DICTIONARY || xpc_dictionary_get_count(message) > 8)
+        return nil;
+    NSMutableDictionary* request = [NSMutableDictionary dictionary];
+    __block bool valid = true;
+    xpc_dictionary_apply(message, ^bool(const char* key, xpc_object_t value) {
+        if (strlen(key) > 32) {
+            valid = false;
+            return false;
+        }
+        NSString* field = [[NSString alloc] initWithBytes:key
+                                                   length:strlen(key)
+                                                 encoding:NSUTF8StringEncoding];
+        if (!field) {
+            valid = false;
+            return false;
+        }
+        request[field] = requestValue(value);
+        return true;
+    });
+    return valid ? request : nil;
+}
 NSDictionary* audioMaintenanceFailureResult(const std::exception& error) {
     if (const auto* rolledBack = dynamic_cast<const AudioMaintenanceRolledBack*>(&error))
         return rolledBack->result();
@@ -75,22 +193,26 @@ void serveAudioMaintenance() {
             };
             struct stat console{};
             const char* action = xpc_dictionary_get_string(message, "action");
-            auto version = xpc_dictionary_get_value(message, "version");
-            const bool valid =
-                !stat("/dev/console", &console) && console.st_uid >= 501 &&
-                xpc_connection_get_euid(peer) == console.st_uid &&
-                xpc_dictionary_get_count(message) == 2 && version &&
-                xpc_get_type(version) == XPC_TYPE_UINT64 &&
-                xpc_dictionary_get_uint64(message, "version") == 1 && action &&
-                (std::string_view(action) == "install" || std::string_view(action) == "update" ||
-                 std::string_view(action) == "repair" || std::string_view(action) == "activate" ||
-                 std::string_view(action) == "status" ||
-                 std::string_view(action) == "identity-status");
-            if (!valid) {
+            NSDictionary* request = audioMaintenanceRequestFromXPC(message);
+            const bool authorized = !stat("/dev/console", &console) && console.st_uid >= 501 &&
+                                    xpc_connection_get_euid(peer) == console.st_uid;
+            if (!authorized) {
                 respond(
-                    @{@"ok" : @NO,
-                      @"detail" : @"Audio maintenance request was rejected."},
+                    @{
+                        @"ok" : @NO,
+                        @"code" : @"maintenance-caller-rejected",
+                        @"detail" : @"Audio maintenance request was rejected."
+                    },
                     false);
+                return;
+            }
+            NSDictionary* invalid = request ? validateAudioMaintenanceRequest(request) : @{
+                @"ok" : @NO,
+                @"code" : @"invalid-maintenance-request",
+                @"detail" : @"Audio maintenance request was rejected."
+            };
+            if (invalid) {
+                respond(invalid, false);
                 return;
             }
             if (NSDictionary* immediate = audioMaintenanceRequestAdmission(action, *busy)) {
@@ -119,8 +241,10 @@ void serveAudioMaintenance() {
                             verifyAudioPayload("/Applications/LoopZ.app");
                             AppLog::shared().info("helper", "app payload verified; starting file "
                                                             "transaction");
-                            const auto result = maintainAudioComponents("/Applications/LoopZ.app",
-                                                                        activate, console.st_uid);
+                            const auto result = maintainAudioComponents(
+                                "/Applications/LoopZ.app",
+                                activate || [request[@"allowActivation"] isEqual:@YES],
+                                console.st_uid, request);
                             AppLog::shared().log(
                                 [result[@"ok"] isEqual:@YES] ? LogLevel::Info : LogLevel::Error,
                                 "helper",

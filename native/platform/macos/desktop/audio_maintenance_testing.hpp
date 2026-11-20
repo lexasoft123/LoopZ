@@ -29,6 +29,7 @@ struct AudioMaintenanceFixture {
     std::string accountName; // Optional private Users/<name> console account.
     bool migrateApplicationCapture{false};
     bool migrateIdentity{false};
+    NSDictionary* request{nil}; // Validated request fixture, never transport-selected hooks.
     IdentityMaintenanceSources identitySources;
     std::function<NSDictionary*(NSString*)> identityAccount;
     std::function<NSDictionary*()> identityConsent;
@@ -39,6 +40,8 @@ struct AudioMaintenanceFixture {
     std::function<void()> activate;
     std::function<void(NSDictionary*)> restoreDefaults;
     std::function<void(const char*)> checkpoint;
+    std::function<void()>
+        identityOwnershipChange; // Observe only, after stat guards, before fchown.
 };
 NSDictionary* maintainAudioComponents(const std::filesystem::path& app, bool allowAudioActivation,
                                       uid_t expectedUser, AudioMaintenanceFixture& fixture);

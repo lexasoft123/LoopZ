@@ -158,12 +158,12 @@ NSDictionary* identityAccountAction(NSString* action, IdentityAccountOperations&
         if ([record[@"legacyLogin"] intValue] == 3)
             return identityPending(@"legacy-login-status-unavailable");
         if ([record[@"legacyLogin"] intValue] == 2)
-            return identityPending(@"approval-required");
+            return identityPending(@"login-item-approval-required");
         if ([record[@"legacyLogin"] intValue] == 1 && op.loginStatus(false) != 1)
             op.loginChange(false, true);
         const int status = op.loginStatus(false);
         if (status == 2)
-            return identityPending(@"approval-required");
+            return identityPending(@"login-item-approval-required");
         check([record[@"legacyLogin"] intValue] != 1 || status == 1);
         return @{@"ok" : @YES};
     }
@@ -185,7 +185,7 @@ NSDictionary* identityAccountAction(NSString* action, IdentityAccountOperations&
         // Never remove the old item until its replacement is observed enabled.
         if (!op.preferencesOnly && [record[@"legacyLogin"] intValue] == 1) {
             if (op.loginStatus(false) != 1)
-                return identityPending(@"approval-required", false);
+                return identityPending(@"login-item-approval-required", false);
             op.loginChange(true, false);
             if (op.loginStatus(true) == 1 || op.loginStatus(true) == 2)
                 return identityPending(@"legacy-login-retirement-pending", false);

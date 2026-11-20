@@ -208,6 +208,51 @@ void productionRecoveryStates() {
         assert([installationJSON(probe())[@"consentRepromptExpected"] isEqual:@YES]);
     }
     fs::remove_all(identityContext.parent_path());
+    const auto bridge = paths.components.daemon.parent_path() / LOOPZ_ID_LEGACY_BRIDGE_PLIST;
+    std::ofstream(bridge) << "legacy bridge";
+    if (std::string_view(LOOPZ_ID_BUNDLES_EDITOR) == LOOPZ_ID_TARGET_BUNDLES_EDITOR)
+        assert(probe().identityMigrationState == "consent-reprompt-expected");
+    fs::remove(bridge);
+    paths.document = f.root / "account/Library/Application Support/LoopZ/routes.json";
+    const auto legacyPreferences =
+        f.root / "account/Library/Preferences/" LOOPZ_ID_LEGACY_EDITOR_DEFAULTS_SUITE ".plist";
+    fs::create_directories(legacyPreferences.parent_path());
+    std::ofstream(legacyPreferences) << "legacy defaults";
+    std::ofstream(support / "identity-machine-receipt.plist") << "advisory presence";
+    if (std::string_view(LOOPZ_ID_BUNDLES_EDITOR) == LOOPZ_ID_TARGET_BUNDLES_EDITOR)
+        assert(probe().identityMigrationState == "account-finish-required");
+    const auto targetPreferences = legacyPreferences.parent_path() /
+                                   LOOPZ_ID_TARGET_DEFAULTS_SUITES_EDITOR_STANDARD_DOMAIN ".plist";
+    const auto saveProbePlist = [](const fs::path& path, NSDictionary* value) {
+        fs::create_directories(path.parent_path());
+        NSData* bytes =
+            [NSPropertyListSerialization dataWithPropertyList:value
+                                                       format:NSPropertyListBinaryFormat_v1_0
+                                                      options:0
+                                                        error:nil];
+        assert([bytes writeToFile:@(path.c_str()) atomically:YES]);
+        fs::permissions(path, fs::perms::owner_read | fs::perms::owner_write);
+    };
+    saveProbePlist(targetPreferences, @{@"LoopZIdentityPreferencesCopiedV1" : @YES});
+    if (std::string_view(LOOPZ_ID_BUNDLES_EDITOR) == LOOPZ_ID_TARGET_BUNDLES_EDITOR)
+        assert(probe().identityMigrationState.empty());
+    // A copied-defaults marker cannot hide a still-legacy Session job.
+    const auto accountJob = paths.document.parent_path() / "Session/engine.plist";
+    saveProbePlist(accountJob, @{@"Label" : @LOOPZ_ID_LEGACY_SESSION_JOB_LABEL});
+    if (std::string_view(LOOPZ_ID_BUNDLES_EDITOR) == LOOPZ_ID_TARGET_BUNDLES_EDITOR)
+        assert(probe().identityMigrationState == "account-finish-required");
+    fs::remove(targetPreferences);
+    saveProbePlist(
+        accountJob, @{
+            @"Label" : @LOOPZ_ID_TARGET_LAUNCHD_LABELS_USER_SESSION,
+            @"ProgramArguments" :
+                @[ @((paths.preferredEngine / "Contents/MacOS/LoopZ Engine").c_str()) ]
+        });
+    if (std::string_view(LOOPZ_ID_BUNDLES_EDITOR) == LOOPZ_ID_TARGET_BUNDLES_EDITOR)
+        assert(probe().identityMigrationState.empty());
+    fs::remove(accountJob);
+    fs::remove(support / "identity-machine-receipt.plist");
+    paths.document.clear();
     paths.migrateIdentity = false;
     for (const char* marker : {"restart-required", "activation-required.plist"}) {
         std::ofstream(support / marker) << "fixture";

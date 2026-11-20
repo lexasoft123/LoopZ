@@ -465,7 +465,7 @@ struct MaintenanceFixture : Fixture {
                     @"document" : document,
                     @"runtime" : @{
                         @"started" : @YES,
-                        @"restored" : @YES,
+                        @"restored" : @(!(captureFails && newJob()) && !(consentLost && newJob())),
                         @"optionalTiming" : NSNull.null,
                         @"hardware" : @{
                             @"routingBufferFrames" : @128,
@@ -475,7 +475,9 @@ struct MaintenanceFixture : Fixture {
                             ]
                         },
                         @"permissions" : @{
-                            @"microphone" : consentLost && newJob() ? @"not-determined" : baseline
+                            @"microphone" : consentLost && newJob() ? @"not-determined" : baseline,
+                            @"applicationCapture" : captureFails && newJob() ? @"unverified"
+                                                                             : @"authorized"
                         },
                         @"sources" : applications ? @[ @{
                             @"kind" : @"application",
@@ -741,6 +743,559 @@ struct IdentityMaintenanceFixture : MaintenanceFixture {
     }
 };
 
+NSDictionary* migrationRequest(NSString* action = @"migrate", NSDictionary* waived = @{}) {
+    return @{
+        @"version" : @1,
+        @"action" : action,
+        @"loginChoice" : @"off",
+        @"loginObserved" : @"requires-approval",
+        @"consent" : @{@"microphone" : @"authorized", @"application-capture" : @"authorized"},
+        @"consentWaived" : waived
+    };
+}
+void identityRequestRegressions() {
+    // Exercise the actual transport decoder, not just Foundation fixtures.
+    for (int invalid = 0; invalid <= 6; ++invalid) {
+        auto message = xpc_dictionary_create(nullptr, nullptr, 0);
+        xpc_dictionary_set_uint64(message, "version", 1);
+        xpc_dictionary_set_string(message, "action", "migrate");
+        xpc_dictionary_set_string(message, "loginChoice", "on");
+        auto consent = xpc_dictionary_create(nullptr, nullptr, 0);
+        xpc_dictionary_set_string(consent, "microphone", "authorized");
+        xpc_dictionary_set_value(message, "consent", consent);
+        if (invalid == 1)
+            xpc_dictionary_set_bool(message, "version", true);
+        if (invalid == 2)
+            xpc_dictionary_set_int64(consent, "microphone", 1);
+        if (invalid == 3)
+            xpc_dictionary_set_string(consent, "camera", "authorized");
+        if (invalid == 4)
+            xpc_dictionary_set_bool(message, "extra", true);
+        if (invalid == 5)
+            xpc_dictionary_set_bool(message, "\xff", true);
+        if (invalid == 6)
+            xpc_dictionary_set_bool(consent, "\xff", true);
+        assert((validateAudioMaintenanceRequest(audioMaintenanceRequestFromXPC(message)) != nil) ==
+               (invalid != 0));
+    }
+    assert(!validateAudioMaintenanceRequest(migrationRequest()));
+    for (NSString* action in
+         @[ @"repair", @"install", @"update", @"activate", @"status", @"identity-status" ])
+        assert(!validateAudioMaintenanceRequest(@{@"version" : @1, @"action" : action}));
+    for (NSDictionary* invalid in @[
+             @{@"extra" : @YES},
+             @{@"version" : @YES},
+             @{@"version" : @2}, @{@"action" : @"finish"},
+             @{@"loginChoice" : @YES}, @{@"loginChoice" : @"auto"}, @{@"loginChoice" : NSNull.null},
+             @{@"loginObserved" : @"unknown"},
+             @{@"allowActivation" : @1},
+             @{@"consent" : @[]},
+             @{@"consent" : @{@"camera" : @"authorized"}},
+             @{@"consent" : @{@"microphone" : @YES}},
+             @{@"consent" : @{@"microphone" : @"granted"}},
+             @{@"consentWaived" : @YES},
+             @{@"consentWaived" : @{@"microphone" : @1}},
+             @{@"consentWaived" : @{@"camera" : @YES}}
+         ]) {
+        NSMutableDictionary* request = [migrationRequest() mutableCopy];
+        [request addEntriesFromDictionary:invalid];
+        NSDictionary* result = validateAudioMaintenanceRequest(request);
+        assert([result[@"code"] isEqual:@"invalid-maintenance-request"] &&
+               [result[@"detail"] length]);
+    }
+    for (NSString* value in @[
+             @"authorized", @"denied", @"not-determined", @"restricted", @"unverified", @"timed-out"
+         ]) {
+        NSMutableDictionary* request = [migrationRequest() mutableCopy];
+        request[@"consent"] = @{@"microphone" : value};
+        assert(!validateAudioMaintenanceRequest(request));
+    }
+    assert(validateAudioMaintenanceRequest(
+        @{@"version" : @1,
+          @"action" : @"identity-account-finish"}));
+    assert(validateAudioMaintenanceRequest(
+        @{@"version" : @1,
+          @"action" : @"status",
+          @"consent" : @{}}));
+    if (!targetIdentityBuild)
+        return;
+    // W10: simply asking for activation cannot poison the marker consumed by 0.2.3.
+    {
+        IdentityMaintenanceFixture f;
+        f.adapters.request = migrationRequest();
+        auto result = f.run();
+        assert([result[@"code"] isEqual:@"activation-required"]);
+        assert(!fs::exists(f.support / "activation-required.plist"));
+        assert(f.stops == 0 && f.activations == 0 && f.permissionQueries == 0);
+    }
+    // Missing evidence, denial, timeout and a waiver for the wrong kind fail before mutation.
+    for (NSString* kind in @[ @"microphone", @"application-capture" ])
+        for (NSString* evidence in @[
+                 @"denied", @"unverified", @"timed-out", @"not-determined", @"restricted",
+                 @"missing"
+             ])
+            for (bool waiver : {false, true}) {
+                const bool application = [kind isEqual:@"application-capture"];
+                IdentityMaintenanceFixture f(application);
+                NSMutableDictionary* request = [migrationRequest() mutableCopy];
+                NSMutableDictionary* evidenceByKind =
+                    [@{@"microphone" : @"authorized", @"application-capture" : @"authorized"}
+                        mutableCopy];
+                if ([evidence isEqual:@"missing"])
+                    [evidenceByKind removeObjectForKey:kind];
+                else
+                    evidenceByKind[kind] = evidence;
+                request[@"consent"] = evidenceByKind;
+                request[@"consentWaived"] =
+                    waiver
+                        ? @{kind : @YES}
+                        : @{application ? @"microphone" : @"application-capture" : @YES};
+                f.adapters.request = request;
+                f.consentLost = !application;
+                f.captureFails = application;
+                auto result = f.run(true);
+                if (waiver) {
+                    if (![result[@"identityMigrated"] isEqual:@YES])
+                        std::fprintf(stderr, "waiver fixture kind=%s evidence=%s result=%s\n",
+                                     kind.UTF8String, evidence.UTF8String, json(result).c_str());
+                    assert([result[@"identityMigrated"] isEqual:@YES]);
+                    assert([result[@"consentWaived"][kind] isEqual:@YES]);
+                    assert([result[@"consentWaived"] count] == 1);
+                } else {
+                    assert([result[@"code"] isEqual:@"consent-reprompt-expected"]);
+                    assert(f.stops == 0 && f.activations == 0);
+                }
+                assert(f.permissionQueries ==
+                       0); // W3: never query helper-attributed microphone state.
+            }
+    // The editor request cannot substitute for evidence from the running target.
+    for (bool application : {false, true}) {
+        IdentityMaintenanceFixture f(application);
+        f.adapters.request = migrationRequest();
+        f.adapters.checkpoint = [&](const char* phase) {
+            if (std::string_view(phase) == "identity-user-started") {
+                f.consentLost = !application;
+                f.captureFails = application;
+            }
+        };
+        auto result = f.run(true);
+        assert([result[@"code"] isEqual:@"consent-reprompt-expected"]);
+        assert([result[@"rollbackCompleted"] isEqual:@YES]);
+        assert(!fs::exists(f.support / "identity-machine-receipt.plist"));
+        assert(f.permissionQueries == 0);
+    }
+    // A grant lost after restore still cannot pass the final pre-retirement check.
+    {
+        IdentityMaintenanceFixture f;
+        f.adapters.request = migrationRequest();
+        bool targetStarted = false;
+        int queries = 0;
+        f.adapters.checkpoint = [&](const char* phase) {
+            if (std::string_view(phase) == "identity-user-started")
+                targetStarted = true;
+        };
+        f.adapters.command = [&](const auto& args, bool) {
+            auto result = f.executeIdentity(args);
+            if (targetStarted && args.back() == "--routing-status" && ++queries == 2) {
+                NSMutableDictionary* state = [NSJSONSerialization
+                    JSONObjectWithData:[@(result.output.c_str())
+                                           dataUsingEncoding:NSUTF8StringEncoding]
+                               options:NSJSONReadingMutableContainers
+                                 error:nil];
+                state[@"runtime"][@"permissions"][@"microphone"] = @"denied";
+                result.output = json(state);
+            }
+            return result;
+        };
+        assert([f.run(true)[@"code"] isEqual:@"consent-reprompt-expected"]);
+        assert(!fs::exists(f.support / "identity-machine-receipt.plist"));
+    }
+    // A restored graph is not an application-capture permission receipt. WP5
+    // must provide the explicit runtime field; omission fails closed.
+    {
+        IdentityMaintenanceFixture f(true);
+        f.adapters.request = migrationRequest();
+        bool targetStarted = false;
+        f.adapters.checkpoint = [&](const char* phase) {
+            if (std::string_view(phase) == "identity-user-started")
+                targetStarted = true;
+        };
+        f.adapters.command = [&](const auto& args, bool) {
+            auto result = f.executeIdentity(args);
+            if (targetStarted && args.back() == "--routing-status") {
+                NSMutableDictionary* state = [[NSJSONSerialization
+                    JSONObjectWithData:[@(result.output.c_str())
+                                           dataUsingEncoding:NSUTF8StringEncoding]
+                               options:NSJSONReadingMutableContainers
+                                 error:nil] mutableCopy];
+                [state[@"runtime"][@"permissions"] removeObjectForKey:@"applicationCapture"];
+                result.output = json(state);
+            }
+            return result;
+        };
+        assert([f.run(true)[@"code"] isEqual:@"consent-reprompt-expected"]);
+        assert(!fs::exists(f.support / "identity-machine-receipt.plist"));
+    }
+    for (NSString* choice in @[ @"on", @"off" ]) {
+        IdentityMaintenanceFixture f;
+        NSMutableDictionary* request = [migrationRequest() mutableCopy];
+        request[@"loginChoice"] = choice;
+        request[@"allowActivation"] = @YES;
+        f.adapters.request = request;
+        auto result = f.run();
+        assert([result[@"identityMigrated"] isEqual:@YES] &&
+               [result[@"loginChoice"] isEqual:choice]);
+        assert(f.activations == 1);
+    }
+    // Approval belongs to the editor's Login Item; helper defaults-only work proceeds.
+    {
+        IdentityMaintenanceFixture f;
+        f.registrationResult = 2;
+        f.adapters.request = migrationRequest();
+        assert([f.run(true)[@"identityMigrated"] isEqual:@YES]);
+        assert(f.registrations == 0 && f.legacyLogin == 1 && f.targetLogin == 0);
+        assert([readPlist(f.support / "identity-account-receipts/home.plist")[@"loginChoice"]
+            isEqual:@"off"]);
+    }
+    std::puts("identity request and target-session consent regressions passed");
+}
+// Move the private fixture's console account to a dormant home. No real account,
+// launchd service, preferences or privacy database is involved.
+void selectDormantAccount(IdentityMaintenanceFixture& f, bool job = true) {
+    const auto dormantJob = f.addOtherAccount("dormant", false);
+    const auto dormantRoutes = dormantJob.parent_path().parent_path() / "routes.json";
+    put(dormantRoutes, get(f.routes));
+    fs::copy_file(dormantRoutes, dormantRoutes.string() + ".backup");
+    assert([f.run(true)[@"identityMigrated"] isEqual:@YES]);
+    [f.jobs removeObjectForKey:@((std::string("gui/") + std::to_string(getuid()) +
+                                  "/" LOOPZ_ID_TARGET_LAUNCHD_LABELS_USER_SESSION)
+                                     .c_str())];
+    f.loaded = false;
+    f.adapters.accountName = "dormant";
+    f.job = dormantJob;
+    f.routes = dormantRoutes;
+    f.account.snapshot =
+        dormantJob.parent_path().parent_path() / "identity-defaults-rollback.plist";
+    if (!job)
+        fs::remove_all(dormantJob.parent_path());
+    f.adapters.request = migrationRequest(
+        @"identity-account-finish", job ? @{}
+                                        : @{@"microphone" : @YES});
+    [f.defaults
+        removePersistentDomainForName:@LOOPZ_ID_TARGET_DEFAULTS_SUITES_EDITOR_STANDARD_DOMAIN];
+    [f.defaults setPersistentDomain:@{@"dormantOnly" : @"kept"}
+                            forName:@LOOPZ_ID_LEGACY_EDITOR_DEFAULTS_SUITE];
+    f.phases.clear();
+}
+void identityNoSessionConsentPreflightRegressions() {
+    if (!targetIdentityBuild)
+        return;
+    for (bool application : {false, true})
+        for (bool accountFinish : {false, true}) {
+            IdentityMaintenanceFixture f(application);
+            if (accountFinish)
+                selectDormantAccount(f, false);
+            else {
+                [f.jobs removeObjectForKey:@((std::string("gui/") + std::to_string(getuid()) +
+                                              "/" LOOPZ_ID_LEGACY_SESSION_JOB_LABEL)
+                                                 .c_str())];
+                f.loaded = false;
+                fs::remove_all(f.job.parent_path());
+            }
+            f.adapters.request =
+                migrationRequest(accountFinish ? @"identity-account-finish" : @"migrate");
+            const auto driver = get(f.installedDriver / "binary");
+            const auto broker = get(f.support / "loopz-routing-broker");
+            const auto routes = get(f.routes), backup = get(f.routes.string() + ".backup");
+            const int activations = f.activations, stops = f.stops, bootstraps = f.bootstraps;
+            auto result = f.run(true);
+            assert([result[@"code"] isEqual:@"consent-reprompt-expected"]);
+            assert([result[@"preMigrationConsentRequired"] isEqual:@YES]);
+            assert([result[@"consentWaiverRequired"] isEqual:@YES]);
+            assert([result[@"requiredConsentWaivers"]
+                isEqual:@[ application ? @"application-capture" : @"microphone" ]]);
+            assert(f.activations == activations && f.stops == stops && f.bootstraps == bootstraps);
+            assert(f.phases.empty());
+            assert(get(f.installedDriver / "binary") == driver &&
+                   get(f.support / "loopz-routing-broker") == broker);
+            assert(get(f.routes) == routes && get(f.routes.string() + ".backup") == backup);
+            assert(!fs::exists(f.support / "activation-required.plist"));
+            assert(!fs::exists(f.support / "identity-rollback-reload.plist"));
+            assert(!fs::exists(f.support / "identity-migration/context.plist"));
+            assert(!fs::exists(f.support / "identity-account-data/dormant/maintenance.plist"));
+            if (!accountFinish)
+                assert(!fs::exists(f.support / "identity-machine-receipt.plist") &&
+                       fs::exists(f.legacy));
+            else
+                assert(!fs::exists(f.support / "identity-account-receipts/dormant.plist"));
+            // A waiver for the other kind cannot bypass this preflight.
+            f.adapters.request = migrationRequest(
+                accountFinish ? @"identity-account-finish" : @"migrate",
+                @{application ? @"microphone" : @"application-capture" : @YES});
+            assert(
+                [f.run(true)[@"requiredConsentWaivers"] isEqual:result[@"requiredConsentWaivers"]]);
+            f.adapters.request = migrationRequest(
+                accountFinish ? @"identity-account-finish" : @"migrate",
+                @{application ? @"application-capture" : @"microphone" : @YES});
+            auto waived = f.run(true);
+            assert([waived[accountFinish ? @"accountDataMigrated" : @"identityMigrated"]
+                isEqual:@YES]);
+        }
+    std::puts("no-session consent preflight regressions passed");
+}
+void identityAccountFinishRegressions() {
+    if (!targetIdentityBuild)
+        return;
+    std::vector<std::string> phases;
+    {
+        IdentityMaintenanceFixture f;
+        selectDormantAccount(f);
+        const auto shared = get(f.support / "identity-machine-receipt.plist");
+        const int activations = f.activations;
+        auto result = f.run();
+        assert([result[@"accountDataMigrated"] isEqual:@YES]);
+        assert([readPlist(f.job)[@"Label"] isEqual:@LOOPZ_ID_TARGET_LAUNCHD_LABELS_USER_SESSION]);
+        assert(f.activations == activations &&
+               get(f.support / "identity-machine-receipt.plist") == shared);
+        assert([readPlist(f.support / "identity-account-receipts/dormant.plist")[@"uid"]
+            isEqual:@(getuid())]);
+        phases = f.phases;
+        assert([f.run()[@"accountDataMigrated"] isEqual:@YES]);
+    }
+    for (const auto& interrupted : phases) {
+        IdentityMaintenanceFixture f;
+        selectDormantAccount(f);
+        const auto otherHome = f.root / "home/Library/Application Support/LoopZ/routes.json";
+        const auto untouched = get(otherHome),
+                   shared = get(f.support / "identity-machine-receipt.plist");
+        bool hit = false;
+        f.adapters.checkpoint = [&](const char* phase) {
+            if (interrupted == phase) {
+                hit = true;
+                throw AudioMaintenanceInterruption();
+            }
+        };
+        try {
+            f.run();
+        } catch (const AudioMaintenanceInterruption&) {
+        }
+        assert(hit);
+        f.adapters.checkpoint = {};
+        [f.jobs removeObjectForKey:@((std::string("gui/") + std::to_string(getuid()) +
+                                      "/" LOOPZ_ID_TARGET_LAUNCHD_LABELS_USER_SESSION)
+                                         .c_str())];
+        f.loaded = false; // Session gone across helper interruption/reboot.
+        assert([f.run()[@"accountDataMigrated"] isEqual:@YES]);
+        if (interrupted != "identity-data-finished")
+            assert(f.loaded);
+        assert(get(otherHome) == untouched &&
+               get(f.support / "identity-machine-receipt.plist") == shared);
+        assert(!fs::exists(f.support / "identity-account-data/dormant/context.plist"));
+    }
+    // Data-only and defaults-only accounts finish without a shared transaction or audio reload.
+    for (bool graph : {false, true}) {
+        IdentityMaintenanceFixture f;
+        selectDormantAccount(f, false);
+        if (!graph) {
+            fs::remove(f.routes);
+            fs::remove(f.routes.string() + ".backup");
+        }
+        const int activations = f.activations;
+        assert([f.run()[@"accountDataMigrated"] isEqual:@YES]);
+        assert(f.activations == activations);
+    }
+    for (const auto* type : {"hard-link", "symlink", "fifo", "directory"}) {
+        IdentityMaintenanceFixture f;
+        selectDormantAccount(f);
+        const auto victim = f.root / "victim";
+        put(victim, get(f.routes));
+        bool hit = false, ownershipAttempted = false;
+        f.adapters.identityOwnershipChange = [&] {
+            ownershipAttempted = true;
+        };
+        f.adapters.checkpoint = [&](const char* phase) {
+            if (std::string_view(phase) != "identity-data-before-ownership")
+                return;
+            hit = true;
+            fs::remove(f.routes);
+            if (std::string_view(type) == "hard-link")
+                fs::create_hard_link(victim, f.routes);
+            else if (std::string_view(type) == "symlink")
+                fs::create_symlink(victim, f.routes);
+            else if (std::string_view(type) == "directory")
+                fs::create_directory(f.routes);
+            else
+                assert(!mkfifo(f.routes.c_str(), 0600));
+        };
+        bool refused = false;
+        try {
+            f.run();
+        } catch (const std::exception& e) {
+            refused =
+                std::string(e.what()).find("ownership could not be preserved") != std::string::npos;
+        }
+        assert(hit && refused);
+        assert(!ownershipAttempted);
+        assert(!fs::exists(f.support / "identity-account-receipts/dormant.plist"));
+    }
+    {
+        IdentityMaintenanceFixture f;
+        selectDormantAccount(f);
+        f.adapters.checkpoint = [&](const char* phase) {
+            if (std::string_view(phase) == "identity-data-user-started")
+                f.foreignArguments = true;
+        };
+        rejects([&] {
+            f.run();
+        });
+        assert(!fs::exists(f.support / "identity-account-receipts/dormant.plist"));
+    }
+    for (bool waiver : {false, true}) {
+        IdentityMaintenanceFixture f;
+        selectDormantAccount(f);
+        f.adapters.request =
+            migrationRequest(@"identity-account-finish", waiver
+                                                             ? @{@"microphone" : @YES}
+                                                             : @{});
+        f.consentLost = true;
+        auto result = f.run();
+        if (waiver)
+            assert([result[@"accountDataMigrated"] isEqual:@YES]);
+        else {
+            assert([result[@"code"] isEqual:@"consent-reprompt-expected"]);
+            assert([readPlist(f.job)[@"Label"] isEqual:@LOOPZ_ID_LEGACY_SESSION_JOB_LABEL]);
+            assert(!fs::exists(f.support / "identity-account-receipts/dormant.plist"));
+        }
+    }
+    {
+        IdentityMaintenanceFixture f;
+        selectDormantAccount(f);
+        f.adapters.checkpoint = [](const char* phase) {
+            if (std::string_view(phase) == "identity-data-committed-before-observed")
+                throw AudioMaintenanceInterruption();
+        };
+        try {
+            f.run();
+        } catch (const AudioMaintenanceInterruption&) {
+        }
+        bool observed = false;
+        f.adapters.checkpoint = [&](const char* phase) {
+            if (std::string_view(phase) == "identity-data-commit-observed") {
+                observed = true;
+                assert([readPlist(f.support /
+                                  "identity-account-data/dormant/context.plist")[@"committed"]
+                    isEqual:@YES]);
+                throw AudioMaintenanceInterruption();
+            }
+        };
+        try {
+            f.run();
+        } catch (const AudioMaintenanceInterruption&) {
+        }
+        assert(observed);
+        f.adapters.checkpoint = {};
+        assert([f.run()[@"accountDataMigrated"] isEqual:@YES]);
+    }
+    {
+        IdentityMaintenanceFixture f;
+        selectDormantAccount(f);
+        f.adapters.checkpoint = [](const char* phase) {
+            if (std::string_view(phase) == "identity-data-snapshot")
+                throw AudioMaintenanceInterruption();
+        };
+        try {
+            f.run();
+        } catch (const AudioMaintenanceInterruption&) {
+        }
+        f.adapters.checkpoint = {};
+        fs::remove_all(f.job.parent_path());
+        bool refusedMissingDirectory = false;
+        try {
+            f.run();
+        } catch (const std::exception& e) {
+            refusedMissingDirectory =
+                std::string(e.what()).find("account session directory is unavailable") !=
+                std::string::npos;
+        }
+        assert(refusedMissingDirectory);
+        assert(!fs::exists(f.support / "identity-account-receipts/dormant.plist"));
+    }
+    // P3 journals lack request/state/job fields. Reconstruct required consent
+    // after file recovery; an old committed flag never substitutes for a grant.
+    for (bool committed : {false, true})
+        for (NSString* interrupted :
+             @[ @"none", @"identity-data-request-upgraded", @"identity-data-state-upgraded" ]) {
+            IdentityMaintenanceFixture f;
+            selectDormantAccount(f, false);
+            const auto directory = f.support / "identity-account-data/dormant";
+            fs::create_directories(directory);
+            chmod(directory.parent_path().c_str(), 0700);
+            chmod(directory.c_str(), 0700);
+            writePlist(
+                directory / "context.plist", @{
+                    @"uid" : @(getuid()),
+                    @"home" : @((f.root / "Users/dormant").c_str()),
+                    @"routes" : @YES,
+                    @"backup" : @YES,
+                    @"committed" : @(committed)
+                });
+            const bool interrupt = ![interrupted isEqual:@"none"];
+            f.adapters.request =
+                migrationRequest(@"identity-account-finish", interrupt
+                                                                 ? @{@"microphone" : @YES}
+                                                                 : @{});
+            bool hit = false;
+            f.adapters.checkpoint = [&](const char* phase) {
+                if (interrupted.UTF8String == std::string_view(phase)) {
+                    hit = true;
+                    throw AudioMaintenanceInterruption();
+                }
+            };
+            if (interrupt) {
+                try {
+                    f.run();
+                } catch (const AudioMaintenanceInterruption&) {
+                }
+                assert(hit);
+            } else {
+                assert([f.run()[@"code"] isEqual:@"consent-reprompt-expected"]);
+                assert(!fs::exists(f.support / "identity-account-receipts/dormant.plist"));
+            }
+            f.adapters.checkpoint = {};
+            f.adapters.request = migrationRequest(
+                @"identity-account-finish",
+                @{@"microphone" : @YES});
+            assert([f.run()[@"accountDataMigrated"] isEqual:@YES]);
+            assert(!fs::exists(directory / "context.plist"));
+        }
+    for (const auto* interrupted :
+         {"identity-data-committed-before-observed", "identity-data-committed-session-started",
+          "identity-data-defaults-committed"}) {
+        IdentityMaintenanceFixture f;
+        selectDormantAccount(f);
+        f.adapters.checkpoint = [&](const char* phase) {
+            if (std::string_view(phase) == interrupted)
+                throw AudioMaintenanceInterruption();
+        };
+        try {
+            f.run();
+        } catch (const AudioMaintenanceInterruption&) {
+        }
+        f.adapters.checkpoint = {};
+        NSMutableDictionary* request = [migrationRequest(@"identity-account-finish") mutableCopy];
+        request[@"loginChoice"] = @"on";
+        f.adapters.request = request;
+        auto result = f.run();
+        assert([result[@"accountDataMigrated"] isEqual:@YES] &&
+               [result[@"loginChoice"] isEqual:@"on"]);
+        assert([readPlist(f.support / "identity-account-receipts/dormant.plist")[@"loginChoice"]
+            isEqual:@"on"]);
+    }
+    std::printf(
+        "identity account finish: %zu interruption checkpoints and hostile publications passed\n",
+        phases.size());
+}
+
 void identityMigrationRegressions() {
 #if LOOPZ_MIGRATE_IDENTITY
     assert(kMigrateIdentity && targetIdentityBuild);
@@ -878,7 +1433,7 @@ void identityMigrationRegressions() {
         [f.jobs removeObjectForKey:@(uidLabel.c_str())];
         f.loaded = false;
         assert([f.run(true)[@"identityMigrated"] isEqual:@YES]);
-        assert(f.bootstraps == 0 && !f.loaded);
+        assert(f.bootstraps == 1 && f.loaded);
     }
     {
         IdentityMaintenanceFixture f;
@@ -894,7 +1449,8 @@ void identityMigrationRegressions() {
         IdentityMaintenanceFixture f;
         f.registrationResult = 2;
         auto result = f.run(true);
-        assert([result[@"ok"] isEqual:@NO] && [result[@"code"] isEqual:@"approval-required"]);
+        assert([result[@"ok"] isEqual:@NO] &&
+               [result[@"code"] isEqual:@"login-item-approval-required"]);
         f.assertLegacy();
         assert(f.stops == 0 && f.activations == 0 && f.targetLogin == 2);
         f.targetLogin = 1;
@@ -909,7 +1465,7 @@ void identityMigrationRegressions() {
                 f.baseline = permission;
         };
         auto pending = f.run(true);
-        assert([pending[@"code"] isEqual:@"activation-required"]);
+        assert([pending[@"code"] isEqual:@"consent-reprompt-expected"]);
         assert([pending[@"consentRepromptExpected"] isEqual:@YES]);
         f.assertLegacy();
     }
@@ -1256,6 +1812,12 @@ void identityReviewRegressions() {
                                          .c_str())];
         f.loaded = false;
         fs::remove_all(f.job.parent_path());
+        f.adapters.request = @{
+            @"version" : @1,
+            @"action" : @"migrate",
+            @"loginChoice" : @"off",
+            @"consentWaived" : @{@"microphone" : @YES}
+        };
         assert([f.run(true)[@"identityMigrated"] isEqual:@YES]);
         assert(f.bootstraps == 0);
         assert([f.defaults
@@ -1451,6 +2013,12 @@ void identityRereviewRegressions() {
                                              .c_str())];
             f.loaded = false;
             fs::remove_all(f.job.parent_path());
+            f.adapters.request = @{
+                @"version" : @1,
+                @"action" : @"migrate",
+                @"loginChoice" : @"off",
+                @"consentWaived" : @{@"microphone" : @YES}
+            };
         }
         assert([f.run(true)[@"identityMigrated"] isEqual:@YES]);
         assert(fs::exists(f.support / "identity-account-receipts/home.plist"));
@@ -1635,7 +2203,7 @@ void identityThirdReviewRegressions() {
     {
         IdentityMaintenanceFixture f;
         f.registrationResult = 2;
-        assert([f.run(true)[@"code"] isEqual:@"approval-required"]);
+        assert([f.run(true)[@"code"] isEqual:@"login-item-approval-required"]);
         f.targetLogin = 1;
         f.adapters.checkpoint = [](const char* phase) {
             if (std::string_view(phase) == "identity-prepared")
@@ -1665,10 +2233,10 @@ void identityThirdReviewRegressions() {
         } else {
             f.adapters.identityAccount = [&](NSString* action) -> NSDictionary* {
                 if ([action isEqual:@"commit"])
-                    return identityPending(@"approval-required", false);
+                    return identityPending(@"login-item-approval-required", false);
                 return identityAccountAction(action, f.account);
             };
-            assert([f.run(true)[@"code"] isEqual:@"approval-required"]);
+            assert([f.run(true)[@"code"] isEqual:@"login-item-approval-required"]);
         }
         fs::create_directories(f.legacy);
         put(f.legacy / "recreated", "new user bundle");
@@ -1707,6 +2275,12 @@ void identityThirdReviewRegressions() {
                                          .c_str())];
         f.loaded = false;
         fs::remove_all(f.job.parent_path());
+        f.adapters.request = @{
+            @"version" : @1,
+            @"action" : @"migrate",
+            @"loginChoice" : @"off",
+            @"consentWaived" : @{@"microphone" : @YES}
+        };
         assert([f.run(true)[@"identityMigrated"] isEqual:@YES]);
     }
     std::puts("identity third-review regressions passed");
@@ -3168,6 +3742,9 @@ int main(int argc, const char* argv[]) {
             identityMachineFirstRegressions();
             identitySecondReviewRegressions();
             identityOpusReviewRegressions();
+            identityRequestRegressions();
+            identityAccountFinishRegressions();
+            identityNoSessionConsentPreflightRegressions();
             return 0;
         }
         if (argc == 3 && std::string_view(argv[1]) == "--identity-fixture") {
@@ -3219,6 +3796,9 @@ int main(int argc, const char* argv[]) {
         identityMachineFirstRegressions();
         identitySecondReviewRegressions();
         identityOpusReviewRegressions();
+        identityRequestRegressions();
+        identityAccountFinishRegressions();
+        identityNoSessionConsentPreflightRegressions();
         jobPublicationPinsTheUserDirectory();
         normalCommitAndIdempotency();
         interruptionRestoresOriginalAndMissingComponents();

@@ -88,9 +88,9 @@ class IdentityMigrationTests(unittest.TestCase):
     def test_pending_choices_keep_legacy(self):
         self.require_target()
         for scenario, code in (
-            ("approval", "approval-required"),
-            ("consent-denied", "activation-required"),
-            ("consent-not-determined", "activation-required"),
+            ("approval", "login-item-approval-required"),
+            ("consent-denied", "consent-reprompt-expected"),
+            ("consent-not-determined", "consent-reprompt-expected"),
             ("other-account", "other-account-active"),
             ("interrupted", "identity-recovered"),
         ):

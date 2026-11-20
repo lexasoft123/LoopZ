@@ -1,5 +1,6 @@
 #pragma once
 #import <Foundation/Foundation.h>
+#include <xpc/xpc.h>
 #include <algorithm>
 #include <atomic>
 #include <string_view>
@@ -108,6 +109,9 @@ inline NSDictionary* audioMaintenanceRequestAdmission(std::string_view action,
         };
     return nil;
 }
+// Pure boundary validation, shared with fixtures. Nil means valid.
+NSDictionary* validateAudioMaintenanceRequest(NSDictionary* request);
+NSDictionary* audioMaintenanceRequestFromXPC(xpc_object_t message);
 NSDictionary* requestAudioMaintenance(NSString* action);
 void serveAudioMaintenance();
 NSDictionary* audioMaintenanceIdentityStatus();

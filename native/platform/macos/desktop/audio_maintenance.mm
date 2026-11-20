@@ -5,6 +5,7 @@
 #include <sys/xattr.h>
 #include <loopz/macos/audio_host_identity.hpp>
 #include "audio_maintenance.hpp"
+#include "audio_maintenance_service.hpp"
 #include "app_log.hpp"
 #include "audio_maintenance_testing.hpp"
 #include "maintenance_files.hpp"
@@ -499,6 +500,8 @@ struct Session {
     NSDictionary* expectedJob{nil};
     bool loaded{false}, paused{false};
     NSDictionary* consent{nil};
+    NSDictionary* identityRequest{nil};
+    NSArray* identityConsentRequired{nil};
     bool applicationCapture{false};
     std::string savedRoutes;
     Session(uid_t user, fs::path folder)
@@ -1068,8 +1071,11 @@ void verifyAudioPayload(const fs::path& app) {
 }
 
 static NSDictionary* maintainAudioComponentsImpl(const fs::path& app, bool allowAudioActivation,
-                                                 uid_t expectedUser) {
+                                                 uid_t expectedUser, NSDictionary* request) {
     identityProofRenewalFailed = false;
+    if ([@[ @"identity-account-finish", @"migrate" ] containsObject:request[@"action"] ?: @""] &&
+        !(targetIdentityBuild && (fixture ? fixture->migrateIdentity : kMigrateIdentity)))
+        return identityPending(@"identity-migration-disabled");
     engine = preferred;
     require(fixture || (geteuid() == 0 && app == "/Applications/LoopZ.app"),
             "Audio maintenance needs administrator authorization.");
@@ -1129,6 +1135,7 @@ static NSDictionary* maintainAudioComponentsImpl(const fs::path& app, bool allow
                                                    ? fixture->root / "home"
                                                    : fixture->root / "Users" / fixture->accountName)
                                             : fs::path(user->pw_dir));
+    session.identityRequest = request;
     struct JobDirectory {
         int fd{-1};
         ~JobDirectory() {
@@ -1213,7 +1220,7 @@ static NSDictionary* maintainAudioComponentsImpl(const fs::path& app, bool allow
     if (targetIdentityBuild && (fixture ? fixture->migrateIdentity : kMigrateIdentity)) {
         NSDictionary* result = maintainIdentityComponents(
             session, jobDirectory.fd, payload, snapshot, allowAudioActivation, consoleGroup,
-            requireSameUser, identityDeferral);
+            requireSameUser, identityDeferral, request);
         if (result)
             return withIdentityDeferral(result);
         if ([identityDeferral[@"identityMigrationPending"] isEqual:@YES] &&
@@ -1740,8 +1747,15 @@ NSDictionary* audioMaintenanceIdentityStatus() {
         @"targetIdentityVerified" : @(migrated)
     };
 }
-NSDictionary* maintainAudioComponents(const fs::path& app, bool activate, uid_t user) {
-    NSMutableDictionary* result = [maintainAudioComponentsImpl(app, activate, user) mutableCopy];
+NSDictionary* maintainAudioComponents(const fs::path& app, bool activate, uid_t user,
+                                      NSDictionary* request) {
+    if (request)
+        if (NSDictionary* invalid = validateAudioMaintenanceRequest(request))
+            return invalid;
+    activate = activate || [request[@"allowActivation"] isEqual:@YES] ||
+               [request[@"action"] isEqual:@"activate"];
+    NSMutableDictionary* result =
+        [maintainAudioComponentsImpl(app, activate, user, request) mutableCopy];
     NSDictionary* status = audioMaintenanceIdentityStatus();
     result[@"identityMachineMigrated"] = status[@"identityMachineMigrated"];
     result[@"targetIdentityVerified"] = status[@"targetIdentityVerified"];
@@ -1785,6 +1799,6 @@ NSDictionary* maintainAudioComponents(const fs::path& app, bool activate, uid_t 
     daemon = injected.root / "LaunchDaemons/" LOOPZ_ID_LAUNCHD_PLISTS_ROUTING_DAEMON "";
     legacy = injected.root / "Applications/LoopZ Engine.app";
     accounts = injected.root / "Users";
-    return maintainAudioComponents(app, activate, user);
+    return maintainAudioComponents(app, activate, user, injected.request);
 }
 } // namespace loopz::macos

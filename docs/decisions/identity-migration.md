@@ -5,6 +5,9 @@ P4 owns the identity flip and gate decision. The default build still writes P1
 identities. [Identity recognition](identity-recognition.md) defines accepted
 versus written identities and frozen installed policies.
 
+The P4 helper contract at the end supersedes the P3 consent and account-admission
+policy below; the production migration gate remains off.
+
 ## Admission and preflight
 
 An explicit maintenance request in a target identity build can enter migration.
@@ -28,8 +31,10 @@ Before stopping a job or publishing a component, maintenance verifies the target
 Engine from the protected snapshot, checks required consent, and requires an
 explicit activation choice. Missing consent returns `consent-reprompt-expected`,
 `preMigrationConsentRequired: true`, and `requiredConsent`. A missing activation
-choice returns `activation-required` and records the existing activation marker;
-it does not stop/restart the working session or broker.
+choice returns `activation-required` without writing the activation marker;
+it does not stop/restart the working session or broker. The marker is reserved
+for a driver publication or reload that actually occurred. This lets a user
+return to v0.2.3 after preflight without inheriting an unnecessary audio restart.
 
 The Engine's current `--permission-status` command reports microphone permission
 only. There is no supported read-only application-capture consent query in this
@@ -153,19 +158,19 @@ Engine, driver, primary/backup graphs, then the user job. The broker is bootstra
 and its complete argv verified **before** explicit driver activation. Graph,
 hardware/default and consent checks precede delayed legacy retirement.
 
-| Durable state or side effect | Recovery |
-|---|---|
-| Snapshot/account-preparing/account-prepared, no file journal | Re-snapshot live intent and continue with the existing approved account item; never unregister approval or stop jobs as a recovery action. |
-| Account-prepared or identity-prepared plus prepared file journal, before bootout | Discard only unpublished staging through journal recovery, preserve the approved item, and continue without recovery bootouts. |
-| Approval still pending | Keep the account snapshot/item; report pending/compatible-repair availability with legacy services untouched. |
-| Prepared/user-stopped/brokers-stopped | Recover staged files and restore originally loaded legacy jobs. |
-| Each changing/backup/publish window | Progress is durable before either rename. Root files remain hash checked; a newer user graph/job is moved beside its original as `<filename>.identity-edit-<UUID>` through a pinned directory before restoring the legacy snapshot. Results report `preservedUserEdits`. Remaining root restores are attempted even if one file fails, and legacy service restoration is attempted before returning that failure. |
-| Activating/activated | Record possible activation before the OS call. Failure restores files/services and records an explicit legacy reload requirement. |
-| User-started/verified/retired | Stop known target jobs, reverse files, then restore legacy services **before** account rollback, even if that rollback throws/conflicts. |
-| Identity-committing, file commit digest fails | Save identity-rolling-back and clear commit evidence durably before reverse renames. Missing journal alone never proves commit. |
-| File journal observed committed | Persist `commitObserved` and target digests before journal cleanup. Recovery may use this durable observation receipt, never journal absence. |
-| Committed recovery after reboot | Verify root component digests; accept mutable graph/known job rewrites; validate persisted target definitions/argv, bootstrap missing broker/session jobs and recheck that they loaded before account retirement. |
-| Account rollback unavailable | Legacy services are already restored; retain the user snapshot for genuine I/O/BTM failure and report account-rollback-pending. A newer preference value is preserved, not an endless conflict. |
+| Durable state or side effect                                                     | Recovery                                                                                                                                                                                                                                                                                                                                                                                                          |
+| -------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Snapshot/account-preparing/account-prepared, no file journal                     | Re-snapshot live intent and continue with the existing approved account item; never unregister approval or stop jobs as a recovery action.                                                                                                                                                                                                                                                                        |
+| Account-prepared or identity-prepared plus prepared file journal, before bootout | Discard only unpublished staging through journal recovery, preserve the approved item, and continue without recovery bootouts.                                                                                                                                                                                                                                                                                    |
+| Approval still pending                                                           | Keep the account snapshot/item; report pending/compatible-repair availability with legacy services untouched.                                                                                                                                                                                                                                                                                                     |
+| Prepared/user-stopped/brokers-stopped                                            | Recover staged files and restore originally loaded legacy jobs.                                                                                                                                                                                                                                                                                                                                                   |
+| Each changing/backup/publish window                                              | Progress is durable before either rename. Root files remain hash checked; a newer user graph/job is moved beside its original as `<filename>.identity-edit-<UUID>` through a pinned directory before restoring the legacy snapshot. Results report `preservedUserEdits`. Remaining root restores are attempted even if one file fails, and legacy service restoration is attempted before returning that failure. |
+| Activating/activated                                                             | Record possible activation before the OS call. Failure restores files/services and records an explicit legacy reload requirement.                                                                                                                                                                                                                                                                                 |
+| User-started/verified/retired                                                    | Stop known target jobs, reverse files, then restore legacy services **before** account rollback, even if that rollback throws/conflicts.                                                                                                                                                                                                                                                                          |
+| Identity-committing, file commit digest fails                                    | Save identity-rolling-back and clear commit evidence durably before reverse renames. Missing journal alone never proves commit.                                                                                                                                                                                                                                                                                   |
+| File journal observed committed                                                  | Persist `commitObserved` and target digests before journal cleanup. Recovery may use this durable observation receipt, never journal absence.                                                                                                                                                                                                                                                                     |
+| Committed recovery after reboot                                                  | Verify root component digests; accept mutable graph/known job rewrites; validate persisted target definitions/argv, bootstrap missing broker/session jobs and recheck that they loaded before account retirement.                                                                                                                                                                                                 |
+| Account rollback unavailable                                                     | Legacy services are already restored; retain the user snapshot for genuine I/O/BTM failure and report account-rollback-pending. A newer preference value is preserved, not an endless conflict.                                                                                                                                                                                                                   |
 
 Publishing driver files followed by a crash/reboot can load the target driver
 before the activation call. The driver publication callback durably records
@@ -271,3 +276,101 @@ and never acquires the work queue's busy flag or hashes installed components.
 Full `identityMachineMigrated`/`targetIdentityVerified` proof is available through
 the separate authenticated `identity-status` action and maintenance replies. The
 editor retirement integration belongs to WP6; no client behavior is changed here.
+
+## P4 helper request and account-finish contract
+
+The authenticated XPC dictionary uses `version: 1` and an `action`. Existing
+`install`, `update`, `repair`, `activate`, `status` and `identity-status` actions
+remain recognized. `migrate` and `identity-account-finish` require an explicit
+`loginChoice` of `on` or `off`. Optional `loginObserved` is `enabled`,
+`requires-approval`, `not-registered` or `unavailable`; it records editor-owned
+BTM observations and never blocks the helper transaction. `allowActivation`
+is a Boolean; `activate` also supplies explicit activation authorization.
+Unknown fields, kinds, types and enum values return
+`invalid-maintenance-request`, `field` and a useful `detail` before work starts.
+The two status actions accept only version and action.
+
+`consent` is a dictionary keyed by `microphone` and `application-capture`. Each
+value is `authorized`, `denied`, `not-determined`, `restricted`, `unverified` or
+`timed-out`. `consentWaived` uses those same keys and strict Boolean values.
+Only a true waiver for a kind actually required by the saved graph or old runtime
+can bypass that kind's missing evidence. Effective waivers are echoed in the
+result. A waiver for another kind never supplies missing authorization.
+
+The request's positive evidence permits preparation; it cannot replace the
+authoritative re-check after `identity-user-started` and before retirement or
+commit. The helper reads `--routing-status` through the real loaded target
+session's editor-control service, with the exact target session definition
+verified. Microphone requires `runtime.permissions.microphone == authorized`.
+Application capture requires `runtime.permissions.applicationCapture ==
+authorized` plus restored application sources. Until WP5 supplies that Engine
+field, production application capture fails closed without an explicit waiver.
+An absent session, failed query, missing field or denial cannot prove consent.
+Helper-spawned `--permission-status` is never used for identity migration: TCC
+can attribute that subprocess to the helper. No TCC database access or mutation
+is part of this contract. Installed attribution and silent capture verification
+still require the T3/T4 hardware acceptance evidence.
+
+`identity-account-finish` requires verified machine proof and touches only the
+console account's home and its root-owned per-account journal/receipt. It maps
+graphs under the UID KEEP policy, rewrites an existing session job to the target
+label and Mach service, transfers defaults through the account-context signed
+process, starts that account's target session and re-checks required consent.
+Data-only accounts lacking a session cannot supply live evidence and therefore
+need explicit waivers for any required kinds. The P3 `identity-account-data`
+journal covers graph and session publication; interruption recovery reverses
+uncommitted files or finishes committed metadata. No shared component changes
+or Core Audio reload occur. Receipts bind both home and uid and record the login
+choice; SMAppService registration and legacy Login Item retirement remain
+editor-owned WP6 work. Ordinary Repair continues to own shared component repair
+and is not silently replaced by account finish.
+
+`login-item-approval-required` refers only to the target Login Item;
+`approval-required` remains reserved for approval of the privileged Setup helper.
+`other-account-active` and `account-finish-required` include `detail` and
+`otherAccountsLegacyActive` (short account names). The installation probe also
+recognizes bridge-only legacy installs. Its `account-finish-required` state is
+advisory; only the helper's verified machine receipt authorizes account work.
+
+Older P3 per-account journals lack the request and consent-state fields. Recovery
+binds the validated account request, restores files first, then reconstructs
+required kinds from the saved graph before checking evidence or publishing a
+receipt. A missing field never implies authorization. The upgrade checkpoints
+and the window between file commit and durable commit observation are covered
+by interruption fixtures; commit observation is saved before journal cleanup.
+
+## WP4b review follow-up contract and recorded lows
+
+If a required kind is not waived and no saved session job will start, preflight
+returns `consent-reprompt-expected`, `preMigrationConsentRequired: true`,
+`consentWaiverRequired: true` and `requiredConsentWaivers` (the non-waived kinds).
+Editor-supplied `authorized` evidence cannot replace the missing live-session
+check. This happens before component or account-file publication and before any
+audio activation, so no rollback/reload marker is needed. The same rule applies
+to machine migration and account finish.
+
+The advisory installation probe uses the account-local
+`LoopZIdentityPreferencesCopiedV1` marker or a target-label session job pointing
+to the preferred target Engine to recognize a finished account while WP8 retains
+legacy preferences. A legacy-label job still reports account finish pending even
+when defaults have been copied. Root receipt validation remains helper-owned.
+
+An explicit `loginChoice` on an account-finish retry updates the durable account
+request before work continues, including after file commit, and is echoed in the
+result and account receipt. Actual Login Item registration remains editor-owned.
+
+Recorded low 3: waiving either kind currently removes the whole graph's
+`runtime.restored` expectation, because that aggregate does not identify which
+source or output prevented restoration. Document, started-state, hardware-intent
+and each non-waived kind's consent/capture checks remain enforced. This can
+permit an unrelated un-restored source or output when one kind was waived;
+restrict the relaxation to the waived kind's sources/outputs when the Engine
+provides sufficient per-source restoration evidence. This remains a gate-on
+acceptance limitation, not proof that every graph path was restored.
+
+Recorded low 5: root account journal, finalization and receipt filenames use the
+home folder's basename. Two accounts whose home paths have the same basename
+therefore collide; stored uid and exact-home validation rejects the second
+account rather than modifying the first account's data. This is a denial of
+account finish, not cross-account data access. A future format should key these
+paths by a stable uid plus home identity and explicitly migrate old metadata.

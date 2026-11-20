@@ -20,6 +20,13 @@ NSString* text(const std::string& value) {
                                   encoding:NSUTF8StringEncoding]
                ?: @"";
 }
+NSDictionary* identityAccountPreferences(const fs::path& path) noexcept {
+    try {
+        return checkedAccountEngineJob(path, 32 * 1024 * 1024);
+    } catch (...) {
+        return nil;
+    }
+}
 std::string requirement(const std::string& identifier) {
     return "anchor apple generic and " + loopz_identity::pinClause(identifier) +
            " and certificate leaf[subject.OU] = \"" LOOPZ_ID_TEAM_ID "\" and "
@@ -315,9 +322,39 @@ InstallationProbe makeProductionInstallationProbe(ProductionInstallationPaths pa
         if (paths.migrateIdentity && targetIdentityBuild) {
             if (fs::exists(paths.support / "identity-migration/context.plist"))
                 result.identityMigrationState = "identity-recovery-required";
-            else if ([accountJob[@"Label"] isEqual:@LOOPZ_ID_LEGACY_SESSION_JOB_LABEL] ||
-                     fs::exists(components.daemon.parent_path() / LOOPZ_ID_LEGACY_ROUTING_PLIST))
-                result.identityMigrationState = "consent-reprompt-expected";
+            else {
+                const auto preferences =
+                    paths.document.empty()
+                        ? fs::path{}
+                        : paths.document.parent_path().parent_path().parent_path().parent_path() /
+                              "Library/Preferences";
+                // These account-local signals are readable without opening the
+                // root-only receipt directory. A legacy job still needs rewriting.
+                const bool targetJob =
+                    [accountJob[@"Label"] isEqual:@LOOPZ_ID_TARGET_LAUNCHD_LABELS_USER_SESSION] &&
+                    accountJobUses(accountJob, paths.preferredEngine);
+                NSDictionary* targetPreferences =
+                    preferences.empty()
+                        ? nil
+                        : identityAccountPreferences(
+                              preferences / LOOPZ_ID_TARGET_DEFAULTS_SUITES_EDITOR_STANDARD_DOMAIN
+                              ".plist");
+                const bool preferencesCopied =
+                    [targetPreferences[@"LoopZIdentityPreferencesCopiedV1"] isEqual:@YES];
+                const bool legacyAccount =
+                    [accountJob[@"Label"] isEqual:@LOOPZ_ID_LEGACY_SESSION_JOB_LABEL] ||
+                    (!preferences.empty() && !targetJob && !preferencesCopied &&
+                     fs::exists(preferences / LOOPZ_ID_LEGACY_EDITOR_DEFAULTS_SUITE ".plist"));
+                // Advisory screen state only. The helper revalidates the receipt,
+                // installed digests and target signatures before account finish.
+                if (legacyAccount && fs::exists(paths.support / "identity-machine-receipt.plist"))
+                    result.identityMigrationState = "account-finish-required";
+                else if (legacyAccount ||
+                         fs::exists(components.daemon.parent_path() /
+                                    LOOPZ_ID_LEGACY_ROUTING_PLIST) ||
+                         fs::exists(components.daemon.parent_path() / LOOPZ_ID_LEGACY_BRIDGE_PLIST))
+                    result.identityMigrationState = "consent-reprompt-expected";
+            }
         }
         if (invalidJob)
             result.components[0] = {

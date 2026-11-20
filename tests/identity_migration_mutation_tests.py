@@ -354,15 +354,115 @@ def second_review_mutations(sources):
     )
 
 
+def wp4b_mutations(sources):
+    yield from second_review_mutations(sources)
+    im = sources["identity_maintenance.hpp"]
+    service = sources["audio_maintenance_service.mm"]
+    yield "unknown_request_field_accepted", "audio_maintenance_service.mm", replace_once(
+        service,
+        'return invalid(@"request");\n    id version',
+        "/* accept unknown key */;\n    id version",
+    )
+    yield "numeric_waiver_accepted", "audio_maintenance_service.mm", replace_once(
+        service, "CFGetTypeID((__bridge CFTypeRef)value) != CFBooleanGetTypeID()", "false"
+    )
+    first = im.index("NSDictionary* identityConsentPreflight(")
+    last = im.index("// Read status through", first)
+    yield "required_waiver_ignored", "identity_maintenance.hpp", im[:first] + replace_once(
+        im[first:last],
+        "if ([waived[kind] isEqual:@YES])",
+        "if (false && [waived[kind] isEqual:@YES])",
+    ) + im[last:]
+    yield "waiver_applied_to_wrong_kind", "identity_maintenance.hpp", replace_once(
+        im,
+        'if ([session.identityRequest[@"consentWaived"][kind] isEqual:@YES])',
+        'if ([session.identityRequest[@"consentWaived"] count])',
+    )
+    yield "post_start_consent_recheck_removed", "identity_maintenance.hpp", replace_once(
+        im,
+        "identityRecheckConsent(session, requiredConsent);",
+        "/* omit authoritative target-session check */",
+    )
+    yield "preflight_writes_activation_marker", "identity_maintenance.hpp", replace_once(
+        im,
+        "// No files changed: v0.2.3 must not inherit a spurious reload marker.",
+        "recordPendingActivation(session.uid);",
+    )
+    first = im.index("void publishIdentityAccountOwner(")
+    last = im.index("// Only the console account", first)
+    block = im[first:last]
+    for name, old, new in (
+        ("account_hard_link_chowned", "info.st_nlink == 1 && ", ""),
+        ("account_special_file_chowned", "S_ISREG(info.st_mode) &&", ""),
+        ("account_symlink_followed", "O_NONBLOCK | O_NOFOLLOW | ", "O_NONBLOCK | "),
+        ("account_fifo_blocks", "O_NONBLOCK | ", ""),
+    ):
+        yield name, "identity_maintenance.hpp", im[:first] + replace_once(block, old, new) + im[
+            last:
+        ]
+    yield "account_job_not_migrated", "identity_maintenance.hpp", replace_once(
+        im,
+        'for (NSString* key in @[ @"routes", @"backup", @"job" ])',
+        'for (NSString* key in @[ @"routes", @"backup" ])',
+    )
+    yield "account_consent_recheck_removed", "identity_maintenance.hpp", im.replace(
+        "identityRecheckConsent(session, required);", "/* omit account consent check */"
+    )
+    probe = sources["installation_setup.mm"]
+    yield "probe_ignores_bridge_only", "installation_setup.mm", replace_once(
+        probe, "fs::exists(components.daemon.parent_path() / LOOPZ_ID_LEGACY_BRIDGE_PLIST)", "false"
+    )
+
+    yield "legacy_account_consent_context_lost", "identity_maintenance.hpp", replace_once(
+        im,
+        "        required = identityRequiredConsent(session);",
+        "        /* lose reconstructed consent kinds */",
+    )
+    yield "account_commit_observation_lost", "identity_maintenance.hpp", replace_once(
+        im,
+        'saveIdentityRecord(directory, record);\n                    checkpoint("identity-data-commit-observed");',
+        '/* lose durable commit observation */\n                    checkpoint("identity-data-commit-observed");',
+    )
+
+    changed, count = re.subn(
+        r'require\(!\[record\[@"job"\] isEqual:@YES\] \|\| jobFd >= 0,\s*"The account session directory is unavailable\."\);',
+        "/* allow an unpinned job publication path */",
+        im,
+    )
+    assert count == 1
+    yield "account_missing_directory_uses_raw_path", "identity_maintenance.hpp", changed
+
+    yield "no_session_preflight_not_waived", "identity_maintenance.hpp", replace_once(
+        im,
+        'if (!session.expectedJob || ![evidence[kind] isEqual:@"authorized"])',
+        'if (![evidence[kind] isEqual:@"authorized"])',
+    )
+    yield "account_retry_choice_ignored", "identity_maintenance.hpp", replace_once(
+        im,
+        'choices[@"loginChoice"] = session.identityRequest[@"loginChoice"];',
+        "/* ignore the new explicit login choice */",
+    )
+    yield "probe_copied_preferences_ignored", "installation_setup.mm", replace_once(
+        probe,
+        '[targetPreferences[@"LoopZIdentityPreferencesCopiedV1"] isEqual:@YES]',
+        'false && [targetPreferences[@"LoopZIdentityPreferencesCopiedV1"] isEqual:@YES]',
+    )
+    yield "probe_target_session_completion_ignored", "installation_setup.mm", replace_once(
+        probe, "!targetJob && !preferencesCopied", "!(targetJob && false) && !preferencesCopied"
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--build", default="build/wp4a-mutations")
+    parser.add_argument("--build", default="build/wp4b-mutations")
     parser.add_argument("--only", action="append", help="Run selected behavior mutants")
+    parser.add_argument("--artifacts", default="artifacts/wp4b-mutations")
     options = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     build = (root / options.build).resolve()
     build.relative_to(root / "build")
-    artifact = root / "artifacts/wp4a-round3-mutations"
+    artifact = (root / options.artifacts).resolve()
+    artifact.relative_to(root / "artifacts")
     artifact.mkdir(parents=True, exist_ok=True)
     directory = root / "native/platform/macos/desktop"
     baselines = {
@@ -370,6 +470,8 @@ def main():
         for name in (
             "identity_maintenance.hpp",
             "audio_maintenance_service.hpp",
+            "audio_maintenance_service.mm",
+            "installation_setup.mm",
             "identity_migration.hpp",
             "audio_maintenance.mm",
             "maintenance_files.mm",
@@ -377,7 +479,7 @@ def main():
         )
     }
     originals = {name: data.decode() for name, data in baselines.items()}
-    all_mutations = list(second_review_mutations(originals))
+    all_mutations = list(wp4b_mutations(originals))
     report = {
         "sources_sha256": {
             name: hashlib.sha256(data).hexdigest() for name, data in baselines.items()
@@ -407,6 +509,10 @@ def main():
             build
             / "native/platform/macos/desktop/CMakeFiles/loopz_audio_maintenance.dir/audio_maintenance_service.mm.o",
             build / "loopz-audio-maintenance-tests",
+            build / "loopz-installation-setup-tests",
+            build
+            / "native/platform/macos/desktop/CMakeFiles/loopz_desktop_setup.dir/installation_setup.mm.o",
+            build / "native/platform/macos/desktop/libloopz_desktop_setup.a",
             build
             / "tests/editor/CMakeFiles/loopz-audio-maintenance-tests.dir/audio_maintenance_tests.mm.o",
             build
@@ -420,6 +526,7 @@ def main():
                 str(build),
                 "--target",
                 "loopz-audio-maintenance-tests",
+                "loopz-installation-setup-tests",
                 "--parallel",
                 "4",
             ],
@@ -538,9 +645,34 @@ def main():
                 )
             )
             compile_fixture(name)
-            result = run([str(binary), "--identity-review-fixtures"], name + "-test.log", 30)
+            command = (
+                [str(build / "loopz-installation-setup-tests")]
+                if filename == "installation_setup.mm"
+                else [str(binary), "--identity-review-fixtures"]
+            )
+            result = run(command, name + "-test.log", 30)
             evidence = (artifact / (name + "-test.log")).read_text()
             expected = {
+                "no_session_preflight_not_waived": "preMigrationConsentRequired",
+                "account_retry_choice_ignored": "loginChoice",
+                "probe_copied_preferences_ignored": "identityMigrationState.empty",
+                "probe_target_session_completion_ignored": "identityMigrationState.empty",
+                "account_missing_directory_uses_raw_path": "refusedMissingDirectory",
+                "legacy_account_consent_context_lost": "consent-reprompt-expected",
+                "account_commit_observation_lost": "committed",
+                "unknown_request_field_accepted": "audioMaintenanceRequestFromXPC",
+                "numeric_waiver_accepted": "invalid-maintenance-request",
+                "required_waiver_ignored": "identityMigrated",
+                "waiver_applied_to_wrong_kind": "consent-reprompt-expected",
+                "post_start_consent_recheck_removed": "consent-reprompt-expected",
+                "preflight_writes_activation_marker": "activation-required.plist",
+                "account_hard_link_chowned": "hit && refused",
+                "account_special_file_chowned": ("hit && refused", "!ownershipAttempted"),
+                "account_symlink_followed": "hit && refused",
+                "account_fifo_blocks": "special-file open blocked",
+                "account_job_not_migrated": "account target session definition changed",
+                "account_consent_recheck_removed": "rejected",
+                "probe_ignores_bridge_only": "consent-reprompt-expected",
                 "account_rollback_before_legacy_restore": "LOOPZ_ID_LEGACY_ROUTING_DAEMON_LABEL",
                 "approved_context_rolls_back": "identityMigrated",
                 "missing_other_account_recheck": "activationRequired",
@@ -565,7 +697,7 @@ def main():
                 "receipt_before_journal_digest_check": "identity-machine-receipt.plist",
                 "status_without_receipt_validation": "identityMachineMigrated",
                 "status_ignores_target_signatures": "identityMachineMigrated",
-                "data_preparation_before_flip": "other-account-active",
+                "data_preparation_before_flip": "verified machine identity receipt",
                 "missing_pre_activation_account_check": "f.activations == 0",
                 "post_commit_account_failure_holds_root_context": "identity-migration/context.plist",
                 "other_account_plist_fifo_blocks": "special-file open blocked",
@@ -599,7 +731,11 @@ def main():
                 "name": name,
                 "build_exit": 0,
                 "test_exit": result.returncode,
-                "detected": result.returncode != 0 and expected in evidence,
+                "detected": result.returncode != 0
+                and any(
+                    marker in evidence
+                    for marker in ((expected,) if isinstance(expected, str) else expected)
+                ),
                 "failure_evidence": evidence.strip(),
                 "seconds": round(time.monotonic() - started, 2),
             }

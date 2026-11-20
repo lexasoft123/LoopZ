@@ -73,6 +73,13 @@ inline NSDictionary* identityPending(NSString* code, bool legacyRetained = true)
         @"identityMigrationPending" : @YES,
         @"identityMigrationState" : code,
         @"code" : code,
+        @"detail" : [code isEqual:@"account-finish-required"]
+            ? @"Finish the update for this account."
+        : [code isEqual:@"other-account-active"]
+            ? @"Sign out of the listed accounts or quit LoopZ there, then try again."
+        : [code isEqual:@"login-item-approval-required"]
+            ? @"Allow LoopZ in Login Items to start it at login."
+            : @"Finish updating LoopZ to continue.",
         @"consentRepromptExpected" : @YES,
         @"savedGraphPreserved" : @YES,
         @"audioDefaultsPreserved" : @YES,

@@ -3,13 +3,14 @@
 fs::path identityAccountReceipt(const fs::path& home) {
     return support / "identity-account-receipts" / (home.filename().string() + ".plist");
 }
-bool identityAccountDataCommitted(const fs::path& home) {
+bool identityAccountDataCommitted(const fs::path& home, uid_t uid) {
     const auto receipt = identityAccountReceipt(home);
     if (!fs::exists(receipt))
         return false;
     validateInstalledEntry(receipt, false, 0);
     NSDictionary* record = plist(receipt);
-    return [record[@"version"] isEqual:@1] && [record[@"home"] isEqual:text(home)];
+    return [record[@"version"] isEqual:@2] && [record[@"uid"] isEqual:@(uid)] &&
+           [record[@"home"] isEqual:text(home)];
 }
 bool identityHasLegacyAccountData(const fs::path& home) {
     if (fs::exists(home / "Library/Preferences/" LOOPZ_ID_LEGACY_EDITOR_DEFAULTS_SUITE ".plist"))
@@ -281,6 +282,17 @@ bool otherAccountLegacyActive(uid_t consoleUid, const fs::path& currentHome,
         throw std::runtime_error("identity-account-scan-unavailable");
     }
 }
+NSDictionary* identityAccountPending(Session& session, NSString* code, bool legacyRetained = true) {
+    NSMutableDictionary* result = [identityPending(code, legacyRetained) mutableCopy];
+    NSMutableArray* active = [NSMutableArray array];
+    try {
+        otherAccountLegacyActive(session.uid, session.home, nil, nil, active);
+    } catch (...) {
+        result[@"identityAccountScanUnavailable"] = @YES;
+    }
+    result[@"otherAccountsLegacyActive"] = active;
+    return result;
+}
 void saveIdentityRecord(const fs::path& directory, NSDictionary* record) {
     NSData* data = [NSPropertyListSerialization dataWithPropertyList:record
                                                               format:NSPropertyListBinaryFormat_v1_0
@@ -459,14 +471,21 @@ void cleanIdentityOrphans(const fs::path& directory) {
         }
     }
 }
-void writeIdentityAccountReceipt(const fs::path& home) {
+void writeIdentityAccountReceipt(const fs::path& home, uid_t uid, NSDictionary* options = nil) {
     const auto path = identityAccountReceipt(home);
     if (!fs::exists(path.parent_path())) {
         require(fs::create_directory(path.parent_path()), "Account receipt directory unavailable.");
         require(!chmod(path.parent_path().c_str(), 0700), "Unsafe account receipt directory.");
     }
     validateInstalledEntry(path.parent_path(), false, 0);
-    writeIdentityStage(path, @{@"version" : @1, @"home" : text(home)});
+    writeIdentityStage(
+        path, @{
+            @"version" : @2,
+            @"home" : text(home),
+            @"uid" : @(uid),
+            @"loginChoice" : options[@"loginChoice"] ?: @"off",
+            @"consentWaived" : options[@"consentWaived"] ?: @{}
+        });
     syncAudioTree(path);
 }
 // Fixed root-only targets: a receipt cannot supply paths to privileged readers.
@@ -585,6 +604,8 @@ bool refreshIdentityMachineReceipt(const std::vector<AudioInstallEntry>& plan) {
 fs::path identityAccountFinalization(const fs::path& home) {
     return support / "identity-account-finalization" / (home.filename().string() + ".plist");
 }
+NSArray* identityRequiredConsent(Session& session);
+NSDictionary* identityEffectiveWaivers(Session& session, NSArray* required);
 void recordIdentityAccountFinalization(Session& session, NSDictionary* targetJob, bool loaded) {
     const auto path = identityAccountFinalization(session.home);
     if (!fs::exists(path.parent_path())) {
@@ -600,11 +621,18 @@ void recordIdentityAccountFinalization(Session& session, NSDictionary* targetJob
     } mutableCopy];
     if (targetJob)
         pending[@"job"] = targetJob;
+    if (session.identityRequest) {
+        NSMutableDictionary* choices = [session.identityRequest mutableCopy];
+        choices[@"consentWaived"] =
+            identityEffectiveWaivers(session, identityRequiredConsent(session));
+        pending[@"request"] = choices;
+    }
     writeIdentityStage(path, pending);
     syncAudioTree(path);
 }
 NSDictionary* identityAccountCommand(Session& session, const fs::path& snapshot, NSString* action,
                                      bool defaultsOnly = false) {
+    defaultsOnly = defaultsOnly || session.identityRequest != nil;
     NSString* commandAction = defaultsOnly ? [action stringByAppendingString:@"-defaults"] : action;
     if (fixture)
         return fixture->identityAccount(commandAction);
@@ -615,8 +643,6 @@ NSDictionary* identityAccountCommand(Session& session, const fs::path& snapshot,
                                      "--identity-account",
                                      [[action stringByAppendingString:@"-defaults"] UTF8String]})
                        .output);
-    if (!defaultsOnly && [action isEqual:@"prepare"] && [result[@"ok"] isEqual:@YES])
-        return identityPending(@"btm-migration-preflight-required");
     return result;
 }
 NSDictionary* finishIdentityAccountCommit(Session& session, const fs::path& snapshot, gid_t group) {
@@ -633,6 +659,11 @@ NSDictionary* finishIdentityAccountCommit(Session& session, const fs::path& snap
         require([record[@"version"] isEqual:@1] && [record[@"uid"] isEqual:@(session.uid)] &&
                     [record[@"home"] isEqual:text(session.home)],
                 "Account finalization mismatch.");
+        if (record[@"request"]) {
+            session.identityRequest = record[@"request"];
+            result[@"loginChoice"] = session.identityRequest[@"loginChoice"] ?: @"off";
+            result[@"consentWaived"] = session.identityRequest[@"consentWaived"] ?: @{};
+        }
         const auto targetLabel =
             std::string("system/") + LOOPZ_ID_TARGET_LAUNCHD_LABELS_ROUTING_DAEMON;
         if (!identityLoaded(targetLabel, daemon, identityDaemon(false)))
@@ -674,26 +705,138 @@ NSDictionary* finishIdentityAccountCommit(Session& session, const fs::path& snap
             [result addEntriesFromDictionary:account];
             return result;
         }
-        writeIdentityAccountReceipt(session.home);
+        writeIdentityAccountReceipt(session.home, session.uid, session.identityRequest);
         fs::remove(pending);
     } catch (const AudioMaintenanceInterruption&) {
         throw;
     } catch (...) {
-        [result addEntriesFromDictionary:identityPending(@"account-finish-required")];
+        [result
+            addEntriesFromDictionary:identityAccountPending(session, @"account-finish-required")];
     }
     return result;
 }
-// An inactive account can prepare its own data while another account still
-// needs shared legacy audio. No Login Items, jobs, driver or broker are changed.
-// The fixed per-account journal publishes a receipt only after both graphs.
-[[maybe_unused]] NSDictionary*
-preparePassiveIdentityAccount(Session& session, const fs::path& snapshot, gid_t group) {
-    require(!session.expectedJob && !session.loaded, "The account still has a session job.");
-    require(
-        !identityLoaded(session.domain + "/" LOOPZ_ID_LEGACY_SESSION_JOB_LABEL, session.job, nil) &&
-            !identityLoaded(session.domain + "/" LOOPZ_ID_TARGET_LAUNCHD_LABELS_USER_SESSION,
-                            session.job, nil),
-        "The account still has a running session.");
+// Required kinds are derived from the saved graph/runtime, never from a waiver.
+NSArray* identityRequiredConsent(Session& session) {
+    if (session.identityConsentRequired)
+        return session.identityConsentRequired;
+    bool microphone =
+        [session.expected[@"runtime"][@"permissions"][@"microphone"] isEqual:@"authorized"];
+    for (NSDictionary* device in session.expected[@"document"][@"devices"])
+        for (NSDictionary* binding in device[@"bindings"])
+            microphone = microphone || [binding[@"kind"] isEqual:@"input-device"];
+    NSMutableArray* kinds = [NSMutableArray array];
+    if (microphone)
+        [kinds addObject:@"microphone"];
+    if (applicationCaptureDocument(session.expected[@"document"]))
+        [kinds addObject:@"application-capture"];
+    return kinds;
+}
+NSDictionary* identityEffectiveWaivers(Session& session, NSArray* required) {
+    NSMutableDictionary* result = [NSMutableDictionary dictionary];
+    for (NSString* kind in required)
+        if ([session.identityRequest[@"consentWaived"][kind] isEqual:@YES])
+            result[kind] = @YES;
+    return result;
+}
+NSDictionary* identityConsentPreflight(Session& session, NSArray* required) {
+    NSDictionary* evidence = session.identityRequest[@"consent"];
+    // Old fixture callers predate the request contract. Production never launches
+    // an Engine child of the helper to infer another process's TCC grant.
+    if (!session.identityRequest && fixture && fixture->identityConsent) {
+        NSDictionary* old = fixture->identityConsent();
+        evidence = @{
+            @"microphone" : old[@"microphone"] ?: @"unverified",
+            @"application-capture" : old[@"applicationCapture"] ?: @"unverified"
+        };
+    }
+    NSDictionary* waived = identityEffectiveWaivers(session, required);
+    NSMutableArray* missing = [NSMutableArray array];
+    NSMutableArray* unverifiable = [NSMutableArray array];
+    for (NSString* kind in required) {
+        if ([waived[kind] isEqual:@YES])
+            continue;
+        if (!session.expectedJob)
+            [unverifiable addObject:kind];
+        if (!session.expectedJob || ![evidence[kind] isEqual:@"authorized"])
+            [missing addObject:kind];
+    }
+    if (!missing.count)
+        return nil;
+    NSMutableDictionary* pending = [identityPending(@"consent-reprompt-expected") mutableCopy];
+    pending[@"preMigrationConsentRequired"] = @YES;
+    pending[@"requiredConsent"] = missing;
+    pending[@"detail"] = @"Allow LoopZ Engine to use the required audio sources, or explicitly "
+                         @"continue without access for each kind.";
+    if (unverifiable.count) {
+        pending[@"consentWaiverRequired"] = @YES;
+        pending[@"requiredConsentWaivers"] = unverifiable;
+        pending[@"detail"] = @"This account has no audio session to verify access. Choose whether "
+                             @"to continue without access for each listed kind.";
+    }
+    return pending;
+}
+// Read status through the target editor-control service of the loaded session.
+// WP5 may enrich this runtime permission contract. Missing/unverified values
+// fail closed; helper-spawned --permission-status is never authoritative.
+void identityRecheckConsent(Session& session, NSArray* required) {
+    NSDictionary* waived = identityEffectiveWaivers(session, required);
+    bool needsCheck = false;
+    for (NSString* kind in required)
+        needsCheck = needsCheck || ![waived[kind] isEqual:@YES];
+    if (!needsCheck) {
+        if (session.expectedJob)
+            require(identityLoaded(session.label, session.job, session.expectedJob),
+                    "The account target session did not remain loaded.");
+        return;
+    }
+    if (![session.expectedJob[@"Label"] isEqual:@LOOPZ_ID_TARGET_LAUNCHD_LABELS_USER_SESSION] ||
+        !identityLoaded(session.label, session.job, session.expectedJob))
+        throw EngineConsentLost("consent-reprompt-expected: target session unavailable");
+    NSDictionary* state = nil;
+    try {
+        const auto reply = session.userCommand(
+            {"/Applications/LoopZ.app/Contents/MacOS/LoopZ", "--routing-status"}, false);
+        state = reply.exitCode ? nil : dictionary(reply.output);
+    } catch (const std::exception&) {
+        throw EngineConsentLost("consent-reprompt-expected: target session evidence unavailable");
+    }
+    if (!validRestoreStatus(state) || ![state[@"runtime"][@"started"] isEqual:@YES])
+        throw EngineConsentLost("consent-reprompt-expected: target session evidence unavailable");
+    for (NSString* kind in required) {
+        if ([waived[kind] isEqual:@YES])
+            continue;
+        const bool authorized =
+            [kind isEqual:@"microphone"]
+                ? [state[@"runtime"][@"permissions"][@"microphone"] isEqual:@"authorized"]
+                : [state[@"runtime"][@"permissions"][@"applicationCapture"]
+                      isEqual:@"authorized"] &&
+                      applicationCaptureRestored(state);
+        if (!authorized)
+            throw EngineConsentLost("consent-reprompt-expected");
+    }
+}
+void publishIdentityAccountOwner(const AudioInstallEntry& entry, uid_t uid, gid_t group) {
+    const int file = openat(entry.targetDirectory, entry.target.filename().c_str(),
+                            O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    struct stat info{};
+    const auto changeOwner = [&] {
+        if (fixture && fixture->identityOwnershipChange)
+            fixture->identityOwnershipChange();
+        return !fchown(file, uid, group);
+    };
+    const bool owned = file >= 0 && !fstat(file, &info) && S_ISREG(info.st_mode) &&
+                       info.st_nlink == 1 && changeOwner() && !fsync(file);
+    if (file >= 0)
+        close(file);
+    require(owned, "The account graph ownership could not be preserved.");
+}
+// Only the console account after verified machine commit. The P3 per-account
+// journal now publishes its session definition with its graphs, without shared
+// component changes. Editor-owned BTM steps consume the recorded login choice.
+NSDictionary* preparePassiveIdentityAccount(Session& session, const fs::path& snapshot,
+                                            gid_t group) {
+    require(identityMachineMigrated(),
+            "Account finish requires a verified machine identity receipt.");
     const auto base = support / "identity-account-data";
     const auto directory = base / session.home.filename();
     for (const auto& path : {base, directory}) {
@@ -705,10 +848,16 @@ preparePassiveIdentityAccount(Session& session, const fs::path& snapshot, gid_t 
     }
     cleanIdentityOrphans(directory);
     const auto context = directory / "context.plist";
-    NSDictionary* result = identityAccountCommand(session, snapshot, @"prepare", true);
-    if (![result[@"ok"] isEqual:@YES])
-        return result;
+    if (!fs::exists(context) && identityAccountDataCommitted(session.home, session.uid) &&
+        (!fs::exists(session.job) ||
+         [plist(session.job)[@"Label"] isEqual:@LOOPZ_ID_TARGET_LAUNCHD_LABELS_USER_SESSION]))
+        return @{@"ok" : @YES, @"accountDataMigrated" : @YES};
     const auto accountDirectory = session.home / "Library/Application Support/LoopZ";
+    if (!fs::exists(accountDirectory)) {
+        NSDictionary* prepared = identityAccountCommand(session, snapshot, @"prepare", true);
+        if (![prepared[@"ok"] isEqual:@YES])
+            return prepared;
+    }
     const int fd = identityAccountDirectory(accountDirectory, session.uid);
     struct Close {
         int fd;
@@ -716,38 +865,120 @@ preparePassiveIdentityAccount(Session& session, const fs::path& snapshot, gid_t 
             close(fd);
         }
     } lease{fd};
+    const int jobFd = fs::exists(session.job.parent_path())
+                          ? identityAccountDirectory(session.job.parent_path(), session.uid)
+                          : -1;
+    Close jobLease{jobFd};
     NSMutableDictionary* record = fs::exists(context) ? [plist(context) mutableCopy] : nil;
-    if (!record) {
+    if (record) {
+        require([record[@"uid"] isEqual:@(session.uid)] &&
+                    [record[@"home"] isEqual:text(session.home)],
+                "Account data recovery mismatch.");
+        const bool olderRequest = !record[@"request"];
+        NSMutableDictionary* choices = [record[@"request"] mutableCopy] ?: [session.identityRequest mutableCopy] ?: [NSMutableDictionary dictionary];
+        bool choicesChanged = olderRequest;
+        if (session.identityRequest[@"loginChoice"] &&
+            ![choices[@"loginChoice"] isEqual:session.identityRequest[@"loginChoice"]]) {
+            choices[@"loginChoice"] = session.identityRequest[@"loginChoice"];
+            choicesChanged = true;
+        }
+        if (session.identityRequest[@"consentWaived"]) {
+            choices[@"consentWaived"] = session.identityRequest[@"consentWaived"];
+            choicesChanged = true;
+        }
+        if (choicesChanged) {
+            record[@"request"] = choices;
+            saveIdentityRecord(directory, record);
+        }
+        session.identityRequest = choices;
+        if (olderRequest)
+            checkpoint("identity-data-request-upgraded");
+        require(record[@"job"] || !fs::exists(session.job),
+                "An older account data journal cannot adopt a new session definition.");
+    } else {
+        session.inspect();
+        require(
+            !session.loaded &&
+                !identityLoaded(session.domain + "/" LOOPZ_ID_LEGACY_SESSION_JOB_LABEL, session.job,
+                                nil) &&
+                !identityLoaded(session.domain + "/" LOOPZ_ID_TARGET_LAUNCHD_LABELS_USER_SESSION,
+                                session.job, nil),
+            "Quit LoopZ audio in this account before finishing its update.");
+        if (fs::exists(accountDirectory / "routes.json")) {
+            NSData* bytes = boundedData(accountDirectory / "routes.json", kMaximumRouteFileBytes);
+            decodeRouteDocumentJSON(
+                std::string(static_cast<const char*>(bytes.bytes), bytes.length));
+            session.expected = @{
+                @"document" : [NSJSONSerialization JSONObjectWithData:bytes options:0 error:nil],
+                @"runtime" : @{}
+            };
+        }
+        if (NSDictionary* pending =
+                identityConsentPreflight(session, identityRequiredConsent(session)))
+            return pending;
         record = [@{
             @"uid" : @(session.uid),
             @"home" : text(session.home),
             @"routes" : @(fs::exists(accountDirectory / "routes.json")),
-            @"backup" : @(fs::exists(accountDirectory / "routes.json.backup"))
+            @"backup" : @(fs::exists(accountDirectory / "routes.json.backup")),
+            @"job" : @(fs::exists(session.job)),
+            @"request" : session.identityRequest ?: @{}
         } mutableCopy];
+        if (session.expected)
+            record[@"state"] = session.expected;
+        if (session.expectedJob)
+            record[@"oldJob"] = session.expectedJob;
         saveIdentityRecord(directory, record);
         checkpoint("identity-data-snapshot");
     }
-    require([record[@"uid"] isEqual:@(session.uid)] && [record[@"home"] isEqual:text(session.home)],
-            "Account data recovery mismatch.");
-    if (!fs::exists(directory / "maintenance.plist") && ![record[@"committed"] isEqual:@YES]) {
-        record[@"routes"] = @(fs::exists(accountDirectory / "routes.json"));
-        record[@"backup"] = @(fs::exists(accountDirectory / "routes.json.backup"));
-        saveIdentityRecord(directory, record);
+    session.expected = record[@"state"];
+    session.expectedJob = record[@"oldJob"];
+    NSArray* required = identityRequiredConsent(session);
+    const auto restoreConsentContext = [&] {
+        if (!record[@"state"]) {
+            NSDictionary* document = @{@"devices" : @[]};
+            if (fs::exists(accountDirectory / "routes.json")) {
+                NSData* bytes =
+                    boundedData(accountDirectory / "routes.json", kMaximumRouteFileBytes);
+                decodeRouteDocumentJSON(
+                    std::string(static_cast<const char*>(bytes.bytes), bytes.length));
+                document = [NSJSONSerialization JSONObjectWithData:bytes options:0 error:nil];
+            }
+            session.expected = @{@"document" : document, @"runtime" : @{}};
+            record[@"state"] = session.expected;
+            saveIdentityRecord(directory, record);
+            checkpoint("identity-data-state-upgraded");
+        }
+        required = identityRequiredConsent(session);
+        return identityConsentPreflight(session, required);
+    };
+    NSMutableDictionary* targetJob = [session.migratedJob() mutableCopy];
+    if (targetJob) {
+        targetJob[@"Label"] = @LOOPZ_ID_TARGET_LAUNCHD_LABELS_USER_SESSION;
+        targetJob[@"MachServices"] = @{@LOOPZ_ID_TARGET_MACH_SERVICES_EDITOR_CONTROL : @YES};
     }
+    const auto selectTarget = [&] {
+        require(targetJob && [plist(session.job) isEqual:targetJob],
+                "The account target session definition changed.");
+        session.selectJob(targetJob);
+    };
+    require(![record[@"job"] isEqual:@YES] || jobFd >= 0,
+            "The account session directory is unavailable.");
     std::vector<AudioInstallEntry> plan;
-    for (NSString* key in @[ @"routes", @"backup" ]) {
+    for (NSString* key in @[ @"routes", @"backup", @"job" ]) {
         if (![record[key] isEqual:@YES])
             continue;
-        const auto path =
-            accountDirectory / ([key isEqual:@"routes"] ? "routes.json" : "routes.json.backup");
-        validateInstalledEntry(path, true, session.uid);
-        const auto stage =
-            snapshot / ([key isEqual:@"routes"] ? "passive-routes.json" : "passive-backup.json");
-        plan.push_back({stage, path, fd, true});
+        const auto path = [key isEqual:@"job"]
+                              ? session.job
+                              : accountDirectory / ([key isEqual:@"routes"] ? "routes.json"
+                                                                            : "routes.json.backup");
+        plan.push_back({snapshot / (std::string("account-") + key.UTF8String), path,
+                        [key isEqual:@"job"] ? jobFd : fd, true});
     }
     if (!plan.empty()) {
         AudioInstallTransaction transaction(directory, plan, [&](const char* phase, size_t index) {
             if (std::string_view(phase) == "committed") {
+                checkpoint("identity-data-committed-before-observed");
                 record[@"committed"] = @YES;
                 saveIdentityRecord(directory, record);
             }
@@ -757,48 +988,118 @@ preparePassiveIdentityAccount(Session& session, const fs::path& snapshot, gid_t 
         if (fs::exists(directory / "maintenance.plist")) {
             const bool committed =
                 [plist(directory / "maintenance.plist")[@"phase"] isEqual:@"committed"];
-            if (committed) {
+            if (session.isLoaded())
+                session.pause();
+            transaction.recover(
+                [](size_t) {
+                    return false;
+                },
+                [&] {
+                    record[@"committed"] = @YES;
+                    saveIdentityRecord(directory, record);
+                    checkpoint("identity-data-commit-observed");
+                });
+            if (committed)
                 record[@"committed"] = @YES;
+            else {
+                record[@"committed"] = @NO;
                 saveIdentityRecord(directory, record);
             }
-            transaction.recover([](size_t) {
-                return false;
-            });
-            if (!committed)
-                return preparePassiveIdentityAccount(session, snapshot, group);
         }
+        if (NSDictionary* pending = restoreConsentContext())
+            return pending;
         if (![record[@"committed"] isEqual:@YES]) {
-            // Recovery may need to reverse a between-renames window before any
-            // graph is readable at its final path. Construct sources only now.
+            NSDictionary* result = identityAccountCommand(session, snapshot, @"prepare", true);
+            if (![result[@"ok"] isEqual:@YES])
+                return result;
+            checkpoint("identity-data-defaults-prepared");
             for (const auto& entry : plan) {
-                NSData* bytes = boundedData(entry.target, kMaximumRouteFileBytes);
-                decodeRouteDocumentJSON(
-                    std::string(static_cast<const char*>(bytes.bytes), bytes.length));
-                writeIdentityStage(
-                    entry.source,
-                    identityMappedSettings(
-                        [NSJSONSerialization JSONObjectWithData:bytes options:0 error:nil]),
-                    true);
+                validateInstalledEntry(entry.target, true, session.uid);
+                if (entry.target == session.job) {
+                    writeIdentityStage(entry.source, targetJob);
+                } else {
+                    NSData* bytes = boundedData(entry.target, kMaximumRouteFileBytes);
+                    decodeRouteDocumentJSON(
+                        std::string(static_cast<const char*>(bytes.bytes), bytes.length));
+                    writeIdentityStage(
+                        entry.source,
+                        identityMappedSettings(
+                            [NSJSONSerialization JSONObjectWithData:bytes options:0 error:nil]),
+                        true);
+                }
             }
             transaction.prepare();
             transaction.promote();
-            for (const auto& entry : plan) {
-                const int file =
-                    openat(fd, entry.target.filename().c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-                const bool owned = file >= 0 && !fchown(file, session.uid, group) && !fsync(file);
-                if (file >= 0)
-                    close(file);
-                require(owned, "The account graph ownership could not be preserved.");
+            checkpoint("identity-data-before-ownership");
+            for (const auto& entry : plan)
+                publishIdentityAccountOwner(entry, session.uid, group);
+            if ([record[@"job"] isEqual:@YES]) {
+                selectTarget();
+                session.savedRoutes = audioTreeDigest(accountDirectory / "routes.json");
+                session.restore(false);
             }
+            checkpoint("identity-data-user-started");
+            try {
+                identityRecheckConsent(session, required);
+            } catch (const EngineConsentLost&) {
+                if (session.isLoaded())
+                    session.pause();
+                transaction.rollback();
+                NSDictionary* rollback =
+                    identityAccountCommand(session, snapshot, @"rollback", true);
+                if (![rollback[@"ok"] isEqual:@YES])
+                    return rollback;
+                fs::remove(context);
+                NSMutableDictionary* pending =
+                    [identityPending(@"consent-reprompt-expected") mutableCopy];
+                pending[@"detail"] = @"LoopZ Engine did not report the required access. This "
+                                     @"account's update was undone.";
+                return pending;
+            }
+            checkpoint("identity-data-consent-verified");
             transaction.commit();
+            record[@"committed"] = @YES;
+            saveIdentityRecord(directory, record);
         }
-    } // No graph files: defaults and a durable receipt are sufficient.
-    result = identityAccountCommand(session, snapshot, @"commit", true);
+    } else {
+        if (NSDictionary* pending = restoreConsentContext())
+            return pending;
+        NSDictionary* prepared = identityAccountCommand(session, snapshot, @"prepare", true);
+        if (![prepared[@"ok"] isEqual:@YES])
+            return prepared;
+        checkpoint("identity-data-defaults-prepared");
+    }
+    // Committed file recovery may follow reboot; restore this account's own
+    // session before declaring its defaults/receipt finished.
+    if ([record[@"job"] isEqual:@YES]) {
+        selectTarget();
+        session.savedRoutes = audioTreeDigest(accountDirectory / "routes.json");
+        session.restore(false);
+    }
+    checkpoint("identity-data-committed-session-started");
+    try {
+        identityRecheckConsent(session, required);
+    } catch (const EngineConsentLost&) {
+        return identityPending(@"consent-reprompt-expected", false);
+    }
+    checkpoint("identity-data-committed-consent-verified");
+    NSDictionary* result = identityAccountCommand(session, snapshot, @"commit", true);
     if (![result[@"ok"] isEqual:@YES])
         return result;
-    writeIdentityAccountReceipt(session.home);
+    checkpoint("identity-data-defaults-committed");
+    NSMutableDictionary* choices =
+        [session.identityRequest mutableCopy] ?: [NSMutableDictionary dictionary];
+    choices[@"consentWaived"] = identityEffectiveWaivers(session, required);
+    writeIdentityAccountReceipt(session.home, session.uid, choices);
+    checkpoint("identity-data-receipt");
     fs::remove(context);
-    return @{@"ok" : @YES, @"accountDataMigrated" : @YES};
+    checkpoint("identity-data-finished");
+    return @{
+        @"ok" : @YES,
+        @"accountDataMigrated" : @YES,
+        @"loginChoice" : session.identityRequest[@"loginChoice"] ?: @"off",
+        @"consentWaived" : identityEffectiveWaivers(session, required)
+    };
 }
 
 void identityTargetOnlyRepair(Session& session, const fs::path& snapshot,
@@ -807,8 +1108,10 @@ void identityTargetOnlyRepair(Session& session, const fs::path& snapshot,
     // private account for root repair so a dormant legacy job is neither started
     // nor rewritten, and no saved mix is read or changed by ordinary Repair.
     session = Session(session.uid, snapshot / "identity-root-repair-account");
-    NSMutableDictionary* pending = [identityPending(@"account-finish-required", false) mutableCopy];
+    NSMutableDictionary* pending =
+        [identityAccountPending(session, @"account-finish-required", false) mutableCopy];
     pending[@"identityTargetRepairOnly"] = @YES;
+    pending[@"otherAccountsLegacyActive"] = @[];
     deferral = pending;
 }
 bool identityInstalledLegacySet(const fs::path& oldDaemon, const fs::path& bridgeDaemon) {
@@ -840,7 +1143,8 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
                                          const fs::path& payload, const fs::path& snapshot,
                                          bool allowActivation, gid_t userGroup,
                                          const std::function<void()>& sameUser,
-                                         NSDictionary * __strong & deferral) {
+                                         NSDictionary * __strong & deferral,
+                                         NSDictionary* request = nil) {
     const auto directory = support / "identity-migration";
     const auto context = directory / "context.plist";
     const auto oldDaemon = daemon.parent_path() / LOOPZ_ID_LEGACY_ROUTING_PLIST;
@@ -852,6 +1156,8 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
     const auto backup = session.home / "Library/Application Support/LoopZ/routes.json.backup";
     const auto reloadMarker = support / "identity-rollback-reload.plist";
     const auto machineReceipt = support / "identity-machine-receipt.plist";
+    if ([request[@"action"] isEqual:@"identity-account-finish"] && !fs::exists(context))
+        return preparePassiveIdentityAccount(session, snapshot, userGroup);
     const bool legacyReinstall = !fs::exists(context) &&
                                  (fs::exists(machineReceipt) || fs::exists(daemon)) &&
                                  identityInstalledLegacySet(oldDaemon, bridgeDaemon);
@@ -934,11 +1240,13 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
         if ((fs::exists(session.job) &&
              [plist(session.job)[@"Label"] isEqual:@LOOPZ_ID_LEGACY_SESSION_JOB_LABEL]) ||
             (identityHasLegacyAccountData(session.home) &&
-             !identityAccountDataCommitted(session.home))) {
+             !identityAccountDataCommitted(session.home, session.uid))) {
             NSMutableDictionary* pending =
-                [identityPending(@"account-finish-required") mutableCopy];
+                [identityAccountPending(session, @"account-finish-required") mutableCopy];
             pending[@"identityMachineMigrated"] = @YES;
             pending[@"targetIdentityVerified"] = @YES;
+            pending[@"detail"] =
+                @"Finish the update for this account; other accounts keep their own settings.";
             return pending;
         }
         return nil;
@@ -1076,6 +1384,9 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
         if (otherLegacy) {
             [inventory addEntriesFromDictionary:identityPending(@"other-account-active")];
             inventory[@"otherAccountsLegacyActive"] = active;
+            inventory[@"detail"] =
+                [NSString stringWithFormat:@"Sign out of %@ or quit LoopZ there, then try again.",
+                                           [active componentsJoinedByString:@", "]];
             return inventory;
         }
         if (inventory.count)
@@ -1090,9 +1401,7 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
             if (fd >= 0)
                 close(fd);
         }
-    } routeDirectory{jobDirectory >= 0 ? openat(jobDirectory, "..",
-                                                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-                     : fs::exists(routes.parent_path())
+    } routeDirectory{fs::exists(routes.parent_path())
                          ? identityAccountDirectory(routes.parent_path(), session.uid)
                          : -1};
     if (!fs::exists(directory)) {
@@ -1140,7 +1449,7 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
             ![session.expectedJob[@"Label"] isEqual:@LOOPZ_ID_LEGACY_SESSION_JOB_LABEL])
             return nil;
         if (otherAccountLegacyActive(session.uid, session.home)) {
-            return identityPending(@"other-account-active");
+            return identityAccountPending(session, @"other-account-active");
         }
         oldJob = session.expectedJob;
         if (!session.expected && fs::exists(routes)) {
@@ -1253,42 +1562,35 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
                                    entry.target == backup || entry.target == legacy,
                                session.uid);
     if (!recovering) {
+        if (!fixture && !session.identityRequest[@"loginChoice"])
+            return @{
+                @"ok" : @NO,
+                @"code" : @"invalid-maintenance-request",
+                @"field" : @"loginChoice",
+                @"detail" :
+                    @"Choose whether LoopZ should start at login before updating its identity."
+            };
         verify(payload / "LoopZ Engine.app", @LOOPZ_ID_TARGET_BUNDLES_ENGINE, false, true);
-        NSDictionary* permissions = fixture && fixture->identityConsent
-                                        ? fixture->identityConsent()
-                                        : session.permissionStatus(payload / "LoopZ Engine.app");
-        bool microphone =
-            [session.expected[@"runtime"][@"permissions"][@"microphone"] isEqual:@"authorized"];
-        for (NSDictionary* device in session.expected[@"document"][@"devices"])
-            for (NSDictionary* binding in device[@"bindings"])
-                microphone = microphone || [binding[@"kind"] isEqual:@"input-device"];
-        const bool application = applicationCaptureDocument(session.expected[@"document"]);
-        if ((microphone && ![permissions[@"microphone"] isEqual:@"authorized"]) ||
-            (application && ![permissions[@"applicationCapture"] isEqual:@"authorized"])) {
-            NSMutableDictionary* pending =
-                [identityPending(@"consent-reprompt-expected") mutableCopy];
-            pending[@"preMigrationConsentRequired"] = @YES;
+        if (NSDictionary* consent =
+                identityConsentPreflight(session, identityRequiredConsent(session))) {
+            NSMutableDictionary* pending = [consent mutableCopy];
             pending[@"forwardOnly"] = record[@"forwardOnly"] ?: @NO;
-            NSMutableArray* required = [NSMutableArray array];
-            if (microphone && ![permissions[@"microphone"] isEqual:@"authorized"])
-                [required addObject:@"microphone"];
-            if (application && ![permissions[@"applicationCapture"] isEqual:@"authorized"])
-                [required addObject:@"application-capture"];
-            pending[@"requiredConsent"] = required;
-            if (!session.loaded && application) {
-                deferral = pending;
-                return nil;
-            }
             return pending;
         }
         if (!allowActivation) {
-            recordPendingActivation(session.uid);
+            // No files changed: v0.2.3 must not inherit a spurious reload marker.
             NSMutableDictionary* pending = [identityPending(@"activation-required") mutableCopy];
             pending[@"activationRequired"] = @YES;
             pending[@"forwardOnly"] = record[@"forwardOnly"] ?: @NO;
             return pending;
         }
     }
+    if (recovering && record[@"request"])
+        session.identityRequest = record[@"request"];
+    else if (session.identityRequest)
+        record[@"request"] = session.identityRequest;
+    session.identityConsentRequired = identityRequiredConsent(session);
+    NSArray* requiredConsent = session.identityConsentRequired;
     const auto step = [&](const char* phase) {
         record[@"phase"] = @(phase);
         saveIdentityRecord(directory, record);
@@ -1477,7 +1779,8 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
             transaction.recover();
             fs::remove(context);
             return maintainIdentityComponents(session, jobDirectory, payload, snapshot,
-                                              allowActivation, userGroup, sameUser, deferral);
+                                              allowActivation, userGroup, sameUser, deferral,
+                                              request);
         }
         stopSessions();
         stopBrokers();
@@ -1582,17 +1885,6 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
             require(owned, "The account identity settings could not be published.");
         }
         step("identity-promoted");
-        if (oldJob) {
-            NSDictionary* permissions = session.permissionStatus(preferred);
-            bool needsMicrophone = false;
-            for (NSDictionary* device in session.expected[@"document"][@"devices"])
-                for (NSDictionary* binding in device[@"bindings"])
-                    needsMicrophone = needsMicrophone || [binding[@"kind"] isEqual:@"input-device"];
-            if ((needsMicrophone || [session.expected[@"runtime"][@"permissions"][@"microphone"]
-                                        isEqual:@"authorized"]) &&
-                ![permissions[@"microphone"] isEqual:@"authorized"])
-                throw EngineConsentLost("consent-reprompt-expected");
-        }
         command({"/bin/launchctl", "bootstrap", "system", daemon.string()});
         require(identityLoaded(targetLabel, daemon, identityDaemon(false)),
                 "The target broker did not load.");
@@ -1609,19 +1901,30 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
         if (oldJob) {
             session.selectJob(targetJob);
             session.savedRoutes = audioTreeDigest(routes);
-            session.consent = nil;
-            NSDictionary* permissions = session.permissionStatus(preferred);
-            NSDictionary* previous = session.expected[@"runtime"][@"permissions"];
-            if ([previous[@"microphone"] isEqual:@"authorized"] &&
-                ![permissions[@"microphone"] isEqual:@"authorized"])
-                throw EngineConsentLost("consent-reprompt-expected");
+            session.consent =
+                [requiredConsent containsObject:@"microphone"] &&
+                        ![identityEffectiveWaivers(session, requiredConsent)[@"microphone"]
+                            isEqual:@YES]
+                    ? @{@"microphone" : @"authorized"}
+                    : nil;
             // Verify the restored graph; denied/not-determined application
             // capture is a bounded failure, with the legacy install restored.
             if (session.expected) {
                 session.expected = identityMappedSettings(session.expected);
+                if ([identityEffectiveWaivers(session, requiredConsent) count]) {
+                    NSMutableDictionary* expected = [session.expected mutableCopy];
+                    NSMutableDictionary* runtime =
+                        [expected[@"runtime"] mutableCopy] ?: [NSMutableDictionary dictionary];
+                    [runtime removeObjectForKey:@"restored"];
+                    expected[@"runtime"] = runtime;
+                    session.expected = expected;
+                }
             }
-            session.applicationCapture = applicationCaptureDocument(session.expected[@"document"]);
-            if ([record[@"loaded"] isEqual:@YES])
+            session.applicationCapture =
+                applicationCaptureDocument(session.expected[@"document"]) &&
+                ![identityEffectiveWaivers(session, requiredConsent)[@"application-capture"]
+                    isEqual:@YES];
+            if ([record[@"loaded"] isEqual:@YES] || requiredConsent.count)
                 session.restore();
             session.inspect(); // Verify the loaded target job's full argv.
         }
@@ -1635,7 +1938,8 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
         sameUser();
         require(!otherAccountLegacyActive(session.uid, session.home),
                 "Another account needs the legacy identity.");
-        require([account(@"prepare")[@"ok"] isEqual:@YES], "Target login approval is pending.");
+        identityRecheckConsent(session, requiredConsent);
+        step("identity-consent-verified");
         step("identity-verified");
         transaction.retire();
         step("identity-retired");
@@ -1658,7 +1962,9 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
             @"identityMachineMigrated" : @YES,
             @"forwardOnly" : record[@"forwardOnly"] ?: @NO,
             @"savedGraphPreserved" : @YES,
-            @"audioDefaultsPreserved" : @YES
+            @"audioDefaultsPreserved" : @YES,
+            @"consentWaived" : identityEffectiveWaivers(session, requiredConsent),
+            @"loginChoice" : session.identityRequest[@"loginChoice"] ?: @"off"
         };
     } catch (const AudioMaintenanceInterruption&) {
         throw;
@@ -1718,6 +2024,16 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
             pending[@"audioDefaultsPreserved"] = @NO;
             pending[@"rollbackCompleted"] = @YES;
             pending[@"legacyServicesRestored"] = @YES;
+            try {
+                std::rethrow_exception(error);
+            } catch (const EngineConsentLost&) {
+                pending[@"code"] = @"consent-reprompt-expected";
+                pending[@"identityMigrationState"] = @"consent-reprompt-expected";
+                pending[@"detail"] =
+                    @"LoopZ Engine did not report the required access, so the previous version was "
+                    @"restored. Finish the pending audio reload before retrying.";
+            } catch (...) {
+            }
             return withPreservedEdits(pending);
         }
         try {
@@ -1727,7 +2043,7 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
         } catch (const std::runtime_error& failure) {
             if (std::string_view(failure.what()) ==
                 "Another account needs the legacy identity before activation.")
-                return withPreservedEdits(identityPending(@"other-account-active"));
+                return withPreservedEdits(identityAccountPending(session, @"other-account-active"));
             if (std::string_view(failure.what()) == "identity-account-scan-unavailable")
                 return withPreservedEdits(identityPending(@"identity-account-scan-unavailable"));
             if (std::string_view(failure.what()) == "identity-activation-required") {
