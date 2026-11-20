@@ -113,6 +113,7 @@ inline NSDictionary* audioMaintenanceRequestAdmission(std::string_view action,
 NSDictionary* validateAudioMaintenanceRequest(NSDictionary* request);
 NSDictionary* audioMaintenanceRequestFromXPC(xpc_object_t message);
 NSDictionary* requestAudioMaintenance(NSString* action);
+NSDictionary* requestAudioMaintenance(NSDictionary* request);
 void serveAudioMaintenance();
 NSDictionary* audioMaintenanceIdentityStatus();
 // Shared by the XPC responder and private fixture tests; does not perform IPC.

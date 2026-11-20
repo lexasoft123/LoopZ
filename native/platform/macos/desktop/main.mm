@@ -72,6 +72,13 @@
         [NSApp terminate:nil];
         return;
     }
+    // The verified windowed launch retries retirement from helper-owned proof.
+    // It does not resend migration or start a consent prompt.
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @autoreleasepool {
+            loopz::macos::retryIdentityMigrationOnLaunch();
+        }
+    });
     try {
         _bridge = [[LZBridge alloc] initWithEndpoint:loopz::macos::productionEditorEndpoint()];
     } catch (const std::exception& error) {

@@ -3065,6 +3065,134 @@ NSDictionary* identityPythonFixture(std::string_view scenario) {
         @"defaultOutput" : f.currentDefault
     };
 }
+// Raw wire dictionaries produced by the actual helper entry point. The editor
+// fixture consumes these rather than inventing a successful account shape.
+NSDictionary* identityEditorReplyFixtures() {
+    assert(targetIdentityBuild);
+    NSMutableDictionary* replies = [NSMutableDictionary dictionary];
+    {
+        IdentityMaintenanceFixture f;
+        NSMutableDictionary* request = [migrationRequest() mutableCopy];
+        request[@"loginChoice"] = @"on";
+        f.adapters.request = request;
+        f.adapters.checkpoint = [&](const char* phase) {
+            if (std::string_view(phase) == "identity-prepared")
+                replies[@"identity-status-legacy"] = audioMaintenanceIdentityStatus();
+            if (std::string_view(phase) == "identity-machine-committed")
+                replies[@"identity-status"] = audioMaintenanceIdentityStatus();
+        };
+        replies[@"migrate-success"] = f.run(true);
+    }
+    {
+        IdentityMaintenanceFixture f;
+        f.adapters.request = migrationRequest();
+        replies[@"migrate-success-off"] = f.run(true);
+    }
+    {
+        IdentityMaintenanceFixture f;
+        selectDormantAccount(f);
+        replies[@"account-finish-success-off"] = f.run();
+    }
+    {
+        IdentityMaintenanceFixture f;
+        selectDormantAccount(f);
+        NSMutableDictionary* request = [f.adapters.request mutableCopy];
+        request[@"loginChoice"] = @"on";
+        f.adapters.request = request;
+        replies[@"account-finish-success"] = f.run();
+        replies[@"account-finish-idempotent"] = f.run();
+    }
+    {
+        IdentityMaintenanceFixture f;
+        selectDormantAccount(f, false);
+        f.adapters.request = migrationRequest(@"identity-account-finish");
+        replies[@"account-waiver-required"] = f.run();
+    }
+    {
+        IdentityMaintenanceFixture f;
+        selectDormantAccount(f);
+        f.consentLost = true;
+        replies[@"account-consent-reprompt"] = f.run();
+    }
+    {
+        IdentityMaintenanceFixture f;
+        selectDormantAccount(f);
+        f.adapters.request = migrationRequest(@"migrate");
+        replies[@"account-finish-required"] = f.run();
+    }
+    {
+        IdentityMaintenanceFixture f;
+        selectDormantAccount(f);
+        auto account = f.adapters.identityAccount;
+        f.adapters.identityAccount = [account](NSString* action) {
+            return [action isEqual:@"prepare-defaults"]
+                       ? identityPending(@"login-item-approval-required", false)
+                       : account(action);
+        };
+        replies[@"account-login-approval"] = f.run();
+    }
+    {
+        IdentityMaintenanceFixture f;
+        f.adapters.request = migrationRequest();
+        auto account = f.adapters.identityAccount;
+        f.adapters.identityAccount = [account](NSString* action) {
+            return [action isEqual:@"commit-defaults"]
+                       ? identityPending(@"account-finish-required", false)
+                       : account(action);
+        };
+        replies[@"migrate-account-pending"] = f.run(true);
+    }
+    {
+        IdentityMaintenanceFixture f;
+        f.adapters.request = migrationRequest();
+        f.adapters.checkpoint = [](const char* phase) {
+            if (std::string_view(phase) == "identity-machine-receipt")
+                throw AudioMaintenanceInterruption();
+        };
+        bool interrupted = false;
+        try {
+            f.run(true);
+        } catch (const AudioMaintenanceInterruption&) {
+            interrupted = true;
+        }
+        assert(interrupted && fs::exists(f.support / "identity-migration/context.plist") &&
+               fs::exists(f.support / "identity-machine-receipt.plist"));
+        f.adapters.checkpoint = {};
+        f.adapters.request = migrationRequest(@"identity-account-finish");
+        replies[@"account-finish-recovered-machine-commit"] = f.run();
+        assert([replies[@"account-finish-recovered-machine-commit"][@"identityMigrated"]
+                   isEqual:@YES] &&
+               !replies[@"account-finish-recovered-machine-commit"][@"accountDataMigrated"]);
+    }
+    {
+        IdentityMaintenanceFixture f;
+        f.adapters.request = migrationRequest();
+        bool proofLost = false;
+        auto verify = f.adapters.verify;
+        f.adapters.verify = [&](const fs::path& path, NSString* identifier) {
+            if (proofLost)
+                throw std::runtime_error("fixture proof renewal failure");
+            verify(path, identifier);
+        };
+        auto account = f.adapters.identityAccount;
+        f.adapters.identityAccount = [&](NSString* action) {
+            if ([action isEqual:@"commit-defaults"]) {
+                proofLost = true;
+                return identityPending(@"account-finish-required", false);
+            }
+            return account(action);
+        };
+        replies[@"migrate-account-pending-without-proof"] = f.run(true);
+        NSDictionary* result = replies[@"migrate-account-pending-without-proof"];
+        assert([result[@"ok"] isEqual:@NO] && [result[@"identityMigrated"] isEqual:@YES] &&
+               [result[@"identityMachineMigrated"] isEqual:@NO] &&
+               [result[@"targetIdentityVerified"] isEqual:@NO]);
+    }
+    assert([replies[@"identity-status"][@"identityMachineMigrated"] isEqual:@YES]);
+    assert([replies[@"account-finish-success"][@"accountDataMigrated"] isEqual:@YES]);
+    assert(!replies[@"account-finish-success"][@"identityMigrated"]);
+    return replies;
+}
 void maintenanceEntryPointRegressions() {
     {
         MaintenanceFixture f(false, true);
@@ -3745,6 +3873,10 @@ int main(int argc, const char* argv[]) {
             identityRequestRegressions();
             identityAccountFinishRegressions();
             identityNoSessionConsentPreflightRegressions();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--identity-editor-replies") {
+            std::puts(json(identityEditorReplyFixtures()).c_str());
             return 0;
         }
         if (argc == 3 && std::string_view(argv[1]) == "--identity-fixture") {

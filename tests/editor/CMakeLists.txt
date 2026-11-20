@@ -101,7 +101,8 @@ if(LOOPZ_BUILD_MACOS_BACKEND)
     ../../native/platform/macos/desktop/app_log_bridge.mm
     ../../native/platform/macos/desktop/release_updates.mm
     ../../native/platform/macos/desktop/resources.mm
-    ../../native/platform/macos/desktop/login.mm)
+    ../../native/platform/macos/desktop/login.mm
+    ../../native/platform/macos/desktop/identity_account.mm)
   loopz_macos_objc(loopz-webkit-engine-tests)
   loopz_test_target(loopz-webkit-engine-tests)
   target_link_libraries(loopz-webkit-engine-tests PRIVATE loopz_app_log loopz_editor_service
@@ -224,4 +225,58 @@ if(LOOPZ_BUILD_MACOS_BACKEND)
     "${CMAKE_CURRENT_SOURCE_DIR}/catalog_server_tests.py" "$<TARGET_FILE:loopz-routing-install-check>")
   set_tests_properties(loopz-catalog-channel PROPERTIES TIMEOUT 15)
   set_tests_properties(loopz-catalog-server PROPERTIES TIMEOUT 60)
+endif()
+
+if(LOOPZ_BUILD_MACOS_BACKEND)
+  add_executable(loopz-identity-editor-tests identity_editor_tests.mm
+    ../../native/platform/macos/desktop/identity_account.mm)
+  loopz_macos_objc(loopz-identity-editor-tests)
+  loopz_test_target(loopz-identity-editor-tests)
+  target_link_libraries(loopz-identity-editor-tests PRIVATE "-framework Foundation" "-framework ServiceManagement")
+  add_test(NAME loopz-identity-editor COMMAND loopz-identity-editor-tests)
+  set_tests_properties(loopz-identity-editor PROPERTIES TIMEOUT 20)
+endif()
+
+if(LOOPZ_BUILD_MACOS_BACKEND)
+  target_compile_definitions(loopz-identity-editor-tests PRIVATE
+    LOOPZ_IDENTITY_EDITOR_REPLIES="${PROJECT_SOURCE_DIR}/tests/editor/fixtures/identity-editor-helper-replies.json")
+  if(LOOPZ_IDENTITY_SET STREQUAL "target")
+    add_test(NAME loopz-identity-editor-helper-replies COMMAND "${Python3_EXECUTABLE}"
+      "${PROJECT_SOURCE_DIR}/tests/identity_editor_reply_tests.py"
+      "$<TARGET_FILE:loopz-audio-maintenance-tests>"
+      "${PROJECT_SOURCE_DIR}/tests/editor/fixtures/identity-editor-helper-replies.json")
+  endif()
+  add_test(NAME loopz-migration-consent-link COMMAND "${Python3_EXECUTABLE}"
+    "${PROJECT_SOURCE_DIR}/tests/migration_consent_link_tests.py"
+    "$<TARGET_FILE:loopz-desktop>" --migration-enabled "${LOOPZ_MIGRATE_IDENTITY}"
+    --allow-stub "${LOOPZ_ALLOW_MIGRATION_CONSENT_STUB}")
+  add_executable(loopz-login-launch-tests login_launch_tests.mm ../../native/platform/macos/desktop/login_main.mm)
+  loopz_macos_objc(loopz-login-launch-tests)
+  loopz_test_target(loopz-login-launch-tests)
+  target_compile_definitions(loopz-login-launch-tests PRIVATE LOOPZ_LOGIN_NO_MAIN=1)
+  target_link_libraries(loopz-login-launch-tests PRIVATE "-framework Foundation")
+  add_test(NAME loopz-login-launch COMMAND loopz-login-launch-tests)
+  add_executable(loopz-login-adapter-tests login_adapter_tests.mm
+    ../../native/platform/macos/desktop/login.mm ../../native/platform/macos/desktop/identity_account.mm)
+  loopz_macos_objc(loopz-login-adapter-tests)
+  loopz_test_target(loopz-login-adapter-tests)
+  target_include_directories(loopz-login-adapter-tests PRIVATE "${PROJECT_SOURCE_DIR}/native/platform/macos/include")
+  target_link_libraries(loopz-login-adapter-tests PRIVATE loopz_app_log "-framework Foundation"
+    "-framework ServiceManagement" "-framework CoreServices")
+  add_test(NAME loopz-login-adapter COMMAND loopz-login-adapter-tests)
+  add_executable(loopz-identity-bridge-tests identity_bridge_tests.mm
+    ../../native/platform/macos/desktop/editing_actions.mm
+    ../../native/platform/macos/desktop/audio_maintenance_client.mm
+    ../../native/platform/macos/desktop/bridge.mm
+    ../../native/platform/macos/desktop/app_log_bridge.mm
+    ../../native/platform/macos/desktop/release_updates.mm
+    ../../native/platform/macos/desktop/resources.mm
+    ../../native/platform/macos/desktop/login.mm
+    ../../native/platform/macos/desktop/identity_account.mm)
+  loopz_macos_objc(loopz-identity-bridge-tests)
+  loopz_test_target(loopz-identity-bridge-tests)
+  target_link_libraries(loopz-identity-bridge-tests PRIVATE loopz_app_log loopz_editor_service
+    loopz_desktop_permissions loopz_desktop_setup "-framework WebKit" "-framework Security"
+    "-framework UniformTypeIdentifiers" "-framework ServiceManagement" "-framework CoreServices")
+  add_test(NAME loopz-identity-bridge COMMAND loopz-identity-bridge-tests)
 endif()

@@ -14,6 +14,8 @@
 #include <unistd.h>
 
 namespace loopz::macos {
+// Optional in isolated transport tests; the installed editor supplies this.
+void observeIdentityMaintenanceResult(NSDictionary*) __attribute__((weak_import));
 namespace {
 std::atomic<bool> maintaining{false};
 // The helper/registration trail: SMAppService status per service label, XPC
@@ -229,7 +231,7 @@ NSDictionary* ensureRegistration(AudioMaintenanceClientOperations& ops, NSData* 
 }
 
 NSDictionary* exchange(NSString* action, double startTimeout, double operationTimeout,
-                       const std::function<void()>& started) {
+                       const std::function<void()>& started, NSDictionary* fields = nil) {
     auto queue = dispatch_queue_create(LOOPZ_ID_SETUP_REQUESTS, DISPATCH_QUEUE_SERIAL);
     auto connection = xpc_connection_create_mach_service(LOOPZ_ID_MACH_SERVICES_SETUP, queue,
                                                          XPC_CONNECTION_MACH_SERVICE_PRIVILEGED);
@@ -264,11 +266,15 @@ NSDictionary* exchange(NSString* action, double startTimeout, double operationTi
         });
         xpc_connection_activate(connection);
     };
-    transport.send = [connection, queue](NSString* requestAction,
-                                         const std::function<void(NSDictionary*)>& receive) {
+    transport.send = [connection, queue, fields,
+                      action](NSString* requestAction,
+                              const std::function<void(NSDictionary*)>& receive) {
         const auto callback = receive;
         xpc_connection_send_message_with_reply(
-            connection, audioMaintenanceMessage(requestAction), queue, ^(xpc_object_t reply) {
+            connection,
+            fields && [requestAction isEqual:action] ? audioMaintenanceMessage(fields)
+                                                     : audioMaintenanceMessage(requestAction),
+            queue, ^(xpc_object_t reply) {
                 callback(audioMaintenanceReply(reply, xpc_connection_get_euid(connection)));
             });
     };
@@ -287,6 +293,32 @@ xpc_object_t audioMaintenanceMessage(NSString* action) {
     auto value = xpc_dictionary_create(nullptr, nullptr, 0);
     xpc_dictionary_set_uint64(value, "version", 1);
     xpc_dictionary_set_string(value, "action", action.UTF8String);
+    return value;
+}
+
+xpc_object_t audioMaintenanceMessage(NSDictionary* request) {
+    auto value = xpc_dictionary_create(nullptr, nullptr, 0);
+    xpc_dictionary_set_uint64(value, "version", 1);
+    for (NSString* key in request) {
+        id item = request[key];
+        if ([key isEqual:@"version"])
+            continue;
+        if ([item isKindOfClass:NSString.class])
+            xpc_dictionary_set_string(value, key.UTF8String, [item UTF8String]);
+        else if (CFGetTypeID((__bridge CFTypeRef)item) == CFBooleanGetTypeID())
+            xpc_dictionary_set_bool(value, key.UTF8String, [item boolValue]);
+        else if ([item isKindOfClass:NSDictionary.class]) {
+            auto nested = xpc_dictionary_create(nullptr, nullptr, 0);
+            for (NSString* kind in item) {
+                id evidence = item[kind];
+                if ([evidence isKindOfClass:NSString.class])
+                    xpc_dictionary_set_string(nested, kind.UTF8String, [evidence UTF8String]);
+                else
+                    xpc_dictionary_set_bool(nested, kind.UTF8String, [evidence boolValue]);
+            }
+            xpc_dictionary_set_value(value, key.UTF8String, nested);
+        }
+    }
     return value;
 }
 
@@ -374,7 +406,10 @@ NSDictionary* exchangeAudioMaintenance(NSString* action, double startTimeout,
 }
 
 NSDictionary* requestAudioMaintenance(NSString* action, AudioMaintenanceClientOperations& ops) {
-    if (![@[ @"install", @"update", @"repair", @"activate", @"status" ] containsObject:action])
+    if (![@[
+            @"install", @"update", @"repair", @"activate", @"status", @"identity-status",
+            @"register", @"migrate", @"identity-account-finish"
+        ] containsObject:action])
         return @{@"ok" : @NO, @"detail" : @"Invalid audio maintenance action."};
     if ([action isEqual:@"status"]) {
         const auto status = ops.service().status;
@@ -385,6 +420,10 @@ NSDictionary* requestAudioMaintenance(NSString* action, AudioMaintenanceClientOp
             @"maintenancePhase" : maintaining.load() ? @"maintaining" : @"checking"
         };
     }
+    if ([action isEqual:@"identity-status"])
+        return ops.service().status == SMAppServiceStatusEnabled
+                   ? ops.exchange(action, 15.0, 150.0, [] {})
+                   : helperUnavailable();
     const auto requestStart = CFAbsoluteTimeGetCurrent();
     clientLog(LogLevel::Info, "request " + std::string(action.UTF8String) + " begins; helper " +
                                   "SMAppService status=" + serviceStatusName(ops.service().status));
@@ -422,6 +461,8 @@ NSDictionary* requestAudioMaintenance(NSString* action, AudioMaintenanceClientOp
                                       ": " + describeMaintenanceResult(registration));
         return registration;
     }
+    if ([action isEqual:@"register"])
+        return registration;
     bool justApproved;
     {
         std::lock_guard guard(ops.state->mutex);
@@ -477,6 +518,10 @@ NSDictionary* requestAudioMaintenance(NSString* action, AudioMaintenanceClientOp
 }
 
 NSDictionary* requestAudioMaintenance(NSString* action) {
+    return requestAudioMaintenance(@{@"version" : @1, @"action" : action});
+}
+NSDictionary* requestAudioMaintenance(NSDictionary* request) {
+    NSString* action = request[@"action"];
     static AudioMaintenanceClientState state;
     AudioMaintenanceClientOperations ops;
     ops.state = &state;
@@ -513,31 +558,18 @@ NSDictionary* requestAudioMaintenance(NSString* action) {
     ops.sleep = [](double seconds) {
         [NSThread sleepForTimeInterval:seconds];
     };
-    ops.exchange = exchange;
+    ops.exchange = [request, action](NSString* requestAction, double start, double operation,
+                                     const std::function<void()>& started) {
+        return exchange(requestAction, start, operation, started,
+                        [requestAction isEqual:action] ? request : nil);
+    };
     NSDictionary* value = requestAudioMaintenance(action, ops);
     if ([action isEqual:@"status"] == NO && !kMigrateIdentity)
         AppLog::shared().logChanged(LogLevel::Info, "identity", "identity-migration",
                                     "identity migration disabled (kMigrateIdentity=false): the "
                                     "legacy helper registration is left untouched");
-    if (kMigrateIdentity && targetIdentityBuild && identityHelperRetirementAllowed(value)) {
-        // Updating/approving the active helper precedes every file transaction.
-        // The legacy registration is retired only after verified target success.
-        auto* legacy = [SMAppService daemonServiceWithPlistName:@LOOPZ_ID_LEGACY_SETUP_PLIST];
-        if (legacy.status == SMAppServiceStatusEnabled ||
-            legacy.status == SMAppServiceStatusRequiresApproval) {
-            NSError* error = nil;
-            if (![legacy unregisterAndReturnError:&error] ||
-                legacy.status == SMAppServiceStatusEnabled ||
-                legacy.status == SMAppServiceStatusRequiresApproval)
-                return @{
-                    @"ok" : @NO,
-                    @"identityMigrationPending" : @YES,
-                    @"code" : @"legacy-helper-retirement-pending",
-                    @"detail" : error.localizedDescription
-                        ?: @"Legacy helper retirement needs a retry."
-                };
-        }
-    }
+    if (kMigrateIdentity && targetIdentityBuild && observeIdentityMaintenanceResult)
+        observeIdentityMaintenanceResult(value);
     return value;
 }
 } // namespace loopz::macos

@@ -54,14 +54,14 @@ off the main thread and reply asynchronously, and a launch file replaced by a
 non-regular file is refused without blocking). Every failure is
 `{"ok":false,"code":…,"detail":…}`:
 
-| operation | extra fields | reply |
-|---|---|---|
-| `logs.get` | none | `{ok, entries:[{n,t,level,source,line}], last, cap, file}`; subscribes to live pushes before taking the snapshot, so no line is missed (the page de-duplicates by `n`) |
-| `logs.sessions` | none | `{ok, sessions:[{name,startedAt,bytes,current}]}` |
-| `logs.read` | `name` | `{ok, name, text, truncated}` (last 1 MB); `invalid` for any name that is not `app-…log` without path syntax, `not-found` otherwise |
-| `logs.save` | optional `session` | Save panel; `{ok:true,path}`, `{ok:false,code:"cancelled"}`, `write-failed`, `busy` |
-| `logs.note` | `level`, `message` (≤1000 chars) | page records a UI action under source `ui` |
-| `logs.unwatch` | none | stops live pushes |
+| operation       | extra fields                     | reply                                                                                                                                                                  |
+| --------------- | -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `logs.get`      | none                             | `{ok, entries:[{n,t,level,source,line}], last, cap, file}`; subscribes to live pushes before taking the snapshot, so no line is missed (the page de-duplicates by `n`) |
+| `logs.sessions` | none                             | `{ok, sessions:[{name,startedAt,bytes,current}]}`                                                                                                                      |
+| `logs.read`     | `name`                           | `{ok, name, text, truncated}` (last 1 MB); `invalid` for any name that is not `app-…log` without path syntax, `not-found` otherwise                                    |
+| `logs.save`     | optional `session`               | Save panel; `{ok:true,path}`, `{ok:false,code:"cancelled"}`, `write-failed`, `busy`                                                                                    |
+| `logs.note`     | `level`, `message` (≤1000 chars) | page records a UI action under source `ui`                                                                                                                             |
+| `logs.unwatch`  | none                             | stops live pushes                                                                                                                                                      |
 
 While watching, new entries reach the page as a `loopz-log` window event whose
 `detail` is an array of at most 10 entries, at most every 100 ms; nothing is
@@ -511,17 +511,21 @@ For example, after reading the authoritative snapshot:
 
 ```json
 {
-  "version": 1,
-  "expected": {"epoch": "<epoch from snapshot>", "generation": "17"},
-  "commands": [
-    {"type": "renameDevice", "device": "<stable device id>", "name": "Stream Mix"},
-    {
-      "type": "setSourceControls",
-      "device": "<stable device id>",
-      "source": "<stable source id>",
-      "controls": {"gain": 0.5, "muted": false}
-    }
-  ]
+    "version": 1,
+    "expected": { "epoch": "<epoch from snapshot>", "generation": "17" },
+    "commands": [
+        {
+            "type": "renameDevice",
+            "device": "<stable device id>",
+            "name": "Stream Mix"
+        },
+        {
+            "type": "setSourceControls",
+            "device": "<stable device id>",
+            "source": "<stable source id>",
+            "controls": { "gain": 0.5, "muted": false }
+        }
+    ]
 }
 ```
 
@@ -668,7 +672,6 @@ broader live UI acceptance. Installed publication, hardware recovery and latency
 `product-roadmap.md` also remain open. The previously reviewed installation
 package and administrator command are immutable and do not contain these
 editor additions; source development does not replace that sealed payload.
-
 
 ## Background session and login choice
 
@@ -934,3 +937,182 @@ sources and protected-payload checks. Physical/system keyboard delivery,
 locale/layout coverage, full production menus and deployed acceptance remain
 open. This extends the narrower text-focus isolation evidence in the initial
 history proof; its archived sources and reports remain unchanged.
+
+## Identity migration editor contract (P4, gate disabled by default)
+
+The production bridge exposes migration only when the compile-time gate and
+target identities are both enabled. With the gate OFF, ordinary desktop state
+keeps its previous shape (no new migration key), and ordinary Login Item settings
+keep the previous installed-path/status policy without a strict signature query.
+Migration effects require the verified installed `/Applications/LoopZ.app` and the
+current non-root account. Verification is cached per native adapter. No page
+field, preference, environment variable or CLI flag chooses an adapter or path,
+provides consent evidence, or enables production migration.
+
+A verified local main frame sends:
+
+```json
+{
+    "version": 1,
+    "operation": "identity-migration",
+    "request": {
+        "action": "prepare",
+        "loginChoice": "on",
+        "accountFinish": false
+    }
+}
+```
+
+Unknown fields/actions/kinds, missing choices, non-dictionary requests and numeric
+substitutes for Booleans return `{ok:false, code:"invalid-identity-request", field,
+detail}`. Existing origin, main-frame, interface seal and queue checks still
+apply. A production gate-OFF action returns `identity-migration-disabled`.
+
+| Action         | Additional request fields                                                               | Effect                                                                                                                                                                                                                                                                                                         |
+| -------------- | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `status`       | None                                                                                    | Read progress and refresh the target Login Item observation through its existing two-second cache. No registration, consent prompt or helper mutation.                                                                                                                                                         |
+| `prepare`      | Required `loginChoice`: `on` or `off`; optional Boolean `accountFinish` (default false) | E1 registers the target Setup helper; its `approval-required` blocks before E2. E2 durably records uid, target Login Item pre-state, explicit choice, E3 registration intent, phase and owed steps in `identity-account-pending.plist`. E3 registers the target item for `on`.                                 |
+| `login-choice` | Required `loginChoice`: `on` or `off`                                                   | Update the explicit choice. Available before E5 and during post-commit Login Item approval/retirement. Choosing off after commit permits cleanup without waiting for start-at-login approval.                                                                                                                  |
+| `ask`          | Required `kind`: `microphone` or `application-capture`                                  | Only this action requests that kind through WP5's sealed target Engine API. `application-capture` maps to WP5's `applicationCapture`.                                                                                                                                                                          |
+| `waive`        | Required `kind`                                                                         | Explicitly waive that required kind only. Explain that its sources may remain silent until Engine access is allowed.                                                                                                                                                                                           |
+| `continue`     | Optional Boolean `allowActivation` (default false)                                      | Resume E3 if needed, require E4 evidence/waiver for every kind, then send exactly one `migrate` or `identity-account-finish`. After a recorded commit, only renew proof and retry registration cleanup.                                                                                                        |
+| `recover`      | Optional Boolean `allowActivation` (default false)                                      | Refused while prepared, so it cannot bypass E4. After an uncertain E5, recompute required kinds, combine persisted helper requirements, enforce consent, and send one explicit recovery request. Account recovery uses `identity-account-finish`; machine recovery uses `repair`.                              |
+| `cancel`       | None                                                                                    | Before E5, E7 restores owned registration intent while preserving legacy registrations. During Ask now, signal cancellation and run E7 when its child stops. An uncertain request, account pending on a committed machine, or a committed result awaiting proof rejects cancellation with `recovery-required`. |
+
+With migration enabled, results are version-1 snapshots also present as
+`identityMigration` in desktop `state`. Native WebKit fixtures may explicitly
+inject this feature with `LZBridge.setIdentityMigration` even in gate-OFF builds;
+this is not selectable over IPC. Mutating bridge actions emit
+`loopz-identity-migration` on `window` with their result in `event.detail`. Poll
+`status` for intermediate progress while an action promise is pending.
+Concurrent mutations return structured `busy` errors.
+
+Snapshots expose `state`, `busy`, `loginChoice`, `loginObserved`,
+`legacyLoginObserved`, `legacyLoginKnown`, `requiredConsent`, `consent`,
+`consentWaived` and `steps` when available. Step ids, in order, are `setup-helper`,
+`pending-account`, `target-login`, `consent`, `helper-migration`, `retire-legacy`
+and `rollback`; status is `pending`, `running`, `done`, `waiting`, `blocked`,
+`needs-approval`, `skipped` or `warning`. States include `idle`, `preparing`,
+`awaiting-choices`, `asking-consent`, `consent-required`, `migrating`, `retiring`,
+`rolling-back`, `cancelled`, `complete`, `recovery-required`,
+`committed-pending-proof`, `retirement-pending`, `failed` or an exact helper code.
+`result` retains structured helper fields such as `accounts`, dormant-account
+warnings, `forwardOnly`, `consentWaiverRequired`, `requiredConsentWaivers`,
+`requiredConsent`, `activationRequired` and rollback/recovery details.
+
+A `notice` with `blocking:false` is separate from helper failure.
+`login-item-approval-required` means start at login needs approval; offer
+`login-settings` or an explicit `login-choice: off`. It never blocks the machine
+flip or account data commit. After commit, cleanup waits until the target item is
+enabled for on, or is absent for off; the legacy Login Item and pending record
+remain until then. `accountCommitted:true` identifies this post-commit approval
+state. After macOS approves the target item, the page must offer a `continue`
+action to renew proof and finish account registration cleanup; status polling
+alone does not run that cleanup. `approval-required` instead means Setup-helper
+approval and blocks E1.
+
+After target registration, enabled continues; requires-approval preserves on and
+records `needs-approval`; not-registered invokes LaunchServices registration and
+one retry. Persistent not-registered/not-found records off plus
+`login-item-unavailable`. Before T2 establishes an authoritative old setting, the
+initial choice is conservatively on; `legacyLoginKnown:false` tells the page to
+explain that it could not read the previous setting.
+
+Nothing prompts during prepare. Microphone is required for an `input-device`
+binding or an authorized old native runtime; application capture is required for
+an `application` binding. Requirements learned from the authenticated helper
+remain in the durable pending record across restarts and combine with newly
+computed native requirements. Denied, restricted, not-determined, unverified,
+timeout, cancelled, unavailable Engine and malformed responses fail closed.
+WP5 timeout maps to helper `timed-out`; cancelled/unavailable map to `unverified`.
+Ask now clears that kind's earlier waiver. Waivers and consent choices are
+persisted, and never inferred from missing fields. Helper replies in the pending
+record are stored as bounded JSON data so null values survive plist persistence.
+The record reader uses the same bounded account-state budget as its writer;
+retaining both a deferral and a final reply must not quarantine a valid record.
+
+E5 sends version 1, explicit `loginChoice`, enum `loginObserved`, `consent`,
+per-kind Boolean `consentWaived` and Boolean `allowActivation`. No helper code,
+including `consentWaiverRequired`, triggers automatic resubmission. Surface
+`other-account-active`, `account-finish-required` and waiver/consent deferrals as
+final states; a new user choice is required.
+
+The real success replies use these completion markers:
+
+- Machine migration completes account work with `ok:true` and
+  `identityMigrated:true`.
+- Account finish completes with `ok:true` and either `accountDataMigrated:true`
+  (including its idempotent reply) or `identityMigrated:true` when recovering
+  the initiating account after an interrupted machine commit. These two real
+  reply shapes are both accepted.
+- E6 additionally requires both `identityMachineMigrated:true` and
+  `targetIdentityVerified:true` from root-authenticated helper replies. These
+  machine flags are also present on non-final account deferrals, so they alone
+  never authorize per-account Login Item retirement or pending-file deletion.
+
+A committed response without current machine proof is durably
+`committed-pending-proof`: never reset it to prepared, offer Cancel, or run E7.
+A later `continue` or launch renews proof via authenticated `identity-status`,
+then retries cleanup without another E5 mutation. `identityMigrated:true`
+also records a historical machine commit when `ok:false`: without current proof
+it must remain `committed-pending-proof`, never become cancellable. Once proof
+returns, an unsuccessful account result becomes `account-finish-required` and
+requires an explicit account-finish action rather than being treated as account
+completion. The cheap `status` acknowledgement is never commit proof.
+
+Account retirement requires a recorded final success for that request kind and
+the target Login Item matching the user's choice. When proceeding directly to
+completion, it unregisters the legacy Login Item before the legacy Setup helper,
+saving owed steps durably; Setup may already have retired independently while
+waiting for Login Item approval. Only after both succeed is the pending file
+deleted. Failure is non-blocking
+`legacy-helper-retirement-pending` and is retried. If the target registration was
+lost, restore it and wait for approval or an explicit off choice before removing
+legacy. Unknown legacy status still causes an unregister attempt.
+
+Machine-only helper retirement is independent: verified launch/status and
+maintenance replies may retire the shared legacy Setup alias while this
+account's work is pending. A recorded final commit waiting in
+`login-item-approval-required` also retires the shared Setup alias immediately;
+it retains the account Login Item and pending record while waiting for approval
+or an explicit off choice. That path never changes this account's legacy Login
+Item or consumes the pending record. An E5 reply lost before durable recording
+therefore retains the account record and E3 ownership; machine proof changes it
+to account-finish work requiring an explicit user action. Waive/Ask now/Continue
+remain available for real account deferrals, including after restart.
+
+E7 removes the target Login Item only if E3 registered it and its recorded
+pre-state was not-registered (0) or not-found (3). Existing enabled or
+approval-pending registrations and all legacy registrations survive rollback.
+The not-found rule reflects the normal pre-registration state; T1/T2 still
+provide installed acceptance evidence.
+
+An invalid pending file is renamed aside as
+`identity-account-pending.plist.invalid-<UUID>` with a structured
+`identity-account-pending-quarantined` notice containing its path. The entry is
+renamed without following symlinks or opening special files. It is preserved for
+diagnosis; a new prepare is possible and machine-only Setup retirement still
+runs. `pendingFileNotice` retains the quarantine detail alongside newer notices.
+Synchronous maintenance observation uses a thread-local re-entry guard before
+touching the operation mutex; status snapshots remain readable while busy.
+
+The legacy Login executable exits without starting a session for a root
+pre-commit transaction, or after a root machine receipt when its launch label or
+account job is legacy. The receipt is used only for suppression, never as
+retirement authority. Native launch-policy fixtures test this path without
+reading installed root state or starting a real session.
+
+For isolated UI work, run `loopz-identity-editor-tests --bridge-fixture` and send
+one inner request object per stdin line; stdout returns one result per line. Its
+BTM, helper and consent operations are fake and its pending file is temporary.
+Helper response shapes come from
+`tests/editor/fixtures/identity-editor-helper-replies.json`, generated by the
+actual target helper fixture. The target CTest
+`loopz-identity-editor-helper-replies` compares fresh helper output against these
+snapshots.
+
+The `loopz-migration-consent-link` CTest rejects a gate-ON editor resolving WP5 to
+the weak/missing consent stub. Until WP5 is merged, isolated gate-ON development
+may explicitly set `-DLOOPZ_ALLOW_MIGRATION_CONSENT_STUB=ON`; the default is OFF
+and the test reports this exception. Release acceptance must use OFF and the
+strong WP5 implementation.
