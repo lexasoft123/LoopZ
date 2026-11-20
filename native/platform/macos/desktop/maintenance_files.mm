@@ -367,7 +367,8 @@ void AudioInstallTransaction::clean() {
     fs::remove_all(work_);
     syncFile(directory_, true);
 }
-bool AudioInstallTransaction::recover(const std::function<bool(size_t)>& verifyCommitted) {
+bool AudioInstallTransaction::recover(const std::function<bool(size_t)>& verifyCommitted,
+                                      const std::function<void()>& committedVerified) {
     const auto journal = directory_ / "maintenance.plist";
     if (!present(journal))
         return false;
@@ -416,6 +417,8 @@ bool AudioInstallTransaction::recover(const std::function<bool(size_t)>& verifyC
             if (!verifyCommitted || verifyCommitted(i))
                 require(audioTreeDigest(entries_[i].target) == newHashes_[i],
                         "The completed audio update changed before recovery.");
+        if (committedVerified)
+            committedVerified();
         clean();
     } else
         rollback();

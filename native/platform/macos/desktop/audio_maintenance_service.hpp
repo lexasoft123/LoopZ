@@ -1,6 +1,8 @@
 #pragma once
 #import <Foundation/Foundation.h>
 #include <algorithm>
+#include <atomic>
+#include <string_view>
 #include <exception>
 #include <string>
 #include <vector>
@@ -92,8 +94,23 @@ inline NSDictionary* ingestHelperLog(NSDictionary* result) {
     [stripped removeObjectForKey:@"helperLog"];
     return stripped;
 }
+// Called on the serial request queue before scheduling work. A probe never
+// acquires busy, waits behind work, or hashes installed components.
+inline NSDictionary* audioMaintenanceRequestAdmission(std::string_view action,
+                                                      std::atomic<bool>& busy) {
+    if (action == "status")
+        return @{@"ok" : @YES, @"protocolVersion" : @1};
+    if (busy.exchange(true))
+        return @{
+            @"ok" : @NO,
+            @"code" : @"audio-maintenance-busy",
+            @"detail" : @"Audio maintenance is already running."
+        };
+    return nil;
+}
 NSDictionary* requestAudioMaintenance(NSString* action);
 void serveAudioMaintenance();
+NSDictionary* audioMaintenanceIdentityStatus();
 // Shared by the XPC responder and private fixture tests; does not perform IPC.
 NSDictionary* audioMaintenanceFailureResult(const std::exception& error);
 } // namespace loopz::macos

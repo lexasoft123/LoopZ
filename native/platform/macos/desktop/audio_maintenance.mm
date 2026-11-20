@@ -43,6 +43,7 @@ thread_local fs::path daemon = "/Library/LaunchDaemons/" LOOPZ_ID_LAUNCHD_PLISTS
 thread_local fs::path legacy = legacyEnginePath;
 thread_local fs::path accounts = "/Users";
 thread_local AudioMaintenanceFixture* fixture = nullptr;
+thread_local bool identityProofRenewalFailed = false;
 uid_t installOwner() {
     return fixture ? geteuid() : 0;
 }
@@ -149,7 +150,7 @@ NSDictionary* dictionary(const std::string& bytes) {
     return result;
 }
 NSData* boundedData(const fs::path& path, size_t maximum) {
-    const int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    const int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
     require(fd >= 0, "The saved mix could not be opened safely.");
     struct Descriptor {
         int value;
@@ -174,7 +175,7 @@ NSData* boundedData(const fs::path& path, size_t maximum) {
     return data;
 }
 NSDictionary* plist(const fs::path& path, off_t maximumBytes = 65536) {
-    const int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    const int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
     require(fd >= 0, "The saved audio session could not be opened.");
     struct stat info{};
     if (fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_nlink != 1 || info.st_size < 1 ||
@@ -1066,8 +1067,9 @@ void verifyAudioPayload(const fs::path& app) {
     }
 }
 
-NSDictionary* maintainAudioComponents(const fs::path& app, bool allowAudioActivation,
-                                      uid_t expectedUser) {
+static NSDictionary* maintainAudioComponentsImpl(const fs::path& app, bool allowAudioActivation,
+                                                 uid_t expectedUser) {
+    identityProofRenewalFailed = false;
     engine = preferred;
     require(fixture || (geteuid() == 0 && app == "/Applications/LoopZ.app"),
             "Audio maintenance needs administrator authorization.");
@@ -1118,6 +1120,7 @@ NSDictionary* maintainAudioComponents(const fs::path& app, bool allowAudioActiva
     };
     const auto* user = getpwuid(console.st_uid);
     require(user && user->pw_dir, "The signed-in account could not be found.");
+    const auto consoleGroup = user->pw_gid;
     require(!fixture || fixture->accountName.empty() ||
                 (fixture->accountName != "." && fixture->accountName != ".." &&
                  fixture->accountName.find('/') == std::string::npos),
@@ -1209,31 +1212,17 @@ NSDictionary* maintainAudioComponents(const fs::path& app, bool allowAudioActiva
     }
     if (targetIdentityBuild && (fixture ? fixture->migrateIdentity : kMigrateIdentity)) {
         NSDictionary* result = maintainIdentityComponents(
-            session, jobDirectory.fd, payload, snapshot, allowAudioActivation, user->pw_gid,
+            session, jobDirectory.fd, payload, snapshot, allowAudioActivation, consoleGroup,
             requireSameUser, identityDeferral);
         if (result)
             return withIdentityDeferral(result);
         if ([identityDeferral[@"identityMigrationPending"] isEqual:@YES] &&
-            !legacyRepairPayloadCompatible(LOOPZ_ID_BUNDLES_ENGINE, LOOPZ_ID_BUNDLES_ROUTING_BROKER,
-                                           LOOPZ_ID_BUNDLES_DRIVER_COMBINED)) {
-            NSMutableDictionary* pending = [identityDeferral mutableCopy];
-            pending[@"deferredReason"] = identityDeferral[@"code"];
-            pending[@"code"] = @"repair-payload-unavailable";
-            pending[@"identityMigrationState"] = @"repair-payload-unavailable";
-            pending[@"detail"] =
-                @"Use a LoopZ build with matching legacy audio components to repair this "
-                @"installation. Identity migration is deferred until setup prerequisites are met.";
-            return pending;
-        }
-        if ([identityDeferral[@"identityMigrationPending"] isEqual:@YES]) {
-            verify(payload / "LoopZ Engine.app", @LOOPZ_ID_LEGACY_ENGINE, false, true);
-            verify(payload / "loopz-routing-broker", @LOOPZ_ID_LEGACY_ROUTING_BROKER, false, true);
-            verify(payload / "LoopZAudio.driver", @LOOPZ_ID_LEGACY_DRIVER, false, true);
-        }
+            ![identityDeferral[@"identityTargetRepairOnly"] isEqual:@YES])
+            return identityDeferral;
     }
     // This admission rule is independent of migration enablement: a target
     // payload cannot repair jobs that still publish legacy Mach services.
-    if (targetIdentityBuild &&
+    if (targetIdentityBuild && !(fixture ? fixture->migrateIdentity : kMigrateIdentity) &&
         (fs::exists(daemon.parent_path() / LOOPZ_ID_LEGACY_ROUTING_PLIST) ||
          fs::exists(daemon.parent_path() / LOOPZ_ID_LEGACY_BRIDGE_PLIST) ||
          (fs::exists(session.job) &&
@@ -1397,7 +1386,18 @@ NSDictionary* maintainAudioComponents(const fs::path& app, bool allowAudioActiva
                                         " retireLegacy=" + (retireLegacy ? "yes" : "no") +
                                         " sessionLoaded=" + (session.loaded ? "yes" : "no") +
                                         " pendingMigration=" + (pendingMigration ? "yes" : "no"));
-    AudioInstallTransaction transaction(support, plan);
+    bool targetRepairCommitted = false;
+    const auto renewMachineProof = [&] {
+        if (targetIdentityBuild && fs::exists(support / "identity-machine-receipt.plist")) {
+            targetRepairCommitted = true;
+            checkpoint("target-repair-committed-before-receipt");
+            identityProofRenewalFailed = !refreshIdentityMachineReceipt(plan);
+        }
+    };
+    AudioInstallTransaction transaction(support, plan, [&](const char* phase, size_t) {
+        if (std::string_view(phase) == "committed")
+            renewMachineProof();
+    });
     NSMutableDictionary* record = [@{
         @"version" : @2,
         @"uid" : @(console.st_uid),
@@ -1406,6 +1406,7 @@ NSDictionary* maintainAudioComponents(const fs::path& app, bool allowAudioActiva
     } mutableCopy];
     record[@"transactionKind"] =
         accountUsesLegacy(session.expectedJob, legacy) ? @"engine-location" : @"audio-repair";
+    record[@"identityTargetRepairOnly"] = identityDeferral[@"identityTargetRepairOnly"] ?: @NO;
     record[@"legacyTarget"] = @(engine == legacy);
     record[@"rewriteJob"] = @(rewriteJob);
     record[@"retireLegacy"] = @(retireLegacy);
@@ -1457,7 +1458,7 @@ NSDictionary* maintainAudioComponents(const fs::path& app, bool allowAudioActiva
                 recovered = oldTransaction.recover();
                 saveSessionContext(record);
             } else
-                recovered = transaction.recover();
+                recovered = transaction.recover({}, renewMachineProof);
         }
         if (completed && !legacyRecovery && session.expectedJob) {
             session.expectedJob = session.migratedJob();
@@ -1511,10 +1512,10 @@ NSDictionary* maintainAudioComponents(const fs::path& app, bool allowAudioActiva
                 protectAudioTree(entry.target, installOwner(), installGroup());
         if (session.expectedJob && rewriteJob) {
             const int fd = openat(jobDirectory.fd, LOOPZ_ID_LAUNCHD_PLISTS_USER_SESSION,
-                                  O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                                  O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
             struct stat info{};
             const bool owned = fd >= 0 && !fstat(fd, &info) && S_ISREG(info.st_mode) &&
-                               info.st_nlink == 1 && !fchown(fd, console.st_uid, user->pw_gid) &&
+                               info.st_nlink == 1 && !fchown(fd, console.st_uid, consoleGroup) &&
                                !fchmod(fd, 0600) && !fsync(fd);
             if (fd >= 0)
                 close(fd);
@@ -1662,6 +1663,8 @@ NSDictionary* maintainAudioComponents(const fs::path& app, bool allowAudioActiva
         throw;
     } catch (...) {
         const auto error = std::current_exception();
+        if (targetRepairCommitted)
+            std::rethrow_exception(error); // Retain committed journal proof for the next request.
         try {
             if (prepared) {
                 // Clear completion durably before any reverse rename. A crash
@@ -1729,6 +1732,21 @@ NSDictionary* maintainAudioComponents(const fs::path& app, bool allowAudioActiva
         std::rethrow_exception(error);
     }
 }
+NSDictionary* audioMaintenanceIdentityStatus() {
+    const bool migrated = !identityProofRenewalFailed && identityMachineMigrated();
+    return @{
+        @"ok" : @YES,
+        @"identityMachineMigrated" : @(migrated),
+        @"targetIdentityVerified" : @(migrated)
+    };
+}
+NSDictionary* maintainAudioComponents(const fs::path& app, bool activate, uid_t user) {
+    NSMutableDictionary* result = [maintainAudioComponentsImpl(app, activate, user) mutableCopy];
+    NSDictionary* status = audioMaintenanceIdentityStatus();
+    result[@"identityMachineMigrated"] = status[@"identityMachineMigrated"];
+    result[@"targetIdentityVerified"] = status[@"targetIdentityVerified"];
+    return result;
+}
 NSDictionary* maintainAudioComponents(const fs::path& app, bool activate, uid_t user,
                                       AudioMaintenanceFixture& injected) {
     require(!fixture && injected.root.is_absolute() &&
@@ -1739,6 +1757,7 @@ NSDictionary* maintainAudioComponents(const fs::path& app, bool activate, uid_t 
     const auto relative = fixtureRoot.lexically_relative(temporaryRoot);
     require(fixtureRoot != temporaryRoot && !relative.empty() && *relative.begin() != "..",
             "Maintenance fixtures require a private temporary directory.");
+    const bool savedProofRenewalFailed = identityProofRenewalFailed;
     const auto savedSupport = support, savedDriver = driver, savedEngine = engine,
                savedPreferred = preferred, savedDaemon = daemon, savedLegacy = legacy,
                savedAccounts = accounts;
@@ -1755,6 +1774,7 @@ NSDictionary* maintainAudioComponents(const fs::path& app, bool activate, uid_t 
         daemon = savedDaemon;
         legacy = savedLegacy;
         accounts = savedAccounts;
+        identityProofRenewalFailed = savedProofRenewalFailed;
         fixture = nullptr;
     }};
     fixture = &injected;

@@ -36,7 +36,7 @@ def mutations(source):
     )
 
     recheck, count = re.subn(
-        r"require\(!otherAccountUsesLegacyIdentity\(session\.home\),\s*"
+        r"require\(!otherAccountLegacyActive\(session\.uid, session\.home\),\s*"
         r'"Another account needs the legacy identity\."\);',
         "/* omit late account admission recheck */",
         source,
@@ -69,45 +69,41 @@ def rereview_mutations(sources):
     im = sources["identity_maintenance.hpp"]
     for name, changed in mutations(im):
         yield name, "identity_maintenance.hpp", changed
-    yield "retained_defaults_block_migrated_account", "identity_maintenance.hpp", replace_once(
-        im,
-        "!identityAccountDataCommitted(account.path()) &&",
-        "(!identityAccountDataCommitted(account.path()) || fs::exists(account.path())) &&",
-    )
-    yield "passive_account_never_prepares", "identity_maintenance.hpp", replace_once(
-        im, "if (!session.expectedJob && !session.loaded) {", "if (false) {"
-    )
+
     yield "mutable_committed_receipt_digest", "identity_maintenance.hpp", replace_once(
         im, "if (immutableCommittedEntry(i))", "if (true)"
     )
     yield "mutable_committed_journal_digest", "identity_maintenance.hpp", replace_once(
-        im, "transaction.recover(immutableCommittedEntry);", "transaction.recover();"
+        im,
+        "transaction.recover(immutableCommittedEntry, observeCommit);",
+        "transaction.recover({}, observeCommit);",
     )
     gate = sources["audio_maintenance.mm"]
     yield "gate_off_legacy_repair_allowed", "audio_maintenance.mm", replace_once(
         gate,
-        "if (targetIdentityBuild &&\n        (fs::exists(daemon.parent_path()",
-        "if (targetIdentityBuild && (fixture ? fixture->migrateIdentity : kMigrateIdentity) &&\n        (fs::exists(daemon.parent_path()",
+        "!(fixture ? fixture->migrateIdentity : kMigrateIdentity) &&\n        (fs::exists(daemon.parent_path()",
+        "(fixture ? fixture->migrateIdentity : kMigrateIdentity) &&\n        (fs::exists(daemon.parent_path()",
     )
     helper = sources["identity_migration.hpp"]
     yield "legacy_helper_retired_after_reload", "identity_migration.hpp", replace_once(
         helper, '[result[@"identityMigrated"] isEqual:@YES] &&', "true &&"
     )
     checked, count = re.subn(
-        r"            require\(identityLoaded\(targetLabel, daemon, identityDaemon\(false\)\),\s*"
+        r"require\(identityLoaded\(targetLabel, daemon, identityDaemon\(false\)\),\s*"
         r'"The committed target broker did not load\."\);',
         "/* accept vanished committed broker */",
         im,
     )
-    assert count == 1
+    assert count == 2
+    # Remove both exact post-bootstrap checks without touching first admission checks.
     checked, count = re.subn(
-        r'                require\(identityLoaded\(session\.domain \+ "/" \+.*?'
-        r'"The committed target session did not load\."\);',
+        r'require\(identityLoaded\((?:label|session\.domain \+ "/" \+.*?)'
+        r',\s*session\.job, (?:job|targetJob)\),\s*"The committed target session did not load\."\);',
         "/* accept vanished committed session */",
         checked,
         flags=re.S,
     )
-    assert count == 1
+    assert count == 2
     yield "committed_bootstrap_not_rechecked", "identity_maintenance.hpp", checked
     yield "prepared_journal_loses_approval", "identity_maintenance.hpp", replace_once(
         im,
@@ -132,30 +128,16 @@ def rereview_mutations(sources):
 def third_review_mutations(sources):
     yield from rereview_mutations(sources)
     im = sources["identity_maintenance.hpp"]
-    yield "defaults_only_empty_plan_rejected", "identity_maintenance.hpp", replace_once(
-        im, "if (!plan.empty()) {", "{ /* wrongly construct even an empty plan */"
-    )
-    yield "passive_flags_never_refreshed", "identity_maintenance.hpp", replace_once(
-        im,
-        'if (!fs::exists(directory / "maintenance.plist") && ![record[@"committed"] isEqual:@YES]) {',
-        'if (false && !fs::exists(directory / "maintenance.plist") && ![record[@"committed"] isEqual:@YES]) {',
-    )
-    yield "ordinary_target_repair_checks_other_accounts", "identity_maintenance.hpp", replace_once(
-        im,
-        "if (!legacyInstalled && !passiveData)",
-        "if (false && !legacyInstalled && !passiveData)",
-    )
+
     yield "ordinary_journal_misclassified", "identity_maintenance.hpp", replace_once(
         im,
         "// Ordinary target repair must not depend on another account's data.",
         'if (fs::exists(support / "maintenance.plist")) { NSMutableDictionary* pending=[identityPending(@"engine-location-recovery-required") mutableCopy]; pending[@"recoveryAction"]=@"run-compatible-legacy-repair"; deferral=pending; return nil; }',
     )
     yield "account_scan_anomalies_block", "identity_maintenance.hpp", replace_once(
-        im, "return legacyAccount;", "return legacyAccount || (warnings && warnings.count);"
+        im, "return legacyActive;", "return legacyActive || (warnings && warnings.count);"
     )
-    yield "restored_passive_account_ignored", "identity_maintenance.hpp", replace_once(
-        im, "if (!legacyInstalled && passiveData)", "if (false && !legacyInstalled && passiveData)"
-    )
+
     files = sources["maintenance_files.mm"]
     yield "mutable_rollback_edit_not_preserved", "maintenance_files.mm", replace_once(
         files,
@@ -189,7 +171,9 @@ def third_review_mutations(sources):
         im, " && plan[index].target != legacy", ""
     )
     yield "deleted_committed_job_not_restored", "identity_maintenance.hpp", replace_once(
-        im, "if (!fs::exists(session.job)) {", "if (false && !fs::exists(session.job)) {"
+        im,
+        "const int fd = identityAccountDirectory(session.job.parent_path(), session.uid);",
+        'throw std::runtime_error("saved audio session could not be opened"); const int fd = identityAccountDirectory(session.job.parent_path(), session.uid);',
     )
     yield "published_driver_has_no_reload_marker", "identity_maintenance.hpp", replace_once(
         im, 'record[@"driverPromoted"] = @YES;', 'record[@"driverPromoted"] = @NO;'
@@ -206,20 +190,186 @@ def third_review_mutations(sources):
     )
 
 
+def machine_first_mutations(sources):
+    yield from third_review_mutations(sources)
+    im = sources["identity_maintenance.hpp"]
+    yield "active_dormant_predicate_inverted", "identity_maintenance.hpp", replace_once(
+        im, "if (running) {", "if (!running) {"
+    )
+    yield "machine_receipt_before_commit", "identity_maintenance.hpp", replace_once(
+        im,
+        'step("identity-committing");',
+        'step("identity-committing"); NSMutableArray* early = [NSMutableArray array]; for (const auto& entry : plan) [early addObject:@(audioTreeDigest(entry.target).c_str())]; writeIdentityMachineReceipt(plan, early);',
+    )
+    # Recreate P3's complete unsafe sequence: observe before journal recovery AND
+    # re-hash the current tree instead of retaining the journal's prepared hashes.
+    changed = replace_once(
+        im,
+        "transaction.recover(immutableCommittedEntry, observeCommit);",
+        "{ observeCommit(); transaction.recover(immutableCommittedEntry); }",
+    )
+    changed, count = re.subn(
+        r'NSArray\* digests =\s*fs::exists\(journal\).*?record\[@"committedDigests"\];',
+        "NSMutableArray* digests = [NSMutableArray array]; for (const auto& entry : plan) [digests addObject:@(audioTreeDigest(entry.target).c_str())];",
+        changed,
+        flags=re.S,
+    )
+    assert count == 1
+    yield "receipt_before_journal_digest_check", "identity_maintenance.hpp", changed
+    start = im.index("bool identityMachineMigrated() {")
+    end = im.index("void writeIdentityMachineReceipt", start)
+    changed = (
+        im[:start]
+        + replace_once(
+            im[start:end],
+            "if (!targetIdentityBuild || !fs::exists(receipt))\n            return false;",
+            "if (!targetIdentityBuild) return false; if (!fs::exists(receipt)) return true;",
+        )
+        + im[end:]
+    )
+    yield "status_without_receipt_validation", "identity_maintenance.hpp", changed
+    yield "status_ignores_target_signatures", "identity_maintenance.hpp", replace_once(
+        im,
+        "verify(path, identifier, false, true);",
+        "if (false) verify(path, identifier, false, true);",
+    )
+    yield "data_preparation_before_flip", "identity_maintenance.hpp", replace_once(
+        im,
+        "if (otherLegacy) {",
+        "if (otherLegacy) { if (!session.expectedJob && !session.loaded) return preparePassiveIdentityAccount(session, snapshot, userGroup);",
+    )
+    changed, count = re.subn(
+        r"require\(!otherAccountLegacyActive\(session\.uid, session\.home\),\s*"
+        r'"Another account needs the legacy identity before activation\."\);',
+        "/* omit account check before activation */",
+        im,
+    )
+    assert count == 1
+    yield "missing_pre_activation_account_check", "identity_maintenance.hpp", changed
+    yield "post_commit_account_failure_holds_root_context", "identity_maintenance.hpp", replace_once(
+        im,
+        'fs::remove(context);\n        checkpoint("identity-machine-committed");',
+        '/* leave global login suppressed */\n        checkpoint("identity-machine-committed");',
+    )
+    gate = sources["audio_maintenance.mm"]
+    for name, start, end in (
+        ("other_account_plist_fifo_blocks", "NSDictionary* plist(", "void saveSessionContext("),
+        ("other_account_routes_fifo_blocks", "NSData* boundedData(", "NSDictionary* plist("),
+    ):
+        first = gate.index(start)
+        last = gate.index(end, first + len(start))
+        block = replace_once(
+            gate[first:last],
+            "O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC",
+            "O_RDONLY | O_NOFOLLOW | O_CLOEXEC",
+        )
+        yield name, "audio_maintenance.mm", gate[:first] + block + gate[last:]
+
+
+def opus_review_mutations(sources):
+    yield from machine_first_mutations(sources)
+    im = sources["identity_maintenance.hpp"]
+    yield "fresh_account_requires_finish", "identity_maintenance.hpp", replace_once(
+        im, "identityHasLegacyAccountData(session.home) &&", "true &&"
+    )
+    check = re.search(
+        r'require\(!otherAccountLegacyActive\(session\.uid, session\.home\),\s*"Another account needs the legacy identity before activation\."\);',
+        im,
+    ).group(0)
+    moved = replace_once(im, check, "/* late check */")
+    moved = replace_once(
+        moved, 'step("identity-broker-started");', 'step("identity-broker-started"); ' + check
+    )
+    yield "account_check_after_driver_publication", "identity_maintenance.hpp", moved
+    yield "identity_inventory_failure_ignored", "identity_maintenance.hpp", replace_once(
+        im,
+        'return legacyActive;\n    } catch (...) {\n        throw std::runtime_error("identity-account-scan-unavailable");',
+        "return legacyActive;\n    } catch (...) {\n        return false;",
+    )
+    yield "external_homes_hide_live_accounts", "identity_maintenance.hpp", replace_once(
+        im,
+        "for (const auto& user : users) {",
+        "for (const auto& user : users) { if (user.home.parent_path() != accounts) continue;",
+    )
+    yield "legacy_job_blocks_target_repair", "identity_maintenance.hpp", replace_once(
+        im,
+        "identityTargetOnlyRepair(session, snapshot, deferral);\n            return nil;",
+        'throw std::runtime_error("legacy job blocks target repair");\n            return nil;',
+    )
+    yield "stale_receipt_never_retires", "identity_maintenance.hpp", replace_once(
+        im, "fs::remove(machineReceipt);", "/* retain stale proof */"
+    )
+    service = sources["audio_maintenance_service.hpp"]
+    yield "probe_claims_busy", "audio_maintenance_service.hpp", replace_once(
+        service, 'if (action == "status")', 'if (action == "status" && !busy.exchange(true))'
+    )
+    yield "missing_job_engine_skips_other_original", "identity_maintenance.hpp", replace_once(
+        im,
+        'if (fs::exists(legacy / "Contents/MacOS/LoopZ Engine"))',
+        'if (fs::exists(legacy / "Contents/MacOS/LoopZ Engine") && ![record[@"forwardOnly"] isEqual:@YES])',
+    )
+    yield "observed_commit_never_publishes_receipt", "identity_maintenance.hpp", replace_once(
+        im,
+        "transaction.recover(immutableCommittedEntry, observeCommit);",
+        "transaction.recover(immutableCommittedEntry);",
+    )
+
+
+def second_review_mutations(sources):
+    yield from opus_review_mutations(sources)
+    im = sources["identity_maintenance.hpp"]
+    yield "signed_out_domain_rejected", "identity_maintenance.hpp", replace_once(
+        im, "loaded.exitCode == 112 &&", "loaded.exitCode == 999 &&"
+    )
+    yield "unrelated_process_strictly_validated", "identity_maintenance.hpp", replace_once(
+        im,
+        "sources.processCandidate(pid) && sources.legacyProcess(pid)",
+        "sources.legacyProcess(pid)",
+    )
+    yield "ordinary_receipt_failure_pins_commit", "identity_maintenance.hpp", replace_once(
+        im,
+        "return false;\n    }\n}\nfs::path identityAccountFinalization",
+        "throw;\n    }\n}\nfs::path identityAccountFinalization",
+    )
+    gate = sources["audio_maintenance.mm"]
+    yield "failed_renewal_claims_verified_proof", "audio_maintenance.mm", replace_once(
+        gate,
+        "!identityProofRenewalFailed && identityMachineMigrated()",
+        "identityMachineMigrated()",
+    )
+    yield "stale_target_definition_blocks_legacy_epoch", "identity_maintenance.hpp", replace_once(
+        im,
+        "(fs::exists(daemon) && ![plist(daemon) isEqual:identityDaemon(false)])",
+        "fs::exists(daemon)",
+    )
+    changed = replace_once(
+        im,
+        "if (!running && fs::exists(user.home) && fs::exists(fs::symlink_status(sessionJob)))",
+        "if (!running)",
+    )
+
+    yield "every_directory_uid_queries_launchctl", "identity_maintenance.hpp", changed
+    yield "malformed_plist_hides_live_job", "identity_maintenance.hpp", replace_once(
+        im, "bool legacyJob = true;", "bool legacyJob = false;"
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--build", default="build/identity-third-review-mutations")
+    parser.add_argument("--build", default="build/wp4a-mutations")
+    parser.add_argument("--only", action="append", help="Run selected behavior mutants")
     options = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     build = (root / options.build).resolve()
     build.relative_to(root / "build")
-    artifact = root / "artifacts/rename-p3-third-review-mutations"
+    artifact = root / "artifacts/wp4a-round3-mutations"
     artifact.mkdir(parents=True, exist_ok=True)
     directory = root / "native/platform/macos/desktop"
     baselines = {
         name: (directory / name).read_bytes()
         for name in (
             "identity_maintenance.hpp",
+            "audio_maintenance_service.hpp",
             "identity_migration.hpp",
             "audio_maintenance.mm",
             "maintenance_files.mm",
@@ -227,6 +377,7 @@ def main():
         )
     }
     originals = {name: data.decode() for name, data in baselines.items()}
+    all_mutations = list(second_review_mutations(originals))
     report = {
         "sources_sha256": {
             name: hashlib.sha256(data).hexdigest() for name, data in baselines.items()
@@ -236,9 +387,13 @@ def main():
 
     def run(args, name, timeout=300):
         with (artifact / name).open("wb") as log:
-            return subprocess.run(
-                args, cwd=root, stdout=log, stderr=subprocess.STDOUT, timeout=timeout
-            )
+            try:
+                return subprocess.run(
+                    args, cwd=root, stdout=log, stderr=subprocess.STDOUT, timeout=timeout
+                )
+            except subprocess.TimeoutExpired:
+                log.write(b"\nfixture timeout: special-file open blocked\n")
+                return subprocess.CompletedProcess(args, 124)
 
     def compile_fixture(name):
         # BSD make compares timestamps at second granularity. Consecutive
@@ -249,6 +404,8 @@ def main():
             build
             / "native/platform/macos/desktop/CMakeFiles/loopz_audio_maintenance.dir/maintenance_files.mm.o",
             build / "native/platform/macos/desktop/libloopz_audio_maintenance.a",
+            build
+            / "native/platform/macos/desktop/CMakeFiles/loopz_audio_maintenance.dir/audio_maintenance_service.mm.o",
             build / "loopz-audio-maintenance-tests",
             build
             / "tests/editor/CMakeFiles/loopz-audio-maintenance-tests.dir/audio_maintenance_tests.mm.o",
@@ -363,7 +520,9 @@ def main():
         compile_fixture("baseline")
         binary = build / "loopz-audio-maintenance-tests"
         run([str(binary), "--identity-review-fixtures"], "baseline-test.log", 30).check_returncode()
-        for name, filename, changed in third_review_mutations(originals):
+        for name, filename, changed in all_mutations:
+            if options.only and name not in options.only:
+                continue
             started = time.monotonic()
             source = directory / filename
             original = originals[filename]
@@ -385,10 +544,34 @@ def main():
                 "account_rollback_before_legacy_restore": "LOOPZ_ID_LEGACY_ROUTING_DAEMON_LABEL",
                 "approved_context_rolls_back": "identityMigrated",
                 "missing_other_account_recheck": "activationRequired",
+                "active_dormant_predicate_inverted": "identityMigrated",
+                "signed_out_domain_rejected": "identityMigrated",
+                "unrelated_process_strictly_validated": "identityMigrated",
+                "ordinary_receipt_failure_pins_commit": "transient proof validation failure",
+                "failed_renewal_claims_verified_proof": "identityMachineMigrated",
+                "stale_target_definition_blocks_legacy_epoch": "identityMigrated",
+                "every_directory_uid_queries_launchctl": "lookups == 0",
+                "malformed_plist_hides_live_job": "other-account-active",
+                "fresh_account_requires_finish": 'result[@"ok"]',
+                "account_check_after_driver_publication": "identity-rollback-reload.plist",
+                "identity_inventory_failure_ignored": "identity-account-scan-unavailable",
+                "external_homes_hide_live_accounts": "other-account-active",
+                "legacy_job_blocks_target_repair": "legacy job blocks target repair",
+                "stale_receipt_never_retires": "identityMigrated",
+                "probe_claims_busy": "busy.load() == inFlight",
+                "missing_job_engine_skips_other_original": "rejected",
+                "observed_commit_never_publishes_receipt": "targetIdentityVerified",
+                "machine_receipt_before_commit": "activationRequired",
+                "receipt_before_journal_digest_check": "identity-machine-receipt.plist",
+                "status_without_receipt_validation": "identityMachineMigrated",
+                "status_ignores_target_signatures": "identityMachineMigrated",
+                "data_preparation_before_flip": "other-account-active",
+                "missing_pre_activation_account_check": "f.activations == 0",
+                "post_commit_account_failure_holds_root_context": "identity-migration/context.plist",
+                "other_account_plist_fifo_blocks": "special-file open blocked",
+                "other_account_routes_fifo_blocks": "special-file open blocked",
                 "missing_rollback_phase_reset": "identity-rolling-back",
                 "activate_before_broker_bootstrap": "LOOPZ_ID_TARGET_LAUNCHD_LABELS_ROUTING_DAEMON",
-                "retained_defaults_block_migrated_account": "identityMigrated",
-                "passive_account_never_prepares": "accountDataMigrated",
                 "mutable_committed_receipt_digest": "The committed identity tree changed",
                 "mutable_committed_journal_digest": "The completed audio update changed before recovery",
                 "gate_off_legacy_repair_allowed": "repair-payload-unavailable",
@@ -398,12 +581,8 @@ def main():
                 "orphan_staging_not_cleaned": "exists(orphan)",
                 "location_recovery_not_actionable": "engine-location-recovery-required",
                 "gate_off_reload_marker_ignored": "legacy-reload-recovery-required",
-                "defaults_only_empty_plan_rejected": "Invalid audio maintenance plan",
-                "passive_flags_never_refreshed": "The saved mix could not be opened safely",
-                "ordinary_target_repair_checks_other_accounts": "f.run()[@",
                 "ordinary_journal_misclassified": "f.run()[@",
                 "account_scan_anomalies_block": "identityMigrated",
-                "restored_passive_account_ignored": "accountDataMigrated",
                 "mutable_rollback_edit_not_preserved": "legacy session definition changed",
                 "rollback_error_prevents_service_restore": "LOOPZ_ID_LEGACY_ROUTING_DAEMON_LABEL",
                 "preference_conflict_never_resolves": "identityAccountAction",
@@ -411,7 +590,7 @@ def main():
                 "stale_snapshot_blocks_login": "identityLoginSuppressed",
                 "prepared_checkpoint_loses_approval": "identityMigrated",
                 "recreated_legacy_bundle_blocks_commit": "committed identity tree changed",
-                "deleted_committed_job_not_restored": "saved audio session could not be opened",
+                "deleted_committed_job_not_restored": "fs::exists(f.job)",
                 "published_driver_has_no_reload_marker": "audioReloadRequired",
                 "bridge_only_install_never_migrates": "identityMigrated",
                 "changed_legacy_reload_has_no_finish_path": "legacyReloadCompleted",

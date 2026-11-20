@@ -3,17 +3,33 @@
 #include "audio_maintenance.hpp"
 #include "session_host.hpp"
 #include <functional>
+#include <optional>
 
 namespace loopz::macos {
 // Native-only adapter injection. No bridge/XPC request can supply these hooks.
 // Tests call the production transaction with real private filesystem state;
 // only OS processes, signing and hardware discovery are replaced.
 struct AudioMaintenanceInterruption : std::exception {};
+struct IdentityMaintenanceAccount {
+    uid_t uid;
+    std::string name;
+    std::filesystem::path home;
+};
+// OS reads only. Production and fixtures run the same admission algorithm.
+struct IdentityMaintenanceSources {
+    std::function<std::vector<IdentityMaintenanceAccount>()> accounts;
+    std::function<std::vector<pid_t>()> processes;
+    std::function<std::optional<uid_t>(pid_t)> processOwner;
+    std::function<std::optional<IdentityMaintenanceAccount>(uid_t)> account;
+    std::function<bool(pid_t)> processCandidate;
+    std::function<bool(pid_t)> legacyProcess;
+};
 struct AudioMaintenanceFixture {
     std::filesystem::path root;
     std::string accountName; // Optional private Users/<name> console account.
     bool migrateApplicationCapture{false};
     bool migrateIdentity{false};
+    IdentityMaintenanceSources identitySources;
     std::function<NSDictionary*(NSString*)> identityAccount;
     std::function<NSDictionary*()> identityConsent;
     std::function<SessionCommandResult(const std::vector<std::string>&, bool)> command;

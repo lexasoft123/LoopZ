@@ -352,6 +352,36 @@ struct MaintenanceFixture : Fixture {
         if (!fresh)
             writePlist(job, definition(legacy));
         adapters.root = root;
+        adapters.identitySources.accounts = [&] {
+            std::vector<IdentityMaintenanceAccount> users;
+            if (fs::is_directory(root / "Users"))
+                for (const auto& entry : fs::directory_iterator(root / "Users"))
+                    if (fs::symlink_status(entry.path()).type() == fs::file_type::directory)
+                        users.push_back({adapters.accountName == entry.path().filename().string()
+                                             ? getuid()
+                                             : getuid() + 1,
+                                         entry.path().filename().string(), entry.path()});
+            return users;
+        };
+        adapters.identitySources.processes = [] {
+            return std::vector<pid_t>{};
+        };
+        adapters.identitySources.processOwner = [](pid_t) -> std::optional<uid_t> {
+            return std::nullopt;
+        };
+        adapters.identitySources.account =
+            [&](uid_t uid) -> std::optional<IdentityMaintenanceAccount> {
+            for (const auto& user : adapters.identitySources.accounts())
+                if (user.uid == uid)
+                    return user;
+            return std::nullopt;
+        };
+        adapters.identitySources.processCandidate = [](pid_t) {
+            return true;
+        };
+        adapters.identitySources.legacyProcess = [](pid_t) {
+            return false;
+        };
         adapters.verify = [&](const fs::path& path, NSString* identifier) {
             if ([identifier isEqual:@(engineBundleIdentifier)] &&
                 ((baselineFails && path == legacy) || (signatureFails && path != legacy)))
@@ -681,6 +711,23 @@ struct IdentityMaintenanceFixture : MaintenanceFixture {
         }
         return {0, ""};
     }
+    fs::path addOtherAccount(const std::string& name = "other", bool live = true) {
+        const auto path =
+            root / "Users" / name / "Library/Application Support/LoopZ/Session/engine.plist";
+        fs::create_directories(path.parent_path());
+        NSMutableDictionary* definition = [readPlist(job) mutableCopy];
+        definition[@"Label"] = @LOOPZ_ID_LEGACY_SESSION_JOB_LABEL;
+        definition[@"MachServices"] = @{@LOOPZ_ID_LEGACY_EDITOR_CONTROL : @YES};
+        NSMutableArray* arguments = [definition[@"ProgramArguments"] mutableCopy];
+        arguments[0] = @((legacy / "Contents/MacOS/LoopZ Engine").c_str());
+        arguments[2] = @((path.parent_path().parent_path() / "routes.json").c_str());
+        definition[@"ProgramArguments"] = arguments;
+        writePlist(path, definition);
+        if (live)
+            addJob("gui/" + std::to_string(getuid() + 1) + "/" LOOPZ_ID_LEGACY_SESSION_JOB_LABEL,
+                   path, readPlist(path));
+        return path;
+    }
     void assertLegacy() {
         assert([readPlist(job)[@"Label"] isEqual:@LOOPZ_ID_LEGACY_SESSION_JOB_LABEL]);
         assert(jobs[@("system/" LOOPZ_ID_LEGACY_ROUTING_DAEMON_LABEL)]);
@@ -764,7 +811,10 @@ void identityMigrationRegressions() {
         f.adapters.checkpoint = {};
         NSDictionary* result = f.run(true);
         const bool committed = interrupted.find("identity-file-committed-") == 0 ||
-                               interrupted == "identity-file-commit-observed";
+                               interrupted == "identity-file-commit-observed" ||
+                               interrupted == "identity-machine-receipt" ||
+                               interrupted == "identity-machine-receipt-writing" ||
+                               interrupted == "identity-machine-committed";
         const bool resumed =
             interrupted == "identity-snapshot" || interrupted == "identity-account-preparing" ||
             interrupted == "identity-account-prepared" || interrupted == "identity-prepared" ||
@@ -844,8 +894,7 @@ void identityMigrationRegressions() {
         IdentityMaintenanceFixture f;
         f.registrationResult = 2;
         auto result = f.run(true);
-        assert([result[@"ok"] isEqual:@NO] &&
-               [result[@"deferredReason"] isEqual:@"approval-required"]);
+        assert([result[@"ok"] isEqual:@NO] && [result[@"code"] isEqual:@"approval-required"]);
         f.assertLegacy();
         assert(f.stops == 0 && f.activations == 0 && f.targetLogin == 2);
         f.targetLogin = 1;
@@ -885,7 +934,7 @@ void identityMigrationRegressions() {
     {
         IdentityMaintenanceFixture f;
         f.legacyLogin = 3;
-        assert([f.run(true)[@"deferredReason"] isEqual:@"legacy-login-status-unavailable"]);
+        assert([f.run(true)[@"code"] isEqual:@"legacy-login-status-unavailable"]);
         assert(fs::exists(f.account.snapshot) && f.stops == 0 && f.activations == 0);
     }
     {
@@ -911,11 +960,8 @@ void identityMigrationRegressions() {
     }
     {
         IdentityMaintenanceFixture f;
-        const auto other =
-            f.root / "Users/other/Library/Application Support/LoopZ/Session/engine.plist";
-        fs::create_directories(other.parent_path());
-        writePlist(other, readPlist(f.job));
-        assert([f.run(true)[@"deferredReason"] isEqual:@"other-account-pending"]);
+        f.addOtherAccount();
+        assert([f.run(true)[@"code"] isEqual:@"other-account-active"]);
         f.assertLegacy();
         assert(f.stops == 0 && f.activations == 0 && !fs::exists(f.account.snapshot));
     }
@@ -1143,19 +1189,8 @@ void identityReviewRegressions() {
         const auto original = get(f.routes);
         put(path, defaultsOnly ? "legacy account state" : original);
         auto result = f.run(true);
-        // A dormant account's routes document counts as legacy data only when the UID mapping
-        // would rewrite it. With the Core Audio UID switch at "legacy" the mapping is the identity:
-        // a routes-only account (no legacy defaults suite, no job) has nothing to migrate, so the
-        // machine migrates and the account's files stay untouched (dormant-account policy).
-        if (defaultsOnly || f.deviceUidsDiffer) {
-            assert([result[@"code"] isEqual:@"repair-payload-unavailable"] &&
-                   [result[@"deferredReason"] isEqual:@"other-account-pending"]);
-            assert(f.stops == 0 && f.activations == 0 && f.registrations == 0);
-            assert(!fs::exists(f.support / "identity-migration"));
-        } else {
-            assert([result[@"identityMigrated"] isEqual:@YES]);
-            assert(!result[@"deferredReason"]);
-        }
+        assert([result[@"identityMigrated"] isEqual:@YES]);
+        assert(!result[@"deferredReason"]);
         assert(defaultsOnly ? get(path) == "legacy account state" : get(path) == original);
     }
     if (!IdentityMaintenanceFixture::deviceUidsDiffer) {
@@ -1193,14 +1228,7 @@ void identityReviewRegressions() {
             put(path, encodeRouteDocumentJSON(legacyGraph));
         };
         auto result = f.run(true);
-        if (!routesOnly || f.deviceUidsDiffer) {
-            assert([result[@"activationRequired"]
-                isEqual:@YES]); // Must not retire after account admission changes.
-            f.assertLegacy();
-        } else {
-            // KEEP: a late routes-only account is not legacy data; migration completes.
-            assert([result[@"identityMigrated"] isEqual:@YES]);
-        }
+        assert([result[@"identityMigrated"] isEqual:@YES]);
     }
     {
         IdentityMaintenanceFixture f;
@@ -1394,7 +1422,7 @@ void identityRereviewRegressions() {
         IdentityMaintenanceFixture f;
         writePlist(f.support / "maintenance.plist", @{@"phase" : @"prepared"});
         auto result = f.run(true);
-        assert([result[@"deferredReason"] isEqual:@"engine-location-recovery-required"]);
+        assert([result[@"code"] isEqual:@"engine-location-recovery-required"]);
         assert([result[@"recoveryAction"] isEqual:@"run-compatible-legacy-repair"]);
         assert(f.stops == 0 && f.activations == 0);
     }
@@ -1428,68 +1456,21 @@ void identityRereviewRegressions() {
         assert(fs::exists(f.support / "identity-account-receipts/home.plist"));
         assert([f.run()[@"ok"] isEqual:@YES]); // Single account converges.
     }
-    for (const std::string interruption :
-         {"", "identity-data-prepared-2", "identity-data-changing-0", "identity-data-backed-up-0",
-          "identity-data-published-0", "identity-data-changing-1", "identity-data-backed-up-1",
-          "identity-data-published-1", "identity-data-committed-2"}) {
-        // B has no job: prepare only B's data while A keeps legacy audio.
-        // Then A sees B's committed receipt despite its retained legacy defaults.
+    {
         IdentityMaintenanceFixture f;
-        NSMutableDictionary* aJob = [readPlist(f.job) mutableCopy];
-        const auto a = f.root / "Users/A";
-        const auto b = f.root / "Users/B";
-        fs::rename(f.root / "home", a);
-        fs::copy(a, b, fs::copy_options::recursive);
-        fs::remove_all(b / "Library/Application Support/LoopZ/Session");
-        f.adapters.accountName = "B";
-        f.job = b / "Library/Application Support/LoopZ/Session/engine.plist";
-        f.routes = f.job.parent_path().parent_path() / "routes.json";
-        f.account.snapshot = f.routes.parent_path() / "identity-defaults-rollback.plist";
+        f.addOtherAccount("A");
         [f.jobs removeObjectForKey:@((std::string("gui/") + std::to_string(getuid()) +
                                       "/" LOOPZ_ID_LEGACY_SESSION_JOB_LABEL)
                                          .c_str())];
         f.loaded = false;
-        if (!interruption.empty()) {
-            bool hit = false;
-            f.adapters.checkpoint = [&](const char* phase) {
-                if (interruption == phase) {
-                    hit = true;
-                    throw AudioMaintenanceInterruption();
-                }
-            };
-            try {
-                f.run(true);
-            } catch (const AudioMaintenanceInterruption&) {
-            }
-            assert(hit && f.stops == 0 && f.activations == 0);
-            f.adapters.checkpoint = {};
-        }
-        auto prepared = f.run(true);
-        assert([prepared[@"accountDataMigrated"] isEqual:@YES]);
-        assert([prepared[@"deferredReason"] isEqual:@"other-account-pending"]);
-        assert(f.stops == 0 && f.activations == 0 && f.registrations == 0);
-        assert(get(f.installedDriver / "binary") == "old-driver");
-        assert(decodeRouteDocumentJSON(get(f.routes)).devices[0].bindings[0].selector ==
-               LOOPZ_ID_TARGET_CORE_AUDIO_DEVICE_UID_PREFIX "old");
-        const auto retained =
-            b / "Library/Preferences/" LOOPZ_ID_LEGACY_EDITOR_DEFAULTS_SUITE ".plist";
-        fs::create_directories(retained.parent_path());
-        put(retained, "legacy defaults retained");
-        assert([f.run(true)[@"accountDataMigrated"] isEqual:@YES]);
-        f.adapters.accountName = "A";
-        f.job = a / "Library/Application Support/LoopZ/Session/engine.plist";
-        f.routes = f.job.parent_path().parent_path() / "routes.json";
-        f.account.snapshot = f.routes.parent_path() / "identity-defaults-rollback.plist";
-        NSMutableArray* arguments = [aJob[@"ProgramArguments"] mutableCopy];
-        arguments[2] = @(f.routes.c_str());
-        aJob[@"ProgramArguments"] = arguments;
-        writePlist(f.job, aJob);
-        f.addJob(std::string("gui/") + std::to_string(getuid()) +
-                     "/" LOOPZ_ID_LEGACY_SESSION_JOB_LABEL,
-                 f.job, aJob);
-        f.loaded = true;
-        assert([f.run(true)[@"identityMigrated"] isEqual:@YES]);
-        assert(get(retained) == "legacy defaults retained");
+        fs::remove_all(f.job.parent_path());
+        const auto before = get(f.routes);
+        auto pending = f.run(true);
+        assert([pending[@"code"] isEqual:@"other-account-active"]);
+        assert(get(f.routes) == before && !fs::exists(f.account.snapshot));
+        assert(!fs::exists(f.support / "identity-account-data"));
+        assert(!fs::exists(f.support / "identity-account-receipts/home.plist"));
+        assert(f.registrations == 0 && f.activations == 0);
     }
     std::puts("identity re-review regressions passed");
 }
@@ -1519,41 +1500,6 @@ void identityThirdReviewRegressions() {
     }
     if (!targetIdentityBuild)
         return;
-    for (bool defaultsOnly : {true, false}) {
-        IdentityMaintenanceFixture f;
-        const auto other =
-            f.root / "Users/active/Library/Application Support/LoopZ/Session/engine.plist";
-        fs::create_directories(other.parent_path());
-        writePlist(other, readPlist(f.job));
-        [f.jobs removeObjectForKey:@((std::string("gui/") + std::to_string(getuid()) +
-                                      "/" LOOPZ_ID_LEGACY_SESSION_JOB_LABEL)
-                                         .c_str())];
-        f.loaded = false;
-        fs::remove_all(f.job.parent_path());
-        if (defaultsOnly) {
-            fs::remove(f.routes);
-            fs::remove(f.routes.string() + ".backup");
-            const auto defaults =
-                f.root / "home/Library/Preferences/" LOOPZ_ID_LEGACY_EDITOR_DEFAULTS_SUITE ".plist";
-            fs::create_directories(defaults.parent_path());
-            put(defaults, "retained legacy defaults");
-        } else {
-            f.adapters.checkpoint = [&](const char* phase) {
-                if (std::string_view(phase) == "identity-data-snapshot")
-                    throw AudioMaintenanceInterruption();
-            };
-            try {
-                f.run(true);
-            } catch (const AudioMaintenanceInterruption&) {
-            }
-            fs::remove(f.routes);
-            fs::remove(f.routes.string() + ".backup");
-            f.adapters.checkpoint = {};
-        }
-        assert([f.run(true)[@"accountDataMigrated"] isEqual:@YES]);
-        assert(fs::exists(f.support / "identity-account-receipts/home.plist"));
-        assert(f.stops == 0 && f.registrations == 0 && f.activations == 0);
-    }
     for (bool fresh : {false, true}) {
         MaintenanceFixture f(false, fresh);
         f.adapters.migrateIdentity = true;
@@ -1622,8 +1568,9 @@ void identityThirdReviewRegressions() {
         fs::create_directories(defaults.parent_path());
         put(defaults, "restored legacy defaults");
         auto result = f.run(true);
-        assert([result[@"accountDataMigrated"] isEqual:@YES]);
-        assert(fs::exists(f.support / "identity-account-receipts/home.plist"));
+        assert([result[@"code"] isEqual:@"account-finish-required"]);
+        assert([result[@"identityMachineMigrated"] isEqual:@YES]);
+        assert(!fs::exists(f.support / "identity-account-receipts/home.plist"));
     }
     for (bool crash : {false, true}) {
         IdentityMaintenanceFixture f;
@@ -1688,7 +1635,7 @@ void identityThirdReviewRegressions() {
     {
         IdentityMaintenanceFixture f;
         f.registrationResult = 2;
-        assert([f.run(true)[@"deferredReason"] isEqual:@"approval-required"]);
+        assert([f.run(true)[@"code"] isEqual:@"approval-required"]);
         f.targetLogin = 1;
         f.adapters.checkpoint = [](const char* phase) {
             if (std::string_view(phase) == "identity-prepared")
@@ -1703,14 +1650,26 @@ void identityThirdReviewRegressions() {
         assert([f.run(true)[@"identityMigrated"] isEqual:@YES]);
         assert(f.registrations == 1);
     }
-    {
+    for (bool journalPresent : {false, true}) {
         IdentityMaintenanceFixture f;
-        f.adapters.identityAccount = [&](NSString* action) -> NSDictionary* {
-            if ([action isEqual:@"commit"])
-                return identityPending(@"approval-required", false);
-            return identityAccountAction(action, f.account);
-        };
-        assert([f.run(true)[@"code"] isEqual:@"approval-required"]);
+        if (journalPresent) {
+            f.adapters.checkpoint = [](const char* phase) {
+                if (std::string_view(phase) == "identity-file-commit-observed")
+                    throw AudioMaintenanceInterruption();
+            };
+            try {
+                f.run(true);
+            } catch (const AudioMaintenanceInterruption&) {
+            }
+            f.adapters.checkpoint = {};
+        } else {
+            f.adapters.identityAccount = [&](NSString* action) -> NSDictionary* {
+                if ([action isEqual:@"commit"])
+                    return identityPending(@"approval-required", false);
+                return identityAccountAction(action, f.account);
+            };
+            assert([f.run(true)[@"code"] isEqual:@"approval-required"]);
+        }
         fs::create_directories(f.legacy);
         put(f.legacy / "recreated", "new user bundle");
         fs::remove(f.job);
@@ -1753,6 +1712,705 @@ void identityThirdReviewRegressions() {
     std::puts("identity third-review regressions passed");
 }
 
+// WP4a regressions exercise the production helper with private filesystem and
+// launchd/signature adapters. No installed services or audio devices are used.
+void identityMachineFirstRegressions() {
+    if (!targetIdentityBuild)
+        return;
+    // A subsequent target update renews machine proof, including a crash between
+    // its committed journal and the renewed receipt. It must remain ordinary Repair.
+    for (bool interrupt : {false, true}) {
+        IdentityMaintenanceFixture f;
+        assert([f.run(true)[@"identityMachineMigrated"] isEqual:@YES]);
+        put(f.payload / "loopz-config", "next signed target config");
+        bool hit = false;
+        if (interrupt)
+            f.adapters.checkpoint = [&](const char* phase) {
+                if (std::string_view(phase) == "target-repair-committed-before-receipt") {
+                    hit = true;
+                    throw AudioMaintenanceInterruption();
+                }
+            };
+        try {
+            f.run(true);
+        } catch (const AudioMaintenanceInterruption&) {
+        }
+        assert(hit == interrupt);
+        f.adapters.checkpoint = {};
+        auto result = f.run(true);
+        assert([result[@"ok"] isEqual:@YES]);
+        assert([result[@"identityMachineMigrated"] isEqual:@YES]);
+        assert(get(f.support / "loopz-config") == "next signed target config");
+        assert(!fs::exists(f.support / "maintenance.plist"));
+    }
+    // A damaged target file invalidates status proof without preventing Repair.
+    {
+        IdentityMaintenanceFixture f;
+        assert([f.run(true)[@"identityMachineMigrated"] isEqual:@YES]);
+        put(f.installedDriver / "binary", "damaged target driver");
+        auto verify = f.adapters.verify;
+        f.adapters.verify = [&, verify](const auto& path, NSString* identifier) {
+            if (path == f.installedDriver && get(path / "binary") == "damaged target driver")
+                throw std::runtime_error("invalid installed target signature");
+            verify(path, identifier);
+        };
+        f.adapters.checkpoint = [&](const char* phase) {
+            if (std::string_view(phase) == "snapshot")
+                assert([audioMaintenanceIdentityStatus()[@"identityMachineMigrated"] isEqual:@NO]);
+        };
+        auto result = f.run(true);
+        assert([result[@"ok"] isEqual:@YES]);
+        assert([result[@"identityMachineMigrated"] isEqual:@YES]);
+        assert(get(f.installedDriver / "binary") == "new-driver");
+    }
+    // W9: special files in every other-account input must never block open().
+    for (const auto* leaf : {"Session/engine.plist", "routes.json", "routes.json.backup"}) {
+        IdentityMaintenanceFixture f;
+        const auto path = f.root / "Users/fifo/Library/Application Support/LoopZ" / leaf;
+        fs::create_directories(path.parent_path());
+        assert(!mkfifo(path.c_str(), 0600));
+        const auto before = std::chrono::steady_clock::now();
+        auto result = f.run(true);
+        assert(std::chrono::steady_clock::now() - before < std::chrono::seconds(5));
+        assert([result[@"identityMigrated"] isEqual:@YES]);
+        assert([result[@"identityAccountScanWarnings"] count] > 0);
+        assert(fs::is_fifo(fs::symlink_status(path)));
+    }
+    // Dormant jobs never block; neither the job nor the other account's graph changes.
+    {
+        IdentityMaintenanceFixture f;
+        const auto job = f.addOtherAccount("dormant", false);
+        const auto before = get(job);
+        const auto graph = job.parent_path().parent_path() / "routes.json";
+        put(graph, get(f.routes));
+        const auto graphBefore = get(graph);
+        auto result = f.run(true);
+        assert([result[@"identityMigrated"] isEqual:@YES]);
+        assert([result[@"otherAccountsLegacyDormant"] containsObject:@"dormant"]);
+        assert(get(job) == before && get(graph) == graphBefore);
+    }
+    // A running process counts even without a loaded legacy job or a job file.
+    {
+        IdentityMaintenanceFixture f;
+        fs::create_directories(f.root / "Users/process");
+        f.adapters.identitySources.processes = [] {
+            return std::vector<pid_t>{123};
+        };
+        f.adapters.identitySources.processOwner = [](pid_t) -> std::optional<uid_t> {
+            return getuid() + 1;
+        };
+        f.adapters.identitySources.legacyProcess = [](pid_t) {
+            return true;
+        };
+        auto result = f.run(true);
+        assert([result[@"code"] isEqual:@"other-account-active"]);
+        assert([result[@"otherAccountsLegacyActive"] containsObject:@"process"]);
+        assert(f.activations == 0 && f.stops == 0);
+    }
+    // W4: a second account becoming live after promotion is caught before activation.
+    {
+        IdentityMaintenanceFixture f;
+        f.adapters.checkpoint = [&](const char* phase) {
+            if (std::string_view(phase) == "identity-brokers-stopped")
+                f.addOtherAccount("late");
+        };
+        auto result = f.run(true);
+        assert(![result[@"identityMigrated"] isEqual:@YES]);
+        assert(f.activations == 0);
+        assert(!fs::exists(f.support / "identity-rollback-reload.plist"));
+        assert(!fs::exists(f.support / "activation-required.plist"));
+        assert(![result[@"activationRequired"] isEqual:@YES]);
+        f.assertLegacy();
+    }
+    // The second check still catches a live account arriving after activation.
+    {
+        IdentityMaintenanceFixture f;
+        f.adapters.checkpoint = [&](const char* phase) {
+            if (std::string_view(phase) == "identity-user-started")
+                f.addOtherAccount("late");
+        };
+        auto result = f.run(true);
+        assert([result[@"activationRequired"] isEqual:@YES]);
+        assert(!fs::exists(f.support / "identity-machine-receipt.plist"));
+        f.assertLegacy();
+    }
+    // W2: a committed journal without commitObserved must be verified against
+    // its original new hashes, before either kind of receipt can be published.
+    {
+        IdentityMaintenanceFixture f;
+        f.adapters.checkpoint = [&](const char* phase) {
+            if (std::string_view(phase) == "identity-file-committed-before-observed") {
+                assert(!fs::exists(f.support / "identity-machine-receipt.plist"));
+                throw AudioMaintenanceInterruption();
+            }
+        };
+        try {
+            f.run(true);
+        } catch (const AudioMaintenanceInterruption&) {
+        }
+        assert(!fs::exists(f.support / "identity-machine-receipt.plist"));
+        assert(!fs::exists(f.support / "identity-account-receipts/home.plist"));
+        put(f.installedDriver / "binary", "corrupted after commit");
+        f.adapters.checkpoint = {};
+        rejects([&] {
+            f.run(true);
+        });
+        assert(!fs::exists(f.support / "identity-machine-receipt.plist"));
+        assert(!fs::exists(f.support / "identity-account-receipts/home.plist"));
+    }
+    // Receipt validation rejects missing proof, bad digests and bad signatures.
+    for (int invalid : {0, 1, 2}) {
+        IdentityMaintenanceFixture f;
+        f.adapters.checkpoint = [&](const char* phase) {
+            if (std::string_view(phase) == "identity-snapshot")
+                assert([audioMaintenanceIdentityStatus()[@"identityMachineMigrated"] isEqual:@NO]);
+            if (std::string_view(phase) != "identity-machine-receipt")
+                return;
+            assert([audioMaintenanceIdentityStatus()[@"identityMachineMigrated"] isEqual:@YES]);
+            const auto receipt = f.support / "identity-machine-receipt.plist";
+            if (invalid == 0)
+                fs::remove(receipt);
+            if (invalid == 1)
+                put(f.installedDriver / "binary", "changed digest");
+            if (invalid == 2) {
+                auto verify = f.adapters.verify;
+                f.adapters.verify = [&, verify](const auto& path, NSString* identifier) {
+                    if (path == f.preferred)
+                        throw std::runtime_error("invalid target signature");
+                    verify(path, identifier);
+                };
+            }
+            assert([audioMaintenanceIdentityStatus()[@"identityMachineMigrated"] isEqual:@NO]);
+            throw AudioMaintenanceInterruption();
+        };
+        bool interrupted = false;
+        try {
+            f.run(true);
+        } catch (const AudioMaintenanceInterruption&) {
+            interrupted = true;
+        }
+        assert(interrupted);
+    }
+    // Another account may finish the root boundary after either receipt checkpoint.
+    for (const auto* interrupted : {"identity-machine-receipt", "identity-machine-committed"}) {
+        IdentityMaintenanceFixture f;
+        const auto other = f.addOtherAccount("B", false);
+        const auto before = get(other);
+        bool hit = false;
+        f.adapters.checkpoint = [&](const char* phase) {
+            if (std::string_view(phase) == interrupted) {
+                hit = true;
+                throw AudioMaintenanceInterruption();
+            }
+        };
+        try {
+            f.run(true);
+        } catch (const AudioMaintenanceInterruption&) {
+        }
+        assert(hit);
+        f.adapters.checkpoint = {};
+        f.adapters.accountName = "B";
+        auto result = f.run();
+        assert([result[@"code"] isEqual:@"account-finish-required"]);
+        assert([result[@"identityMachineMigrated"] isEqual:@YES]);
+        assert(!fs::exists(f.support / "identity-migration/context.plist"));
+        assert(!fs::exists(f.support / "identity-migration/maintenance.plist"));
+        assert(get(other) == before);
+        f.adapters.accountName.clear();
+        assert([f.run()[@"identityMigrated"] isEqual:@YES]);
+    }
+    // W1: post-commit account failures release the root context and preserve
+    // durable account work, while proof remains available to every other account.
+    for (bool receiptFailure : {false, true}) {
+        IdentityMaintenanceFixture f;
+        const auto otherJob = f.addOtherAccount("B", false);
+        const auto otherBytes = get(otherJob);
+        if (receiptFailure) {
+            fs::create_directories(f.support / "identity-account-receipts/home.plist");
+        } else {
+            f.adapters.identityAccount = [&](NSString* action) -> NSDictionary* {
+                if ([action isEqual:@"commit"])
+                    return identityPending(@"legacy-login-retirement-pending", false);
+                return identityAccountAction(action, f.account);
+            };
+        }
+        auto result = f.run(true);
+        assert([result[@"identityMachineMigrated"] isEqual:@YES]);
+        assert([result[@"identityMigrated"] isEqual:@YES]);
+        assert(!fs::exists(f.support / "identity-migration/context.plist"));
+        assert(!identityLoginSuppressed(fs::exists(f.support / "identity-migration/context.plist"),
+                                        true));
+        assert(fs::exists(f.support / "identity-account-finalization/home.plist"));
+        assert(!fs::is_regular_file(f.support / "identity-account-receipts/home.plist"));
+        const auto activated = f.activations;
+        f.adapters.accountName = "B";
+        // W6: B's inert legacy job points to the retired Engine; repeated requests
+        // must ask for account finish, never verify it as a legacy installation.
+        for (int retry = 0; retry < 2; ++retry) {
+            auto pending = f.run(true);
+            assert([pending[@"code"] isEqual:@"account-finish-required"]);
+            assert([pending[@"identityMachineMigrated"] isEqual:@YES]);
+            assert(get(otherJob) == otherBytes && f.activations == activated);
+        }
+        f.adapters.accountName.clear();
+        if (receiptFailure)
+            fs::remove_all(f.support / "identity-account-receipts/home.plist");
+        f.adapters.identityAccount = [&](NSString* action) {
+            return identityAccountAction(action, f.account);
+        };
+        assert([f.run()[@"identityMigrated"] isEqual:@YES]);
+        assert(fs::is_regular_file(f.support / "identity-account-receipts/home.plist"));
+        assert(!fs::exists(f.support / "identity-account-finalization/home.plist"));
+    }
+    // Forward-only accepts absent or incomplete originals, keeps mixes, and
+    // still rejects an Engine that is present but fails its exact signature.
+    for (bool incomplete : {false, true}) {
+        IdentityMaintenanceFixture f;
+        const auto routes = get(f.routes);
+        if (incomplete)
+            fs::remove(f.legacy / "Contents/MacOS/LoopZ Engine");
+        else
+            fs::remove_all(f.legacy);
+        auto pending = f.run();
+        assert([pending[@"forwardOnly"] isEqual:@YES]);
+        assert([pending[@"activationRequired"] isEqual:@YES]);
+        auto result = f.run(true);
+        assert([result[@"identityMigrated"] isEqual:@YES]);
+        assert([result[@"forwardOnly"] isEqual:@YES]);
+        assert(decodeRouteDocumentJSON(get(f.routes)).devices[0].id ==
+               decodeRouteDocumentJSON(routes).devices[0].id);
+        assert(decodeRouteDocumentJSON(get(f.routes)).devices[0].bindings[0].selector ==
+               LOOPZ_ID_TARGET_CORE_AUDIO_DEVICE_UID_PREFIX "old");
+    }
+    {
+        IdentityMaintenanceFixture f;
+        const auto before = get(f.routes);
+        fs::remove_all(f.legacy);
+        f.adapters.validateGraph = [] {
+            throw std::runtime_error("forward-only validation fault");
+        };
+        f.adapters.command = [&](const auto& args, bool) {
+            if (args[0] == "/bin/launchctl" && args[1] == "bootstrap" &&
+                args[2].find("gui/") == 0 &&
+                [readPlist(args[3])[@"Label"] isEqual:@LOOPZ_ID_LEGACY_SESSION_JOB_LABEL])
+                throw std::runtime_error("cannot bootstrap absent original Engine");
+            return f.executeIdentity(args);
+        };
+        auto pending = f.run(true);
+        assert([pending[@"activationRequired"] isEqual:@YES]);
+        assert(!fs::exists(f.legacy) && get(f.routes) == before);
+        assert(!fs::exists(f.support / "identity-migration/context.plist"));
+        assert(!fs::exists(f.support / "identity-machine-receipt.plist"));
+    }
+    {
+        IdentityMaintenanceFixture f;
+        auto verify = f.adapters.verify;
+        f.adapters.verify = [&, verify](const auto& path, NSString* identifier) {
+            if (path == f.legacy)
+                throw std::runtime_error("present untrusted legacy Engine");
+            verify(path, identifier);
+        };
+        rejects([&] {
+            f.run(true);
+        });
+        assert(f.activations == 0 && f.stops == 0);
+    }
+    std::puts("identity machine-first regressions passed");
+}
+
+void identityOpusReviewRegressions() {
+    // R5: cheap probes neither own busy nor wait for an in-flight request.
+    for (bool inFlight : {false, true}) {
+        std::atomic<bool> busy{inFlight};
+        auto probe = audioMaintenanceRequestAdmission("status", busy);
+        assert([probe[@"ok"] isEqual:@YES] && [probe[@"protocolVersion"] isEqual:@1]);
+        assert(!probe[@"identityMachineMigrated"] && busy.load() == inFlight);
+        auto update = audioMaintenanceRequestAdmission("update", busy);
+        if (!inFlight)
+            assert(!update && busy.load());
+        else
+            assert([update[@"code"] isEqual:@"audio-maintenance-busy"]);
+    }
+    if (!targetIdentityBuild)
+        return;
+    // R1: a newly-created account is not a legacy account. KEEP makes an
+    // otherwise legacy-looking routes-only account already compatible.
+    for (int kind : {0, 1, 2, 3}) {
+        IdentityMaintenanceFixture f;
+        NSDictionary* oldJob = readPlist(f.job);
+        assert([f.run(true)[@"identityMigrated"] isEqual:@YES]);
+        const auto home = f.root / "Users/new";
+        const auto data = home / "Library/Application Support/LoopZ";
+        fs::create_directories(data);
+        if (kind == 1) {
+            const auto prefs = home / "Library/Preferences";
+            fs::create_directories(prefs);
+            put(prefs / LOOPZ_ID_LEGACY_EDITOR_DEFAULTS_SUITE ".plist", "legacy defaults");
+        }
+        if (kind == 2)
+            put(data / "routes.json", get(f.routes));
+        if (kind == 3) {
+            fs::create_directories(data / "Session");
+            writePlist(data / "Session/engine.plist", oldJob);
+        }
+        [f.jobs removeObjectForKey:@((std::string("gui/") + std::to_string(getuid()) +
+                                      "/" LOOPZ_ID_TARGET_LAUNCHD_LABELS_USER_SESSION)
+                                         .c_str())];
+        f.loaded = false;
+        f.adapters.accountName = "new";
+        for (int retry = 0; retry < 2; ++retry) {
+            auto result = f.run(true);
+            if (kind == 1 || kind == 3)
+                assert([result[@"code"] isEqual:@"account-finish-required"]);
+            else {
+                assert([result[@"ok"] isEqual:@YES]);
+                assert(![result[@"code"] isEqual:@"account-finish-required"]);
+            }
+        }
+        assert(!fs::exists(f.support / "identity-account-receipts/new.plist"));
+    }
+    // R3: account names and home paths are directory-service data, not /Users
+    // basename guesses. Loaded jobs block under either alternate layout.
+    for (bool outside : {false, true}) {
+        IdentityMaintenanceFixture f;
+        const auto home = f.root / (outside ? "external/short" : "Users/different-folder");
+        fs::create_directories(home / "Library/Application Support/LoopZ/Session");
+        writePlist(home / "Library/Application Support/LoopZ/Session/engine.plist",
+                   readPlist(f.job));
+        f.adapters.identitySources.accounts = [=] {
+            return std::vector<IdentityMaintenanceAccount>{{getuid() + 1, "short", home}};
+        };
+        f.addJob("gui/" + std::to_string(getuid() + 1) + "/" LOOPZ_ID_LEGACY_SESSION_JOB_LABEL,
+                 home / "Library/Application Support/LoopZ/Session/engine.plist", readPlist(f.job));
+        auto result = f.run(true);
+        assert([result[@"code"] isEqual:@"other-account-active"]);
+        assert([result[@"otherAccountsLegacyActive"] containsObject:@"short"]);
+        assert(f.stops == 0 && f.activations == 0);
+    }
+    // A UID discovered only in the global process list is looked up and has
+    // its live code checked through the same pipeline production uses.
+    for (int failure : {-1, 0, 1, 2, 3, 4, 5}) {
+        IdentityMaintenanceFixture f;
+        int signatures = 0, lookups = 0;
+        f.adapters.identitySources.accounts = [=] {
+            if (failure == 0)
+                throw std::runtime_error("directory service unavailable");
+            return std::vector<IdentityMaintenanceAccount>{};
+        };
+        f.adapters.identitySources.processes = [=] {
+            if (failure == 1)
+                throw std::runtime_error("proc_listpids unavailable");
+            return std::vector<pid_t>{123};
+        };
+        f.adapters.identitySources.processOwner = [=](pid_t) -> std::optional<uid_t> {
+            if (failure == 2)
+                throw std::runtime_error("proc_pidinfo unavailable");
+            return getuid() + 7;
+        };
+        f.adapters.identitySources.account =
+            [&](uid_t uid) -> std::optional<IdentityMaintenanceAccount> {
+            ++lookups;
+            if (failure == 3)
+                return std::nullopt;
+            return IdentityMaintenanceAccount{uid, "remote", f.root / "outside/remote"};
+        };
+        f.adapters.identitySources.legacyProcess = [&](pid_t) {
+            ++signatures;
+            if (failure == 4)
+                throw std::runtime_error("SecCode unavailable");
+            return failure != 5;
+        };
+        auto result = f.run(true);
+        if (failure == -1) {
+            assert([result[@"code"] isEqual:@"other-account-active"]);
+            assert([result[@"otherAccountsLegacyActive"] containsObject:@"remote"]);
+            assert(signatures == 1 && lookups == 1);
+        } else if (failure == 5) {
+            assert([result[@"identityMigrated"] isEqual:@YES]);
+            assert(signatures > 0 && lookups > 0);
+        } else {
+            assert([result[@"code"] isEqual:@"identity-account-scan-unavailable"]);
+            assert(f.stops == 0 && f.activations == 0 && !fs::exists(f.account.snapshot));
+        }
+    }
+    // R4: damaged target roots can be repaired without modifying or starting
+    // the dormant account's legacy job/data; account finish remains WP4b.
+    {
+        IdentityMaintenanceFixture f;
+        NSDictionary* oldJob = readPlist(f.job);
+        assert([f.run(true)[@"identityMigrated"] isEqual:@YES]);
+        [f.jobs removeObjectForKey:@((std::string("gui/") + std::to_string(getuid()) +
+                                      "/" LOOPZ_ID_TARGET_LAUNCHD_LABELS_USER_SESSION)
+                                         .c_str())];
+        f.loaded = false;
+        writePlist(f.job, oldJob);
+        const auto job = get(f.job), routes = get(f.routes);
+        put(f.installedDriver / "binary", "damaged driver");
+        auto result = f.run(true);
+        assert([result[@"audioRepairCompleted"] isEqual:@YES]);
+        assert([result[@"code"] isEqual:@"account-finish-required"]);
+        assert([result[@"identityMachineMigrated"] isEqual:@YES]);
+        assert(get(f.job) == job && get(f.routes) == routes);
+        assert(get(f.installedDriver / "binary") == "new-driver");
+    }
+    // A manual exact-legacy reinstall supersedes stale historical proof.
+    {
+        IdentityMaintenanceFixture f;
+        NSDictionary* oldJob = readPlist(f.job);
+        assert([f.run(true)[@"identityMigrated"] isEqual:@YES]);
+        fs::remove_all(f.preferred);
+        fs::create_directories(f.legacy / "Contents/MacOS");
+        put(f.legacy / "Contents/MacOS/LoopZ Engine", "old-engine");
+        chmod((f.legacy / "Contents/MacOS/LoopZ Engine").c_str(), 0755);
+        put(f.installedDriver / "binary", "old-driver");
+        fs::remove(f.root / "LaunchDaemons/" LOOPZ_ID_TARGET_LAUNCHD_PLISTS_ROUTING_DAEMON);
+        writePlist(f.oldDaemon, f.daemonDefinition(true));
+        writePlist(f.job, oldJob);
+        [f.jobs removeAllObjects];
+        f.addJob("system/" LOOPZ_ID_LEGACY_ROUTING_DAEMON_LABEL, f.oldDaemon,
+                 f.daemonDefinition(true));
+        f.addJob("gui/" + std::to_string(getuid()) + "/" LOOPZ_ID_LEGACY_SESSION_JOB_LABEL, f.job,
+                 oldJob);
+        f.legacyLogin = 1;
+        f.targetLogin = 0;
+        f.loaded = true;
+        auto result = f.run(true);
+        assert([result[@"identityMigrated"] isEqual:@YES]);
+        assert(!fs::exists(f.oldDaemon));
+        assert(get(f.installedDriver / "binary") == "new-driver");
+    }
+    // R6: a missing job Engine does not exempt a different present original
+    // from its exact legacy signature check.
+    for (bool missing : {false, true}) {
+        IdentityMaintenanceFixture f;
+        NSMutableDictionary* job = [readPlist(f.job) mutableCopy];
+        NSMutableArray* args = [job[@"ProgramArguments"] mutableCopy];
+        args[0] = @((f.preferred / "Contents/MacOS/LoopZ Engine").c_str());
+        job[@"ProgramArguments"] = args;
+        writePlist(f.job, job);
+        [f.jobs removeObjectForKey:@((std::string("gui/") + std::to_string(getuid()) +
+                                      "/" LOOPZ_ID_LEGACY_SESSION_JOB_LABEL)
+                                         .c_str())];
+        f.loaded = false;
+        if (!missing)
+            fs::copy(f.legacy, f.preferred, fs::copy_options::recursive);
+        int checks = 0;
+        auto verify = f.adapters.verify;
+        f.adapters.verify = [&](const auto& path, NSString* identifier) {
+            if (path == f.legacy && [identifier isEqual:@LOOPZ_ID_LEGACY_ENGINE]) {
+                ++checks;
+                throw std::runtime_error("untrusted retained original");
+            }
+            verify(path, identifier);
+        };
+        rejects([&] {
+            f.run(true);
+        });
+        assert(checks == 1 && f.stops == 0 && f.activations == 0);
+    }
+    // R7: a transient failure after observing file commit retains proof and
+    // converges on the initiating account's next recovery request.
+    {
+        IdentityMaintenanceFixture f;
+        bool hit = false;
+        f.adapters.checkpoint = [&](const char* phase) {
+            if (!hit && std::string_view(phase) == "identity-machine-receipt-writing") {
+                hit = true;
+                assert([readPlist(f.support / "identity-migration/context.plist")[@"commitObserved"]
+                    isEqual:@YES]);
+                assert(!fs::exists(f.support / "identity-machine-receipt.plist"));
+                throw std::runtime_error("transient receipt publication fault");
+            }
+        };
+        rejects([&] {
+            f.run(true);
+        });
+        assert(hit && fs::exists(f.support / "identity-migration/context.plist"));
+        assert(get(f.installedDriver / "binary") == "new-driver");
+        assert([f.run(true)[@"identityMigrated"] isEqual:@YES]);
+        assert(!fs::exists(f.support / "identity-migration/context.plist"));
+        assert(fs::exists(f.support / "identity-machine-receipt.plist"));
+        assert(!fs::exists(f.support / "identity-rollback-reload.plist"));
+    }
+    std::puts("identity Opus review regressions passed");
+}
+
+void identitySecondReviewRegressions() {
+    if (!targetIdentityBuild)
+        return;
+    // R1: diagnostic copied from this Mac's read-only launchctl probe, with
+    // the UID substituted for the private fixture account.
+    for (bool missingDomain : {true, false}) {
+        IdentityMaintenanceFixture f;
+        f.addOtherAccount("signed-out", false);
+        const auto other =
+            "gui/" + std::to_string(getuid() + 1) + "/" LOOPZ_ID_LEGACY_SESSION_JOB_LABEL;
+        f.adapters.command = [&](const auto& args, bool) {
+            if (args[0] == "/bin/launchctl" && args[1] == "print" && args[2] == other)
+                return SessionCommandResult{
+                    112, missingDomain ? "Bad request.\nCould not find domain for user gui: " +
+                                             std::to_string(getuid() + 1) + "\n"
+                                       : "Bad request.\nUnrecognized bootstrap failure\n"};
+            return f.executeIdentity(args);
+        };
+        auto result = f.run(true);
+        if (missingDomain)
+            assert([result[@"identityMigrated"] isEqual:@YES]);
+        else {
+            assert([result[@"code"] isEqual:@"identity-account-scan-unavailable"]);
+            assert(f.stops == 0 && f.activations == 0);
+        }
+    }
+    // Corrupt/special inventory is not proof of inactivity. Check its GUI job
+    // before treating the account as dormant, even if no Engine PID was seen.
+    {
+        IdentityMaintenanceFixture f;
+        const auto job = f.addOtherAccount("unreadable-active", true);
+        put(job, "malformed legacy session definition");
+        auto result = f.run(true);
+        assert([result[@"code"] isEqual:@"other-account-active"]);
+        assert(f.stops == 0 && f.activations == 0);
+    }
+    // R2: unrelated live processes never reach strict Security validation.
+    for (const auto* diagnostic : {"errSecCSStaticCodeChanged", "invalid dynamic signature"}) {
+        IdentityMaintenanceFixture f;
+        f.adapters.identitySources.processes = [] {
+            return std::vector<pid_t>{123};
+        };
+        f.adapters.identitySources.processOwner = [](pid_t) -> std::optional<uid_t> {
+            return getuid() + 1;
+        };
+        f.adapters.identitySources.account =
+            [&](uid_t uid) -> std::optional<IdentityMaintenanceAccount> {
+            return IdentityMaintenanceAccount{uid, "unrelated", f.root / "Users/unrelated"};
+        };
+        int candidates = 0, signatures = 0;
+        f.adapters.identitySources.processCandidate = [&](pid_t) {
+            ++candidates;
+            return false;
+        };
+        f.adapters.identitySources.legacyProcess = [&](pid_t) -> bool {
+            ++signatures;
+            throw std::runtime_error(diagnostic);
+        };
+        assert([f.run(true)[@"identityMigrated"] isEqual:@YES]);
+        assert(candidates > 0 && signatures == 0);
+    }
+    // R3: proof renewal failure after ordinary commit does not pin a completed
+    // journal or claim verified migration. A later ordinary Repair remains usable.
+    {
+        IdentityMaintenanceFixture f;
+        assert([f.run(true)[@"identityMigrated"] isEqual:@YES]);
+        bool failProof = false;
+        f.adapters.checkpoint = [&](const char* phase) {
+            if (std::string_view(phase) == "target-repair-committed-before-receipt")
+                failProof = true;
+        };
+        auto verify = f.adapters.verify;
+        f.adapters.verify = [&](const auto& path, NSString* identifier) {
+            if (failProof && path == f.preferred) {
+                failProof = false;
+                throw std::runtime_error("transient proof validation failure");
+            }
+            verify(path, identifier);
+        };
+        auto result = f.run(true);
+        assert([result[@"ok"] isEqual:@YES]);
+        assert([result[@"identityMachineMigrated"] isEqual:@NO]);
+        assert(!fs::exists(f.support / "maintenance.plist") &&
+               !fs::exists(f.support / "maintenance-session.plist"));
+        f.adapters.checkpoint = {};
+        assert([f.run(true)[@"identityMachineMigrated"] isEqual:@YES]);
+    }
+    // Legacy debris outside a target-only plan must not make every committed
+    // recovery throw; retain false proof and finish without retaining a journal.
+    for (bool plistDebris : {false, true}) {
+        IdentityMaintenanceFixture f;
+        assert([f.run(true)[@"identityMigrated"] isEqual:@YES]);
+        if (plistDebris)
+            writePlist(f.oldDaemon, f.daemonDefinition(true));
+        else
+            put(f.support / "loopz-broker", "retained legacy broker");
+        auto verify = f.adapters.verify;
+        f.adapters.verify = [&, verify](const auto& path, NSString* identifier) {
+            if (path == f.installedDriver && [identifier isEqual:@LOOPZ_ID_LEGACY_DRIVER])
+                throw std::runtime_error("installed driver is target, not legacy");
+            verify(path, identifier);
+        };
+        for (int retry = 0; retry < 2; ++retry) {
+            auto result = f.run(true);
+            assert([result[@"ok"] isEqual:@YES]);
+            assert([result[@"identityMachineMigrated"] isEqual:@NO]);
+            assert(!fs::exists(f.support / "maintenance.plist") &&
+                   !fs::exists(f.support / "maintenance-session.plist"));
+        }
+    }
+    // Stale target definition and even a loaded known target job left by an
+    // old application reinstall are handled inside the identity stop/rollback plan.
+    for (bool rollback : {false, true}) {
+        IdentityMaintenanceFixture f;
+        NSDictionary* oldJob = readPlist(f.job);
+        assert([f.run(true)[@"identityMigrated"] isEqual:@YES]);
+        fs::create_directories(f.legacy / "Contents/MacOS");
+        put(f.legacy / "Contents/MacOS/LoopZ Engine", "old-engine");
+        chmod((f.legacy / "Contents/MacOS/LoopZ Engine").c_str(), 0755);
+        put(f.installedDriver / "binary", "old-driver");
+        writePlist(f.oldDaemon, f.daemonDefinition(true));
+        writePlist(f.job, oldJob);
+        [f.jobs removeObjectForKey:@((std::string("gui/") + std::to_string(getuid()) +
+                                      "/" LOOPZ_ID_TARGET_LAUNCHD_LABELS_USER_SESSION)
+                                         .c_str())];
+        f.addJob("system/" LOOPZ_ID_LEGACY_ROUTING_DAEMON_LABEL, f.oldDaemon,
+                 f.daemonDefinition(true));
+        f.addJob("gui/" + std::to_string(getuid()) + "/" LOOPZ_ID_LEGACY_SESSION_JOB_LABEL, f.job,
+                 oldJob);
+        f.legacyLogin = 1;
+        f.targetLogin = 0;
+        f.loaded = true;
+        if (rollback)
+            f.adapters.validateGraph = [] {
+                throw std::runtime_error("mixed-set validation fault");
+            };
+        auto result = f.run(true);
+        if (!rollback) {
+            assert([result[@"identityMigrated"] isEqual:@YES]);
+            assert(!fs::exists(f.oldDaemon) &&
+                   !f.jobs[@"system/" LOOPZ_ID_LEGACY_ROUTING_DAEMON_LABEL]);
+            assert([f.run(true)[@"ok"] isEqual:@YES]);
+        } else {
+            assert([result[@"activationRequired"] isEqual:@YES]);
+            assert(fs::exists(f.oldDaemon) &&
+                   f.jobs[@"system/" LOOPZ_ID_TARGET_LAUNCHD_LABELS_ROUTING_DAEMON]);
+        }
+    }
+    // R4: directory-bound inventories do not spawn a launchctl command for
+    // every UID. Only an on-disk legacy session job needs a GUI lookup.
+    for (bool homesExist : {false, true}) {
+        IdentityMaintenanceFixture f;
+        std::vector<IdentityMaintenanceAccount> users;
+        for (int index = 0; index < 100; ++index) {
+            const auto home = f.root / "directory-users" / std::to_string(index);
+            if (homesExist)
+                fs::create_directories(home);
+            users.push_back(
+                {getuid() + 1 + static_cast<uid_t>(index), "user" + std::to_string(index), home});
+        }
+        f.adapters.identitySources.accounts = [=] {
+            return users;
+        };
+        int lookups = 0;
+        f.adapters.command = [&](const auto& args, bool) {
+            if (args[0] == "/bin/launchctl" && args[1] == "print" && args[2].find("gui/") == 0 &&
+                args[2].find("gui/" + std::to_string(getuid()) + "/") != 0)
+                ++lookups;
+            return f.executeIdentity(args);
+        };
+        assert([f.run(true)[@"identityMigrated"] isEqual:@YES]);
+        assert(lookups == 0);
+    }
+    std::puts("identity second-review regressions passed");
+}
+
 NSDictionary* identityPythonFixture(std::string_view scenario) {
     if (!targetIdentityBuild)
         return @{@"targetBuild" : @NO, @"productionGate" : @(kMigrateIdentity)};
@@ -1768,10 +2426,7 @@ NSDictionary* identityPythonFixture(std::string_view scenario) {
         };
     }
     if (scenario == "other-account") {
-        const auto other =
-            f.root / "Users/other/Library/Application Support/LoopZ/Session/engine.plist";
-        fs::create_directories(other.parent_path());
-        writePlist(other, readPlist(f.job));
+        f.addOtherAccount();
     }
     if (scenario == "rollback")
         f.adapters.validateGraph = [] {
@@ -2510,6 +3165,9 @@ int main(int argc, const char* argv[]) {
             identityReviewRegressions();
             identityRereviewRegressions();
             identityThirdReviewRegressions();
+            identityMachineFirstRegressions();
+            identitySecondReviewRegressions();
+            identityOpusReviewRegressions();
             return 0;
         }
         if (argc == 3 && std::string_view(argv[1]) == "--identity-fixture") {
@@ -2558,6 +3216,9 @@ int main(int argc, const char* argv[]) {
         identityReviewRegressions();
         identityRereviewRegressions();
         identityThirdReviewRegressions();
+        identityMachineFirstRegressions();
+        identitySecondReviewRegressions();
+        identityOpusReviewRegressions();
         jobPublicationPinsTheUserDirectory();
         normalCommitAndIdempotency();
         interruptionRestoresOriginalAndMissingComponents();

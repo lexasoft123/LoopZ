@@ -83,7 +83,9 @@ void serveAudioMaintenance() {
                 xpc_get_type(version) == XPC_TYPE_UINT64 &&
                 xpc_dictionary_get_uint64(message, "version") == 1 && action &&
                 (std::string_view(action) == "install" || std::string_view(action) == "update" ||
-                 std::string_view(action) == "repair" || std::string_view(action) == "activate");
+                 std::string_view(action) == "repair" || std::string_view(action) == "activate" ||
+                 std::string_view(action) == "status" ||
+                 std::string_view(action) == "identity-status");
             if (!valid) {
                 respond(
                     @{@"ok" : @NO,
@@ -91,17 +93,15 @@ void serveAudioMaintenance() {
                     false);
                 return;
             }
-            if (busy->exchange(true)) {
-                respond(
-                    @{@"ok" : @NO,
-                      @"detail" : @"Audio maintenance is already running."},
-                    false);
+            if (NSDictionary* immediate = audioMaintenanceRequestAdmission(action, *busy)) {
+                respond(immediate, false);
                 return;
             }
             generation->fetch_add(1);
             // Authorized and accepted: only now start collecting this request's lines.
             AppLog::shared().beginCapture(400);
             const bool activate = std::string_view(action) == "activate";
+            const bool status = std::string_view(action) == "identity-status";
             AppLog::shared().info("helper", std::string("request accepted: action=") + action +
                                                 " editorUid=" + std::to_string(console.st_uid) +
                                                 " pid=" + std::to_string(getpid()));
@@ -113,15 +113,20 @@ void serveAudioMaintenance() {
                             activeConsole.st_uid != console.st_uid)
                             throw std::runtime_error(
                                 "The active user changed. Retry audio maintenance.");
-                        verifyAudioPayload("/Applications/LoopZ.app");
-                        AppLog::shared().info("helper", "app payload verified; starting file "
-                                                        "transaction");
-                        const auto result = maintainAudioComponents("/Applications/LoopZ.app",
-                                                                    activate, console.st_uid);
-                        AppLog::shared().log(
-                            [result[@"ok"] isEqual:@YES] ? LogLevel::Info : LogLevel::Error,
-                            "helper", "maintenance finished: " + describeMaintenanceResult(result));
-                        respond(result, true);
+                        if (status) {
+                            respond(audioMaintenanceIdentityStatus(), true);
+                        } else {
+                            verifyAudioPayload("/Applications/LoopZ.app");
+                            AppLog::shared().info("helper", "app payload verified; starting file "
+                                                            "transaction");
+                            const auto result = maintainAudioComponents("/Applications/LoopZ.app",
+                                                                        activate, console.st_uid);
+                            AppLog::shared().log(
+                                [result[@"ok"] isEqual:@YES] ? LogLevel::Info : LogLevel::Error,
+                                "helper",
+                                "maintenance finished: " + describeMaintenanceResult(result));
+                            respond(result, true);
+                        }
                     } catch (const std::exception& error) {
                         AppLog::shared().error("helper",
                                                std::string("maintenance failed: ") + error.what());

@@ -28,8 +28,10 @@ class AudioInstallTransaction {
     void rollback();
     void commit();
     // Only committed recovery may exempt caller-identified mutable user files.
-    // Rollback and the commit decision always verify every entry.
-    bool recover(const std::function<bool(size_t)>& verifyCommitted = {});
+    // Rollback and the commit decision always verify every entry. committedVerified
+    // runs after the committed hash checks and before the journal is removed.
+    bool recover(const std::function<bool(size_t)>& verifyCommitted = {},
+                 const std::function<void()>& committedVerified = {});
     const std::filesystem::path& workspace() const noexcept;
     const std::vector<std::filesystem::path>& preservedEdits() const noexcept;
 

@@ -252,3 +252,22 @@ retirement intent tied to a verified root migration receipt and a retry on later
 trusted results. A per-account data receipt alone is insufficient proof for
 retiring a machine helper. This phase does not claim helper retirement converges
 in those exact timeout/unregister-failure scenarios.
+
+## Machine receipt publication and probe contract (P4a review)
+
+File commit is durable before `commitObserved` is recorded. A crash or transient
+receipt-write failure in the following window retains the root context and file
+journal: there is no machine proof yet, and login suppression remains fail-closed.
+The initiating account must run Recover; its next request verifies the journal's
+prepared root hashes and exact target signatures, republishes the machine receipt,
+and clears the root context before retrying account finalization. Journal absence
+is accepted only with the durable observed digests; it is never commit proof by
+itself. Fixtures cover both interruption and a transient publication failure.
+After a verified machine receipt exists, another account can complete root cleanup
+without changing the initiating account's home.
+
+The existing helper `status` action is a cheap, immediate protocol acknowledgement
+and never acquires the work queue's busy flag or hashes installed components.
+Full `identityMachineMigrated`/`targetIdentityVerified` proof is available through
+the separate authenticated `identity-status` action and maintenance replies. The
+editor retirement integration belongs to WP6; no client behavior is changed here.

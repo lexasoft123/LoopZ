@@ -26,54 +26,260 @@ bool identityHasLegacyAccountData(const fs::path& home) {
     }
     return false;
 }
-bool otherAccountUsesLegacyIdentity(const fs::path& currentHome, NSMutableArray* warnings = nil) {
-    bool legacyAccount = false;
-    const auto warning = [&](const fs::path& path) {
-        if (warnings)
-            [warnings addObject:text(path)];
-    };
-    try {
-        if (!fs::exists(accounts)) {
-            warning(accounts);
-            return false;
-        }
-        for (const auto& account : fs::directory_iterator(accounts)) {
-            if (account.path() == currentHome)
-                continue;
-            try {
-                const auto type = fs::symlink_status(account.path()).type();
-                if (type == fs::file_type::regular) {
-                    if (account.path().filename() != ".localized")
-                        warning(account.path());
-                    continue;
-                }
-                if (type != fs::file_type::directory) {
-                    warning(account.path());
-                    continue;
-                }
-                const auto job =
-                    account.path() / "Library/Application Support/LoopZ/Session/engine.plist";
-                if (!fs::exists(fs::symlink_status(job))) {
-                    if (!identityAccountDataCommitted(account.path()) &&
-                        identityHasLegacyAccountData(account.path()))
-                        legacyAccount = true;
-                    continue;
-                }
-                NSDictionary* definition = plist(job);
-                if ([definition[@"Label"] isEqual:@LOOPZ_ID_LEGACY_SESSION_JOB_LABEL])
-                    legacyAccount = true;
-                else if (![definition[@"Label"]
-                             isEqual:@LOOPZ_ID_TARGET_LAUNCHD_LABELS_USER_SESSION] ||
-                         !accountJobUses(definition, preferred))
-                    warning(account.path());
-            } catch (...) {
-                warning(account.path());
+bool legacyIdentityProcess(pid_t pid) {
+    SecCodeRef code = nullptr;
+    SecRequirementRef requirement = nullptr;
+    NSString* expected = @"anchor apple generic and identifier \"" LOOPZ_ID_LEGACY_ENGINE
+                          "\" and certificate leaf[subject.OU] = \"" LOOPZ_ID_TEAM_ID
+                          "\" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists";
+    auto status = SecRequirementCreateWithString((__bridge CFStringRef)expected, kSecCSDefaultFlags,
+                                                 &requirement);
+    if (status == errSecSuccess)
+        status = SecCodeCopyGuestWithAttributes(
+            nullptr,
+            (__bridge CFDictionaryRef)
+                @{(__bridge NSString*)kSecGuestAttributePid : @(pid)},
+            kSecCSDefaultFlags, &code);
+    CFDictionaryRef information = nullptr;
+    if (status == errSecSuccess)
+        status = SecCodeCopySigningInformation(code, kSecCSDefaultFlags, &information);
+    const bool legacyIdentifier =
+        information &&
+        [((__bridge NSDictionary*)information)[(__bridge NSString*)kSecCodeInfoIdentifier]
+            isEqual:@LOOPZ_ID_LEGACY_ENGINE];
+    if (information)
+        CFRelease(information);
+    if (status == errSecSuccess && legacyIdentifier)
+        status = SecCodeCheckValidity(code, kSecCSStrictValidate, requirement);
+    else if (status == errSecSuccess)
+        status = errSecCSReqFailed;
+    if (code)
+        CFRelease(code);
+    if (requirement)
+        CFRelease(requirement);
+    if (status == errSecSuccess)
+        return true;
+    if (status == errSecCSReqFailed || status == errSecCSUnsigned)
+        return false;
+    struct proc_bsdinfo info{};
+    if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) != sizeof(info) &&
+        (errno == ESRCH || errno == ENOENT))
+        return false;
+    throw std::runtime_error("identity-account-scan-unavailable");
+}
+IdentityMaintenanceSources identityMaintenanceSources() {
+    if (fixture)
+        return fixture->identitySources;
+    IdentityMaintenanceSources sources;
+    sources.accounts = [] {
+        std::vector<IdentityMaintenanceAccount> result;
+        setpwent();
+        struct End {
+            ~End() {
+                endpwent();
+            }
+        } end;
+        while (true) {
+            errno = 0;
+            const auto* user = getpwent();
+            if (!user) {
+                require(!errno, "identity-account-scan-unavailable");
+                break;
+            }
+            if (user->pw_uid >= 501 && user->pw_uid != static_cast<uid_t>(-2)) {
+                require(user->pw_name && user->pw_dir && fs::path(user->pw_dir).is_absolute(),
+                        "identity-account-scan-unavailable");
+                result.push_back({user->pw_uid, user->pw_name, user->pw_dir});
             }
         }
+        return result;
+    };
+    sources.processes = [] {
+        const int bytes = proc_listpids(PROC_ALL_PIDS, 0, nullptr, 0);
+        require(bytes > 0, "identity-account-scan-unavailable");
+        std::vector<pid_t> pids(static_cast<size_t>(bytes) / sizeof(pid_t) + 256);
+        const int count = proc_listpids(PROC_ALL_PIDS, 0, pids.data(),
+                                        static_cast<int>(pids.size() * sizeof(pid_t)));
+        require(count > 0 && static_cast<size_t>(count) < pids.size() * sizeof(pid_t),
+                "identity-account-scan-unavailable");
+        pids.resize(static_cast<size_t>(count) / sizeof(pid_t));
+        return pids;
+    };
+    sources.processOwner = [](pid_t pid) -> std::optional<uid_t> {
+        struct proc_bsdinfo info{};
+        if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) == sizeof(info))
+            return info.pbi_uid;
+        if (errno == ESRCH || errno == ENOENT)
+            return std::nullopt;
+        throw std::runtime_error("identity-account-scan-unavailable");
+    };
+    sources.account = [](uid_t uid) -> std::optional<IdentityMaintenanceAccount> {
+        struct passwd storage{};
+        struct passwd* user = nullptr;
+        std::array<char, 16384> buffer{};
+        require(!getpwuid_r(uid, &storage, buffer.data(), buffer.size(), &user) && user &&
+                    user->pw_name && user->pw_dir && fs::path(user->pw_dir).is_absolute(),
+                "identity-account-scan-unavailable");
+        return IdentityMaintenanceAccount{uid, user->pw_name, user->pw_dir};
+    };
+    sources.processCandidate = [](pid_t pid) {
+        std::array<char, PROC_PIDPATHINFO_MAXSIZE> path{};
+        const bool hasPath = proc_pidpath(pid, path.data(), static_cast<uint32_t>(path.size())) > 0;
+        const int pathError = errno;
+        SecCodeRef code = nullptr;
+        CFDictionaryRef information = nullptr;
+        auto status = SecCodeCopyGuestWithAttributes(
+            nullptr,
+            (__bridge CFDictionaryRef)
+                @{(__bridge NSString*)kSecGuestAttributePid : @(pid)},
+            kSecCSDefaultFlags, &code);
+        if (status == errSecSuccess)
+            status = SecCodeCopySigningInformation(code, kSecCSDefaultFlags, &information);
+        id identifier =
+            information
+                ? ((__bridge NSDictionary*)information)[(__bridge NSString*)kSecCodeInfoIdentifier]
+                : nil;
+        const bool hasIdentifier =
+            status == errSecSuccess && [identifier isKindOfClass:NSString.class];
+        const bool legacyIdentifier = hasIdentifier && [identifier isEqual:@LOOPZ_ID_LEGACY_ENGINE];
+        if (information)
+            CFRelease(information);
+        if (code)
+            CFRelease(code);
+        // Reading identity metadata is not strict validation. Unrelated changed
+        // or invalid applications are ignored, and renamed legacy executables
+        // still match their identifier. An unreadable known Engine remains a
+        // candidate so its identity failure is handled conservatively below.
+        if (hasIdentifier)
+            return legacyIdentifier;
+        if (hasPath)
+            return fs::path(path.data()).filename() == "LoopZ Engine";
+        if (pathError == ESRCH || pathError == ENOENT)
+            return false;
+        throw std::runtime_error("identity-account-scan-unavailable");
+    };
+    sources.legacyProcess = [](pid_t pid) {
+        return legacyIdentityProcess(pid);
+    };
+    return sources;
+}
+// Live identities are enumerated by UID, independently of /Users folder names
+// and home locations. Filesystem anomalies are inventory warnings only because
+// they cannot hide a live UID; failures of OS identity reads defer admission.
+bool otherAccountLegacyActive(uid_t consoleUid, const fs::path& currentHome,
+                              NSMutableArray* warnings = nil, NSMutableArray* dormant = nil,
+                              NSMutableArray* active = nil) {
+    const auto sources = identityMaintenanceSources();
+    bool legacyActive = false;
+    try {
+        require(sources.accounts && sources.processes && sources.processOwner && sources.account &&
+                    sources.processCandidate && sources.legacyProcess,
+                "identity-account-scan-unavailable");
+        auto users = sources.accounts();
+        std::set<uid_t> runningUids;
+        for (const auto pid : sources.processes()) {
+            if (pid <= 0)
+                continue;
+            const auto owner = sources.processOwner(pid);
+            if (!owner || *owner < 501 || *owner == consoleUid || *owner == static_cast<uid_t>(-2))
+                continue;
+            auto known = std::find_if(users.begin(), users.end(), [&](const auto& user) {
+                return user.uid == *owner;
+            });
+            if (known == users.end()) {
+                const auto user = sources.account(*owner);
+                require(user && user->uid == *owner && user->home.is_absolute(),
+                        "identity-account-scan-unavailable");
+                users.push_back(*user);
+            }
+            if (sources.processCandidate(pid) && sources.legacyProcess(pid))
+                runningUids.insert(*owner);
+        }
+        std::set<uid_t> absentJobUids;
+        for (const auto& user : users) {
+            if (user.uid == consoleUid)
+                continue;
+            require(!user.name.empty() && user.home.is_absolute(),
+                    "identity-account-scan-unavailable");
+            bool running = runningUids.contains(user.uid);
+            const auto sessionJob =
+                user.home / "Library/Application Support/LoopZ/Session/engine.plist";
+            if (!running && fs::exists(user.home) && fs::exists(fs::symlink_status(sessionJob))) {
+                // A malformed definition still needs the liveness query; only a
+                // valid target definition can skip the legacy job lookup.
+                bool legacyJob = true; // An unreadable definition cannot hide a loaded legacy job.
+                try {
+                    legacyJob =
+                        [plist(sessionJob)[@"Label"] isEqual:@LOOPZ_ID_LEGACY_SESSION_JOB_LABEL];
+                } catch (...) {
+                    if (warnings)
+                        [warnings addObject:text(user.home)];
+                }
+                if (legacyJob && !absentJobUids.contains(user.uid)) {
+                    const auto loaded = command(
+                        {"/bin/launchctl", "print",
+                         "gui/" + std::to_string(user.uid) + "/" LOOPZ_ID_LEGACY_SESSION_JOB_LABEL},
+                        false);
+                    const bool absentService =
+                        (loaded.exitCode == 3 || loaded.exitCode == 113) &&
+                        loaded.output.find("Could not find service") != std::string::npos;
+                    const bool absentDomain =
+                        loaded.exitCode == 112 &&
+                        loaded.output.find("Could not find domain") != std::string::npos;
+                    require(loaded.exitCode == 0 || absentService || absentDomain,
+                            "identity-account-scan-unavailable");
+                    running = loaded.exitCode == 0;
+                    if (running)
+                        runningUids.insert(user.uid);
+                    else
+                        absentJobUids.insert(user.uid);
+                }
+            }
+            if (running) {
+                legacyActive = true;
+                if (active)
+                    [active addObject:@(user.name.c_str())];
+                continue;
+            }
+            try {
+                const auto job =
+                    user.home / "Library/Application Support/LoopZ/Session/engine.plist";
+                bool legacyFiles = false;
+                if (fs::exists(fs::symlink_status(job))) {
+                    NSDictionary* definition = plist(job);
+                    legacyFiles = [definition[@"Label"] isEqual:@LOOPZ_ID_LEGACY_SESSION_JOB_LABEL];
+                    if (!legacyFiles &&
+                        (![definition[@"Label"]
+                             isEqual:@LOOPZ_ID_TARGET_LAUNCHD_LABELS_USER_SESSION] ||
+                         !accountJobUses(definition, preferred)))
+                        throw std::runtime_error("Unknown account job");
+                }
+                legacyFiles = identityHasLegacyAccountData(user.home) || legacyFiles;
+                if (legacyFiles && dormant)
+                    [dormant addObject:@(user.name.c_str())];
+            } catch (...) {
+                if (warnings)
+                    [warnings addObject:text(user.home)];
+            }
+        }
+        // Preserve diagnostic coverage for odd on-disk entries, without using
+        // those entries as an authority for who is logged in.
+        if (warnings) {
+            try {
+                for (const auto& entry : fs::directory_iterator(accounts))
+                    if (entry.path() != currentHome && entry.path().filename() != ".localized" &&
+                        std::none_of(users.begin(), users.end(), [&](const auto& user) {
+                            return user.home == entry.path();
+                        }))
+                        [warnings addObject:text(entry.path())];
+            } catch (...) {
+                [warnings addObject:text(accounts)];
+            }
+        }
+        return legacyActive;
     } catch (...) {
-        warning(accounts);
+        throw std::runtime_error("identity-account-scan-unavailable");
     }
-    return legacyAccount;
 }
 void saveIdentityRecord(const fs::path& directory, NSDictionary* record) {
     NSData* data = [NSPropertyListSerialization dataWithPropertyList:record
@@ -263,6 +469,140 @@ void writeIdentityAccountReceipt(const fs::path& home) {
     writeIdentityStage(path, @{@"version" : @1, @"home" : text(home)});
     syncAudioTree(path);
 }
+// Fixed root-only targets: a receipt cannot supply paths to privileged readers.
+std::vector<fs::path> identityMachineTargets() {
+    return {support / "loopz-routing-broker",
+            support / "loopz-config",
+            support / "loopz-routing-install-check",
+            support / "routing-service.json",
+            daemon,
+            preferred,
+            driver,
+            daemon.parent_path() / LOOPZ_ID_LEGACY_ROUTING_PLIST,
+            daemon.parent_path() / LOOPZ_ID_LEGACY_BRIDGE_PLIST,
+            support / "loopz-broker"};
+}
+bool identityMachineRecordShapeValid(NSDictionary* record) {
+    NSArray* digests = record[@"digests"];
+    if (![record[@"version"] isEqual:@1] || ![record[@"time"] isKindOfClass:NSDate.class] ||
+        ![digests isKindOfClass:NSArray.class] || digests.count != identityMachineTargets().size())
+        return false;
+    for (NSUInteger i = 0; i < digests.count; ++i) {
+        NSString* hash = digests[i];
+        if (![hash isKindOfClass:NSString.class] ||
+            (i < 7 ? hash.length != 64 : hash.length != 0) ||
+            [hash
+                rangeOfCharacterFromSet:[[NSCharacterSet
+                                            characterSetWithCharactersInString:@"0123456789abcdef"]
+                                            invertedSet]]
+                    .location != NSNotFound)
+            return false;
+    }
+    return true;
+}
+bool identityMachineRecordValid(NSDictionary* record) {
+    const auto targets = identityMachineTargets();
+    NSArray* digests = record[@"digests"];
+    if (!identityMachineRecordShapeValid(record))
+        return false;
+    for (size_t i = 0; i < targets.size(); ++i) {
+        validateInstalledEntry(targets[i], false, 0);
+        if (![digests[i] isEqual:@(audioTreeDigest(targets[i]).c_str())])
+            return false;
+    }
+    for (const auto& [path, identifier] : std::array<std::pair<fs::path, NSString*>, 5>{
+             {{targets[0], @LOOPZ_ID_TARGET_BUNDLES_ROUTING_BROKER},
+              {targets[1], @LOOPZ_ID_TARGET_BUNDLES_CONFIG},
+              {targets[2], @LOOPZ_ID_TARGET_ROUTING_INSTALL_CHECK},
+              {preferred, @LOOPZ_ID_TARGET_BUNDLES_ENGINE},
+              {driver, @LOOPZ_ID_TARGET_BUNDLES_DRIVER_COMBINED}}})
+        verify(path, identifier, false, true);
+    return [plist(daemon) isEqual:identityDaemon(false)];
+}
+bool identityMachineMigrated() {
+    const auto receipt = support / "identity-machine-receipt.plist";
+    try {
+        if (!targetIdentityBuild || !fs::exists(receipt))
+            return false;
+        validateInstalledEntry(receipt, false, 0);
+        return identityMachineRecordValid(plist(receipt));
+    } catch (...) {
+        return false;
+    }
+}
+void writeIdentityMachineReceipt(const std::vector<AudioInstallEntry>& plan, NSArray* committed) {
+    require([committed isKindOfClass:NSArray.class] && committed.count == plan.size(),
+            "Invalid committed identity digests.");
+    NSMutableArray* digests = [NSMutableArray array];
+    for (const auto& path : identityMachineTargets()) {
+        const auto entry = std::find_if(plan.begin(), plan.end(), [&](const auto& item) {
+            return item.target == path;
+        });
+        require(entry != plan.end(), "Incomplete machine identity plan.");
+        [digests addObject:committed[static_cast<size_t>(entry - plan.begin())]];
+    }
+    NSDictionary* record = @{@"version" : @1, @"time" : NSDate.date, @"digests" : digests};
+    require(identityMachineRecordValid(record),
+            "The committed target identity could not be verified.");
+    const auto receipt = support / "identity-machine-receipt.plist";
+    writeIdentityStage(receipt, record);
+    syncAudioTree(receipt);
+}
+// Later ordinary target updates renew proof from their own committed journal.
+// Without this, a legitimate new target version would invalidate its predecessor's receipt.
+bool refreshIdentityMachineReceipt(const std::vector<AudioInstallEntry>& plan) {
+    try {
+        const auto receipt = support / "identity-machine-receipt.plist";
+        if (!targetIdentityBuild || !fs::exists(receipt))
+            return false;
+        validateInstalledEntry(receipt, false, 0);
+        require(identityMachineRecordShapeValid(plist(receipt)),
+                "Invalid machine identity receipt.");
+        NSDictionary* journal = plist(support / "maintenance.plist");
+        require([journal[@"phase"] isEqual:@"committed"], "The target repair has not committed.");
+        NSMutableArray* hashes = [journal[@"new"] mutableCopy];
+        require([hashes isKindOfClass:NSMutableArray.class] && hashes.count == plan.size(),
+                "Invalid committed target repair digests.");
+        auto complete = plan;
+        for (const auto& target : identityMachineTargets())
+            if (std::none_of(complete.begin(), complete.end(), [&](const auto& entry) {
+                    return entry.target == target;
+                })) {
+                complete.push_back({{}, target});
+                [hashes addObject:@""];
+            }
+        writeIdentityMachineReceipt(complete, hashes);
+        return true;
+    } catch (const AudioMaintenanceInterruption&) {
+        throw;
+    } catch (const std::exception& error) {
+        AppLog::shared().warn("helper",
+                              std::string("Target repair committed; machine proof not renewed: ") +
+                                  error.what());
+        return false;
+    }
+}
+fs::path identityAccountFinalization(const fs::path& home) {
+    return support / "identity-account-finalization" / (home.filename().string() + ".plist");
+}
+void recordIdentityAccountFinalization(Session& session, NSDictionary* targetJob, bool loaded) {
+    const auto path = identityAccountFinalization(session.home);
+    if (!fs::exists(path.parent_path())) {
+        require(fs::create_directory(path.parent_path()), "Account finalization unavailable.");
+        require(!chmod(path.parent_path().c_str(), 0700), "Unsafe account finalization directory.");
+    }
+    requireIdentityDirectory(path.parent_path());
+    NSMutableDictionary* pending = [@{
+        @"version" : @1,
+        @"uid" : @(session.uid),
+        @"home" : text(session.home),
+        @"loaded" : @(loaded)
+    } mutableCopy];
+    if (targetJob)
+        pending[@"job"] = targetJob;
+    writeIdentityStage(path, pending);
+    syncAudioTree(path);
+}
 NSDictionary* identityAccountCommand(Session& session, const fs::path& snapshot, NSString* action,
                                      bool defaultsOnly = false) {
     NSString* commandAction = defaultsOnly ? [action stringByAppendingString:@"-defaults"] : action;
@@ -279,11 +619,75 @@ NSDictionary* identityAccountCommand(Session& session, const fs::path& snapshot,
         return identityPending(@"btm-migration-preflight-required");
     return result;
 }
+NSDictionary* finishIdentityAccountCommit(Session& session, const fs::path& snapshot, gid_t group) {
+    NSMutableDictionary* result = [@{
+        @"ok" : @YES,
+        @"identityMigrated" : @YES,
+        @"identityMachineMigrated" : @YES,
+        @"targetIdentityVerified" : @YES
+    } mutableCopy];
+    const auto pending = identityAccountFinalization(session.home);
+    try {
+        validateInstalledEntry(pending, false, 0);
+        NSDictionary* record = plist(pending);
+        require([record[@"version"] isEqual:@1] && [record[@"uid"] isEqual:@(session.uid)] &&
+                    [record[@"home"] isEqual:text(session.home)],
+                "Account finalization mismatch.");
+        const auto targetLabel =
+            std::string("system/") + LOOPZ_ID_TARGET_LAUNCHD_LABELS_ROUTING_DAEMON;
+        if (!identityLoaded(targetLabel, daemon, identityDaemon(false)))
+            command({"/bin/launchctl", "bootstrap", "system", daemon.string()});
+        require(identityLoaded(targetLabel, daemon, identityDaemon(false)),
+                "The committed target broker did not load.");
+        NSDictionary* job = record[@"job"];
+        if (job) {
+            if (!fs::exists(session.job)) {
+                const int fd = identityAccountDirectory(session.job.parent_path(), session.uid);
+                const auto source = snapshot / "finalized-identity-job.plist";
+                try {
+                    writeIdentityStage(source, job);
+                    require(!chown(source.c_str(), session.uid, group),
+                            "The target session owner could not be restored.");
+                    syncAudioTree(source);
+                    require(
+                        !renameat(AT_FDCWD, source.c_str(), fd, session.job.filename().c_str()) &&
+                            !fsync(fd),
+                        "The target session definition could not be restored.");
+                } catch (...) {
+                    close(fd);
+                    throw;
+                }
+                close(fd);
+            }
+            require([plist(session.job) isEqual:job], "The committed session definition changed.");
+            const auto label = session.domain + "/" LOOPZ_ID_TARGET_LAUNCHD_LABELS_USER_SESSION;
+            if ([record[@"loaded"] isEqual:@YES]) {
+                if (!identityLoaded(label, session.job, job))
+                    session.userCommand(
+                        {"/bin/launchctl", "bootstrap", session.domain, session.job.string()});
+                require(identityLoaded(label, session.job, job),
+                        "The committed target session did not load.");
+            }
+        }
+        NSDictionary* account = identityAccountCommand(session, snapshot, @"commit");
+        if (![account[@"ok"] isEqual:@YES]) {
+            [result addEntriesFromDictionary:account];
+            return result;
+        }
+        writeIdentityAccountReceipt(session.home);
+        fs::remove(pending);
+    } catch (const AudioMaintenanceInterruption&) {
+        throw;
+    } catch (...) {
+        [result addEntriesFromDictionary:identityPending(@"account-finish-required")];
+    }
+    return result;
+}
 // An inactive account can prepare its own data while another account still
 // needs shared legacy audio. No Login Items, jobs, driver or broker are changed.
 // The fixed per-account journal publishes a receipt only after both graphs.
-NSDictionary* preparePassiveIdentityAccount(Session& session, const fs::path& snapshot,
-                                            gid_t group) {
+[[maybe_unused]] NSDictionary*
+preparePassiveIdentityAccount(Session& session, const fs::path& snapshot, gid_t group) {
     require(!session.expectedJob && !session.loaded, "The account still has a session job.");
     require(
         !identityLoaded(session.domain + "/" LOOPZ_ID_LEGACY_SESSION_JOB_LABEL, session.job, nil) &&
@@ -397,6 +801,41 @@ NSDictionary* preparePassiveIdentityAccount(Session& session, const fs::path& sn
     return @{@"ok" : @YES, @"accountDataMigrated" : @YES};
 }
 
+void identityTargetOnlyRepair(Session& session, const fs::path& snapshot,
+                              NSDictionary * __strong & deferral) {
+    // Per-account job/data publication belongs to account finish. Use an empty
+    // private account for root repair so a dormant legacy job is neither started
+    // nor rewritten, and no saved mix is read or changed by ordinary Repair.
+    session = Session(session.uid, snapshot / "identity-root-repair-account");
+    NSMutableDictionary* pending = [identityPending(@"account-finish-required", false) mutableCopy];
+    pending[@"identityTargetRepairOnly"] = @YES;
+    deferral = pending;
+}
+bool identityInstalledLegacySet(const fs::path& oldDaemon, const fs::path& bridgeDaemon) {
+    if ((!fs::exists(oldDaemon) && !fs::exists(bridgeDaemon)) ||
+        (fs::exists(daemon) && ![plist(daemon) isEqual:identityDaemon(false)]))
+        return false;
+    require(!fs::exists(oldDaemon) || legacyIdentityDaemon(plist(oldDaemon), false),
+            "The legacy routing job was modified.");
+    require(!fs::exists(bridgeDaemon) || legacyIdentityDaemon(plist(bridgeDaemon), true),
+            "The legacy bridge job was modified.");
+    try {
+        verify(driver, @LOOPZ_ID_LEGACY_DRIVER, false, true);
+        if (fs::exists(oldDaemon))
+            verify(support / "loopz-routing-broker", @LOOPZ_ID_LEGACY_ROUTING_BROKER, false, true);
+        if (fs::exists(bridgeDaemon))
+            verify(support / "loopz-broker", @LOOPZ_ID_LEGACY_BROKER, false, true);
+        const auto original =
+            fs::exists(legacy / "Contents/MacOS/LoopZ Engine") ? legacy : preferred;
+        if (fs::exists(original / "Contents/MacOS/LoopZ Engine"))
+            verify(original, @LOOPZ_ID_LEGACY_ENGINE, false, true);
+    } catch (const std::exception&) {
+        // Target repair also repairs damaged components. Failed legacy identity
+        // recognition is not evidence that historical proof is current.
+        return false;
+    }
+    return true;
+}
 NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
                                          const fs::path& payload, const fs::path& snapshot,
                                          bool allowActivation, gid_t userGroup,
@@ -412,6 +851,98 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
     const auto routes = session.home / "Library/Application Support/LoopZ/routes.json";
     const auto backup = session.home / "Library/Application Support/LoopZ/routes.json.backup";
     const auto reloadMarker = support / "identity-rollback-reload.plist";
+    const auto machineReceipt = support / "identity-machine-receipt.plist";
+    const bool legacyReinstall = !fs::exists(context) &&
+                                 (fs::exists(machineReceipt) || fs::exists(daemon)) &&
+                                 identityInstalledLegacySet(oldDaemon, bridgeDaemon);
+    if (fs::exists(machineReceipt) && legacyReinstall) {
+        validateInstalledEntry(machineReceipt, false, 0);
+        require(identityMachineRecordShapeValid(plist(machineReceipt)),
+                "Invalid machine identity receipt.");
+        // A verified legacy reinstall supersedes historical target proof. No
+        // user data/receipts are deleted; the normal migration journal runs anew.
+        fs::remove(machineReceipt);
+        const int fd = open(support.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        const bool durable = fd >= 0 && !fsync(fd);
+        if (fd >= 0)
+            close(fd);
+        require(durable, "The stale machine receipt could not be retired.");
+    }
+    if (fs::exists(support / "identity-machine-receipt.plist") &&
+        (!fs::exists(context) || !fs::exists(identityAccountFinalization(session.home)))) {
+        const auto ordinaryJournal = support / "maintenance.plist";
+        const auto ordinaryContext = support / "maintenance-session.plist";
+        if (fs::exists(ordinaryJournal) && fs::exists(ordinaryContext)) {
+            validateInstalledEntry(support / "identity-machine-receipt.plist", false, 0);
+            require(
+                identityMachineRecordShapeValid(plist(support / "identity-machine-receipt.plist")),
+                "Invalid machine identity receipt.");
+            validateInstalledEntry(ordinaryContext, false, 0);
+            if ([plist(ordinaryContext, 32 * 1024 * 1024)[@"transactionKind"]
+                    isEqual:@"audio-repair"]) {
+                if ([plist(ordinaryContext, 32 * 1024 * 1024)[@"identityTargetRepairOnly"]
+                        isEqual:@YES])
+                    identityTargetOnlyRepair(session, snapshot, deferral);
+                return nil; // Its fixed target-only journal verifies and renews the receipt.
+            }
+        }
+        const bool verifiedMachine = identityMachineMigrated();
+        if (!verifiedMachine) {
+            // The root receipt records a historical machine commit. A damaged
+            // target component must remain repairable; only live status proof
+            // stays false until the target-only repair has verified its commit.
+            validateInstalledEntry(support / "identity-machine-receipt.plist", false, 0);
+            require(
+                identityMachineRecordShapeValid(plist(support / "identity-machine-receipt.plist")),
+                "Invalid machine identity receipt.");
+            if (fs::exists(session.job) &&
+                [plist(session.job)[@"Label"] isEqual:@LOOPZ_ID_LEGACY_SESSION_JOB_LABEL])
+                identityTargetOnlyRepair(session, snapshot, deferral);
+            return nil;
+        }
+        require(verifiedMachine,
+                "The machine identity receipt no longer matches the installed components.");
+        // A verified machine commit releases every account even if the initiating
+        // account's defaults or Login Items cannot finish. Root touches only its journal.
+        if (fs::exists(context)) {
+            validateInstalledEntry(context, false, 0);
+            NSDictionary* committed = plist(context, 32 * 1024 * 1024);
+            require([committed[@"commitObserved"] isEqual:@YES],
+                    "Unverified identity context after machine commit.");
+            fs::remove(context);
+        }
+        const auto journal = directory / "maintenance.plist";
+        if (fs::exists(journal)) {
+            validateInstalledEntry(journal, false, 0);
+            NSDictionary* committed = plist(journal);
+            require([committed[@"phase"] isEqual:@"committed"],
+                    "Uncommitted identity journal after machine receipt.");
+            NSString* leaf = committed[@"workspace"];
+            require([leaf isKindOfClass:NSString.class] && [leaf hasPrefix:@".maintenance-"] &&
+                        [[NSUUID alloc] initWithUUIDString:[leaf substringFromIndex:13]],
+                    "Invalid committed identity workspace.");
+            requireIdentityDirectory(directory / leaf.UTF8String);
+            fs::remove(journal);
+            fs::remove_all(directory / leaf.UTF8String);
+        }
+        cleanIdentityOrphans(directory);
+        fs::remove(support / "activation-required.plist");
+        if (fs::exists(identityAccountFinalization(session.home)))
+            return finishIdentityAccountCommit(session, snapshot, userGroup);
+        // Dormant legacy jobs are inert. WP4b finishes this account, without
+        // validating its retired legacy Engine or entering shared migration again.
+        if ((fs::exists(session.job) &&
+             [plist(session.job)[@"Label"] isEqual:@LOOPZ_ID_LEGACY_SESSION_JOB_LABEL]) ||
+            (identityHasLegacyAccountData(session.home) &&
+             !identityAccountDataCommitted(session.home))) {
+            NSMutableDictionary* pending =
+                [identityPending(@"account-finish-required") mutableCopy];
+            pending[@"identityMachineMigrated"] = @YES;
+            pending[@"targetIdentityVerified"] = @YES;
+            return pending;
+        }
+        return nil;
+    }
     if (!fs::exists(context) && fs::exists(reloadMarker)) {
         validateInstalledEntry(reloadMarker, false, session.uid);
         NSDictionary* pending = plist(reloadMarker, 32 * 1024 * 1024);
@@ -490,15 +1021,8 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
         const bool legacyInstalled =
             fs::exists(oldDaemon) || fs::exists(bridgeDaemon) ||
             [session.expectedJob[@"Label"] isEqual:@LOOPZ_ID_LEGACY_SESSION_JOB_LABEL];
-        const bool passiveData = !session.expectedJob && !session.loaded &&
-                                 (!identityAccountDataCommitted(session.home) ||
-                                  fs::exists(support / "identity-account-data" /
-                                             session.home.filename() / "context.plist")) &&
-                                 (identityHasLegacyAccountData(session.home) ||
-                                  fs::exists(support / "identity-account-data" /
-                                             session.home.filename() / "context.plist"));
         // Ordinary target repair must not depend on another account's data.
-        if (!legacyInstalled && !passiveData)
+        if (!legacyInstalled)
             return nil;
         if (fs::exists(support / "maintenance.plist")) {
             NSDictionary* pending =
@@ -519,8 +1043,6 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
             }
             return nil; // Ordinary repair owns its own journal and fixed plan.
         }
-        if (!legacyInstalled && passiveData)
-            return preparePassiveIdentityAccount(session, snapshot, userGroup);
     }
     cleanIdentityOrphans(directory);
     if (fs::exists(context) && !fs::exists(directory / "maintenance.plist")) {
@@ -537,27 +1059,27 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
     if (!fs::exists(context)) {
         session.inspect();
         NSMutableArray* warnings = [NSMutableArray array];
-        const bool otherLegacy = otherAccountUsesLegacyIdentity(session.home, warnings);
-        if (warnings.count)
-            deferral = @{@"identityAccountScanWarnings" : warnings};
-        if (otherLegacy) {
-            if (!session.expectedJob && !session.loaded) {
-                NSDictionary* prepared =
-                    preparePassiveIdentityAccount(session, snapshot, userGroup);
-                if (![prepared[@"ok"] isEqual:@YES]) {
-                    deferral = prepared;
-                    return nil;
-                }
-                NSMutableDictionary* pending =
-                    [identityPending(@"other-account-pending") mutableCopy];
-                pending[@"accountDataMigrated"] = @YES;
-                if (warnings.count)
-                    pending[@"identityAccountScanWarnings"] = warnings;
-                deferral = pending;
-            } else
-                deferral = identityPending(@"other-account-pending");
-            return nil;
+        NSMutableArray* dormant = [NSMutableArray array];
+        NSMutableArray* active = [NSMutableArray array];
+        bool otherLegacy = false;
+        try {
+            otherLegacy =
+                otherAccountLegacyActive(session.uid, session.home, warnings, dormant, active);
+        } catch (...) {
+            return identityPending(@"identity-account-scan-unavailable");
         }
+        NSMutableDictionary* inventory = [NSMutableDictionary dictionary];
+        if (warnings.count)
+            inventory[@"identityAccountScanWarnings"] = warnings;
+        if (dormant.count)
+            inventory[@"otherAccountsLegacyDormant"] = dormant;
+        if (otherLegacy) {
+            [inventory addEntriesFromDictionary:identityPending(@"other-account-active")];
+            inventory[@"otherAccountsLegacyActive"] = active;
+            return inventory;
+        }
+        if (inventory.count)
+            deferral = inventory;
         if (!fs::exists(oldDaemon) && !fs::exists(bridgeDaemon) &&
             ![session.expectedJob[@"Label"] isEqual:@LOOPZ_ID_LEGACY_SESSION_JOB_LABEL])
             return nil;
@@ -617,9 +1139,8 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
         if (!fs::exists(oldDaemon) && !fs::exists(bridgeDaemon) &&
             ![session.expectedJob[@"Label"] isEqual:@LOOPZ_ID_LEGACY_SESSION_JOB_LABEL])
             return nil;
-        if (otherAccountUsesLegacyIdentity(session.home)) {
-            deferral = identityPending(@"other-account-pending");
-            return nil;
+        if (otherAccountLegacyActive(session.uid, session.home)) {
+            return identityPending(@"other-account-active");
         }
         oldJob = session.expectedJob;
         if (!session.expected && fs::exists(routes)) {
@@ -646,7 +1167,8 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
             @"hasRoutes" : @(fs::exists(routes)),
             @"hasBackup" : @(fs::exists(backup)),
             @"catalog" : catalogBytes,
-            @"phase" : @"snapshot"
+            @"phase" : @"snapshot",
+            @"legacyReinstall" : @(legacyReinstall)
         } mutableCopy];
         if (oldJob)
             record[@"job"] = oldJob;
@@ -663,16 +1185,21 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
     require(!oldBridge || legacyIdentityDaemon(oldBridge, true),
             "The legacy bridge job was modified.");
     if (!recovering) {
-        if (oldJob)
-            verify(fs::path([oldJob[@"ProgramArguments"][0] UTF8String])
-                       .parent_path()
-                       .parent_path()
-                       .parent_path(),
-                   @LOOPZ_ID_LEGACY_ENGINE);
+        if (oldJob) {
+            const auto original = fs::path([oldJob[@"ProgramArguments"][0] UTF8String])
+                                      .parent_path()
+                                      .parent_path()
+                                      .parent_path();
+            const auto executable = original / "Contents/MacOS/LoopZ Engine";
+            if (!fs::exists(original) || !fs::exists(executable))
+                record[@"forwardOnly"] = @YES;
+            else
+                verify(original, @LOOPZ_ID_LEGACY_ENGINE, false, true);
+        }
         if (fs::exists(driver))
             verify(driver, @LOOPZ_ID_LEGACY_DRIVER);
-        if (fs::exists(legacy))
-            verify(legacy, @LOOPZ_ID_LEGACY_ENGINE);
+        if (fs::exists(legacy / "Contents/MacOS/LoopZ Engine"))
+            verify(legacy, @LOOPZ_ID_LEGACY_ENGINE, false, true);
         if (oldBroker)
             verify(support / "loopz-routing-broker", @LOOPZ_ID_LEGACY_ROUTING_BROKER);
         if (fs::exists(support / "loopz-broker"))
@@ -741,6 +1268,7 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
             NSMutableDictionary* pending =
                 [identityPending(@"consent-reprompt-expected") mutableCopy];
             pending[@"preMigrationConsentRequired"] = @YES;
+            pending[@"forwardOnly"] = record[@"forwardOnly"] ?: @NO;
             NSMutableArray* required = [NSMutableArray array];
             if (microphone && ![permissions[@"microphone"] isEqual:@"authorized"])
                 [required addObject:@"microphone"];
@@ -757,6 +1285,7 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
             recordPendingActivation(session.uid);
             NSMutableDictionary* pending = [identityPending(@"activation-required") mutableCopy];
             pending[@"activationRequired"] = @YES;
+            pending[@"forwardOnly"] = record[@"forwardOnly"] ?: @NO;
             return pending;
         }
     }
@@ -795,10 +1324,18 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
         if ([record[@"bridgeLoaded"] isEqual:@YES] &&
             !identityLoaded(bridgeLabel, bridgeDaemon, oldBridge))
             command({"/bin/launchctl", "bootstrap", "system", bridgeDaemon.string()});
-        if (oldJob && [record[@"loaded"] isEqual:@YES]) {
+        if (oldJob && [record[@"loaded"] isEqual:@YES] && ![record[@"forwardOnly"] isEqual:@YES]) {
+            // A missing original Engine was already broken. Restore its files,
+            // but do not make rollback depend on starting an absent executable.
             session.selectJob(oldJob);
             session.savedRoutes = audioTreeDigest(routes);
             session.restore(false);
+        }
+        if ([record[@"targetBrokerLoaded"] isEqual:@YES]) {
+            require([plist(daemon) isEqual:identityDaemon(false)],
+                    "The stale target definition changed during rollback.");
+            if (!identityLoaded(targetLabel, daemon, identityDaemon(false)))
+                command({"/bin/launchctl", "bootstrap", "system", daemon.string()});
         }
         sameUser();
         if (([record[@"activationOccurred"] isEqual:@YES] ||
@@ -827,21 +1364,30 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
     bool committedFiles = false;
     const auto observeCommit = [&] {
         committedFiles = true;
+        // Commit proof comes from the journal's prepared hashes, never a new
+        // digest of whatever happens to be on disk during recovery.
+        const auto journal = directory / "maintenance.plist";
+        NSArray* digests =
+            fs::exists(journal) ? plist(journal)[@"new"] : record[@"committedDigests"];
+        require([digests isKindOfClass:NSArray.class] && digests.count == plan.size(),
+                "Invalid committed identity digests.");
         record[@"commitObserved"] = @YES;
-        NSMutableArray* digests = [NSMutableArray array];
-        for (const auto& entry : plan)
-            [digests addObject:@(audioTreeDigest(entry.target).c_str())];
         record[@"committedDigests"] = digests;
         step("identity-file-commit-observed");
-        writeIdentityAccountReceipt(session.home);
+        recordIdentityAccountFinalization(session, targetJob, [record[@"loaded"] isEqual:@YES]);
+        checkpoint("identity-machine-receipt-writing");
+        writeIdentityMachineReceipt(plan, digests);
+        checkpoint("identity-machine-receipt");
     };
     AudioInstallTransaction transaction(directory, plan, [&](const char* phase, size_t index) {
         if (std::string_view(phase) == "changing" && index == 6) {
             record[@"driverPromoted"] = @YES;
             saveIdentityRecord(directory, record); // Before driver rename; reboot can load it.
         }
-        if (std::string_view(phase) == "committed")
+        if (std::string_view(phase) == "committed") {
+            checkpoint("identity-file-committed-before-observed");
             observeCommit();
+        }
         checkpoint(("identity-file-" + std::string(phase) + "-" + std::to_string(index)).c_str());
     });
     const auto withPreservedEdits = [&](NSDictionary* result) -> NSDictionary* {
@@ -864,8 +1410,6 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
         if (committed) {
             // If the first receipt write failed, retain observed journal proof
             // before recover() cleans it. Journal absence is never commit proof.
-            if (![record[@"commitObserved"] isEqual:@YES])
-                observeCommit();
             if ([record[@"commitObserved"] isEqual:@YES]) {
                 NSArray* digests = record[@"committedDigests"];
                 require([digests isKindOfClass:NSArray.class] && digests.count == plan.size(),
@@ -875,8 +1419,10 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
                         require([digests[i] isEqual:@(audioTreeDigest(plan[i].target).c_str())],
                                 "The committed identity tree changed.");
             }
-            transaction.recover(immutableCommittedEntry);
-            writeIdentityAccountReceipt(session.home);
+            if (fs::exists(journal))
+                transaction.recover(immutableCommittedEntry, observeCommit);
+            else
+                observeCommit();
             require([plist(daemon) isEqual:identityDaemon(false)],
                     "The committed broker definition changed.");
             if (!identityLoaded(targetLabel, daemon, identityDaemon(false)))
@@ -908,16 +1454,19 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
                                        session.job, targetJob),
                         "The committed target session did not load.");
             }
-            NSDictionary* result = account(@"commit");
+            fs::remove(context);
+            checkpoint("identity-machine-committed");
+            NSDictionary* result = finishIdentityAccountCommit(session, snapshot, userGroup);
             if (![result[@"ok"] isEqual:@YES])
                 return result;
-            fs::remove(context);
             fs::remove(support / "activation-required.plist");
             return @{
                 @"ok" : @YES,
                 @"identityMigrated" : @YES,
                 @"targetIdentityVerified" : @YES,
                 @"consentRepromptExpected" : @YES,
+                @"identityMachineMigrated" : @YES,
+                @"forwardOnly" : record[@"forwardOnly"] ?: @NO,
                 @"recoveredInterruptedUpdate" : @YES
             };
         }
@@ -968,7 +1517,13 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
     }
     record[@"brokerLoaded"] = @(identityLoaded(oldLabel, oldDaemon, oldBroker));
     record[@"bridgeLoaded"] = @(identityLoaded(bridgeLabel, bridgeDaemon, oldBridge));
-    require(!identityLoaded(targetLabel, daemon, nil), "A target identity is already in use.");
+    if ([record[@"legacyReinstall"] isEqual:@YES] && fs::exists(daemon)) {
+        require([plist(daemon) isEqual:identityDaemon(false)],
+                "The stale target definition changed.");
+        record[@"targetBrokerLoaded"] =
+            @(identityLoaded(targetLabel, daemon, identityDaemon(false)));
+    } else
+        require(!identityLoaded(targetLabel, daemon, nil), "A target identity is already in use.");
     if ([oldJob[@"Label"] isEqual:@LOOPZ_ID_LEGACY_SESSION_JOB_LABEL])
         require(!identityLoaded(session.domain + "/" + LOOPZ_ID_TARGET_LAUNCHD_LABELS_USER_SESSION,
                                 session.job, nil),
@@ -984,7 +1539,9 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
             // it, with all legacy jobs/files still untouched.
             checkpoint("identity-account-pending");
             fs::remove(context);
-            deferral = approval;
+            NSMutableDictionary* pending = [approval mutableCopy];
+            pending[@"forwardOnly"] = record[@"forwardOnly"] ?: @NO;
+            deferral = pending;
             return nil;
         }
         step("identity-account-prepared");
@@ -1008,6 +1565,8 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
         stopBrokers();
         step("identity-brokers-stopped");
         sameUser();
+        require(!otherAccountLegacyActive(session.uid, session.home),
+                "Another account needs the legacy identity before activation.");
         transaction.promote();
         for (const auto& entry : plan) {
             if (entry.source.empty() || entry.targetDirectory < 0)
@@ -1074,7 +1633,7 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
         restoreAudioDefaults(identityMappedSettings(originalCatalog), catalog);
         require(coreAudio() == expectedCore, "Core Audio changed during identity verification.");
         sameUser();
-        require(!otherAccountUsesLegacyIdentity(session.home),
+        require(!otherAccountLegacyActive(session.uid, session.home),
                 "Another account needs the legacy identity.");
         require([account(@"prepare")[@"ok"] isEqual:@YES], "Target login approval is pending.");
         step("identity-verified");
@@ -1084,10 +1643,11 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
         transaction.commit();
         prepared = false;
         committedFiles = true;
-        NSDictionary* result = account(@"commit");
+        fs::remove(context);
+        checkpoint("identity-machine-committed");
+        NSDictionary* result = finishIdentityAccountCommit(session, snapshot, userGroup);
         if (![result[@"ok"] isEqual:@YES])
             return result;
-        fs::remove(context);
         fs::remove(support / "activation-required.plist");
         return @{
             @"ok" : @YES,
@@ -1095,6 +1655,8 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
             @"targetIdentityVerified" : @YES,
             @"identityMigrationState" : @"consent-reprompt-expected",
             @"consentRepromptExpected" : @YES,
+            @"identityMachineMigrated" : @YES,
+            @"forwardOnly" : record[@"forwardOnly"] ?: @NO,
             @"savedGraphPreserved" : @YES,
             @"audioDefaultsPreserved" : @YES
         };
@@ -1163,6 +1725,11 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
         } catch (const EngineConsentLost&) {
             return withPreservedEdits(identityPending(@"consent-reprompt-expected"));
         } catch (const std::runtime_error& failure) {
+            if (std::string_view(failure.what()) ==
+                "Another account needs the legacy identity before activation.")
+                return withPreservedEdits(identityPending(@"other-account-active"));
+            if (std::string_view(failure.what()) == "identity-account-scan-unavailable")
+                return withPreservedEdits(identityPending(@"identity-account-scan-unavailable"));
             if (std::string_view(failure.what()) == "identity-activation-required") {
                 NSMutableDictionary* result = [identityPending(@"activation-required") mutableCopy];
                 result[@"activationRequired"] = @YES;

@@ -88,10 +88,10 @@ class IdentityMigrationTests(unittest.TestCase):
     def test_pending_choices_keep_legacy(self):
         self.require_target()
         for scenario, code in (
-            ("approval", "repair-payload-unavailable"),
+            ("approval", "approval-required"),
             ("consent-denied", "activation-required"),
             ("consent-not-determined", "activation-required"),
-            ("other-account", "repair-payload-unavailable"),
+            ("other-account", "other-account-active"),
             ("interrupted", "identity-recovered"),
         ):
             with self.subTest(scenario=scenario):
