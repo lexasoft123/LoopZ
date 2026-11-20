@@ -1,5 +1,6 @@
 // Included inside audio_maintenance.mm's private namespace. This is a separate
-// journal/plan from Engine-location maintenance; neither resumes the other's plan.
+// journal/plan from Engine-location maintenance. An interrupted location update
+// is rolled back with its original fixed plan, never resumed with target bytes.
 fs::path identityAccountReceipt(const fs::path& home) {
     return support / "identity-account-receipts" / (home.filename().string() + ".plist");
 }
@@ -383,15 +384,10 @@ bool legacyIdentityDaemon(NSDictionary* value, bool bridge) {
     }
     return false;
 }
-bool identityLoaded(const std::string& label, const fs::path& path, NSDictionary* definition) {
-    const auto status = command({"/bin/launchctl", "print", label}, false);
-    if (status.exitCode) {
-        require((status.exitCode == 3 || status.exitCode == 113) &&
-                    status.output.find("Could not find service") != std::string::npos,
-                "An identity migration job could not be inspected.");
+bool identityLoadedDefinition(const SessionCommandResult& status, const fs::path& path,
+                              NSDictionary* definition, NSString* program = nil) {
+    if (!definition)
         return false;
-    }
-    require(definition != nil, "An unknown job occupies a LoopZ identity.");
     NSString* output = [[NSString alloc] initWithBytes:status.output.data()
                                                 length:status.output.size()
                                               encoding:NSUTF8StringEncoding];
@@ -400,16 +396,32 @@ bool identityLoaded(const std::string& label, const fs::path& path, NSDictionary
         [lines
             addObject:[line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]];
     NSArray* args = definition[@"ProgramArguments"];
-    require([args isKindOfClass:NSArray.class] && args.count &&
-                [lines containsObject:[@"path = " stringByAppendingString:text(path)]] &&
-                [lines containsObject:[@"program = " stringByAppendingString:args[0]]],
-            "A foreign job occupies a LoopZ identity.");
+    if (![args isKindOfClass:NSArray.class] || !args.count ||
+        ![lines containsObject:[@"path = " stringByAppendingString:text(path)]] ||
+        ![lines containsObject:[@"program = " stringByAppendingString:program ?: args[0]]])
+        return false;
     const auto first = [lines indexOfObject:@"arguments = {"];
-    require(first != NSNotFound && first + args.count + 1 < lines.count,
-            "The loaded identity job has invalid arguments.");
+    if (first == NSNotFound || first + args.count + 1 >= lines.count)
+        return false;
     for (NSUInteger i = 0; i < args.count; ++i)
-        require([lines[first + i + 1] isEqual:args[i]], "The loaded identity job changed.");
-    require([lines[first + args.count + 1] isEqual:@"}"], "Unexpected identity job arguments.");
+        if (![lines[first + i + 1] isEqual:args[i]])
+            return false;
+    return [lines[first + args.count + 1] isEqual:@"}"];
+}
+bool identityJobPresent(const SessionCommandResult& status) {
+    if (!status.exitCode)
+        return true;
+    require((status.exitCode == 3 || status.exitCode == 113) &&
+                status.output.find("Could not find service") != std::string::npos,
+            "An identity migration job could not be inspected.");
+    return false;
+}
+bool identityLoaded(const std::string& label, const fs::path& path, NSDictionary* definition) {
+    const auto status = command({"/bin/launchctl", "print", label}, false);
+    if (!identityJobPresent(status))
+        return false;
+    require(identityLoadedDefinition(status, path, definition),
+            "A foreign job occupies a LoopZ identity.");
     return true;
 }
 void stopIdentityJob(const std::string& label, const fs::path& path, NSDictionary* definition) {
@@ -429,6 +441,236 @@ void writeIdentityStage(const fs::path& path, id value, bool json = false) {
                                                            error:nil];
     require(data && [data writeToFile:text(path) atomically:YES] && !chmod(path.c_str(), 0600),
             "Identity migration settings could not be staged.");
+}
+void saveIdentityMarker(const fs::path& path, NSDictionary* value) {
+    writeIdentityStage(path, value);
+    syncAudioTree(path);
+    const int fd =
+        open(path.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    const bool durable = fd >= 0 && !fsync(fd);
+    if (fd >= 0)
+        close(fd);
+    require(durable, "Identity recovery marker could not be saved.");
+}
+void removeIdentityMarker(const fs::path& path) {
+    fs::remove(path);
+    const int fd =
+        open(path.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    const bool durable = fd >= 0 && !fsync(fd);
+    if (fd >= 0)
+        close(fd);
+    require(durable, "Identity recovery marker could not be cleared.");
+}
+NSDate* identityRecoveryNow() {
+    return fixture && fixture->identityNow ? fixture->identityNow() : NSDate.date;
+}
+NSDictionary* identityDefaultSelections(NSDictionary* catalog) {
+    NSMutableDictionary* selections = [NSMutableDictionary dictionary];
+    for (NSString* key in @[ @"defaultInput", @"defaultOutput", @"defaultSystemOutput" ]) {
+        // The native catalog uses an empty string when no default device exists.
+        require([catalog[key] isKindOfClass:NSString.class], "Invalid audio default snapshot.");
+        selections[key] = catalog[key];
+    }
+    return selections;
+}
+bool identityMachineRecordShapeValid(NSDictionary* record);
+std::string identityRecoveryArtifactName(const std::string& prefix,
+                                         const std::string& suffix = {}) {
+    return prefix +
+           std::to_string(static_cast<long long>(identityRecoveryNow().timeIntervalSince1970)) +
+           "-" + std::string(NSUUID.UUID.UUIDString.UTF8String) + suffix;
+}
+NSMutableDictionary* readIdentityDefaultsMarker() {
+    const auto marker = support / "identity-default-restoration.plist";
+    if (!fs::exists(fs::symlink_status(marker)))
+        return nil;
+    try {
+        validateInstalledEntry(marker, false, 0);
+        NSMutableDictionary* pending = [plist(marker, 32 * 1024 * 1024) mutableCopy];
+        require(
+            [pending[@"version"] isEqual:@2] && [pending[@"catalog"] isKindOfClass:NSData.class] &&
+                [pending[@"fallback"] isKindOfClass:NSDictionary.class] &&
+                [pending[@"created"] isKindOfClass:NSDate.class] &&
+                [pending[@"attempts"] isKindOfClass:NSNumber.class] &&
+                [pending[@"attempts"] doubleValue] >= 0 &&
+                [pending[@"attempts"] doubleValue] <= 1000000 &&
+                (!pending[@"committedAt"] || [pending[@"committedAt"] isKindOfClass:NSDate.class]),
+            "Invalid pending audio defaults.");
+        NSData* bytes = pending[@"catalog"];
+        identityDefaultSelections(
+            dictionary(std::string(static_cast<const char*>(bytes.bytes), bytes.length)));
+        identityDefaultSelections(pending[@"fallback"]);
+        return pending;
+    } catch (const AudioMaintenanceInterruption&) {
+        throw;
+    } catch (const std::exception&) {
+        const auto quarantine =
+            support /
+            identityRecoveryArtifactName("identity-default-restoration.quarantined-", ".plist");
+        try {
+            fs::rename(marker, quarantine); // Rename the entry itself; never follow untrusted data.
+            const int fd = open(support.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            const bool durable = fd >= 0 && !fsync(fd);
+            if (fd >= 0)
+                close(fd);
+            require(durable, "The invalid default-restoration marker could not be quarantined.");
+        } catch (const std::exception&) {
+            // Storage may also prevent quarantine. Keep the original entry and
+            // report it, without turning corrupt optional recovery data into a gate.
+        }
+        identityDefaultsQuarantined = true;
+        return nil;
+    }
+}
+void cancelIdentityDefaults(const fs::path& marker) {
+    const auto reload = support / "identity-rollback-reload.plist";
+    if (fs::exists(reload)) {
+        validateInstalledEntry(reload, false, 0);
+        NSMutableDictionary* pending = [plist(reload, 32 * 1024 * 1024) mutableCopy];
+        pending[@"defaultsCancelled"] = @YES;
+        saveIdentityMarker(reload, pending);
+    }
+    removeIdentityMarker(marker);
+}
+// Ordinary retries get one immediate attempt. The explicitly chosen reload has
+// its own bounded device-discovery window and a durable post-reload fallback.
+bool restoreIdentityDefaults(NSDictionary* before, AudioCatalog& catalog, bool physicalOnly,
+                             bool create = true, NSDictionary* afterActivation = nil) {
+    const auto marker = support / "identity-default-restoration.plist";
+    NSMutableDictionary* pending = readIdentityDefaultsMarker();
+    if ([afterActivation[@"defaultsCancelled"] isEqual:@YES])
+        return false;
+    if (!pending) {
+        if (!create || fs::exists(fs::symlink_status(marker)))
+            return false;
+        NSData* bytes = [NSJSONSerialization dataWithJSONObject:before options:0 error:nil];
+        require(bytes != nil, "Invalid pending audio defaults.");
+        pending = [@{
+            @"version" : @2,
+            @"catalog" : bytes,
+            @"fallback" : identityDefaultSelections(catalog.read()),
+            @"created" : afterActivation[@"created"] ?: identityRecoveryNow(),
+            @"attempts" : @0
+        } mutableCopy];
+        saveIdentityMarker(marker, pending);
+    }
+    if (afterActivation) {
+        pending[@"fallback"] = identityDefaultSelections(afterActivation[@"fallback"]);
+        saveIdentityMarker(marker, pending);
+    }
+    NSData* bytes = pending[@"catalog"];
+    before = dictionary(std::string(static_cast<const char*>(bytes.bytes), bytes.length));
+    // The first commit starts the seven-day grace period; later ordinary
+    // receipt renewal cannot extend it indefinitely.
+    if (!pending[@"committedAt"] && fs::exists(support / "identity-machine-receipt.plist")) {
+        try {
+            const auto receipt = support / "identity-machine-receipt.plist";
+            validateInstalledEntry(receipt, false, 0);
+            NSDictionary* proof = plist(receipt);
+            if (identityMachineRecordShapeValid(proof)) {
+                pending[@"committedAt"] = proof[@"time"];
+                saveIdentityMarker(marker, pending);
+            }
+        } catch (const std::exception&) {
+        } // Receipt validation belongs to machine maintenance.
+    }
+    constexpr NSTimeInterval defaultsRetention = 7 * 24 * 60 * 60;
+    if ([identityRecoveryNow() timeIntervalSinceDate:pending[@"created"]] >= defaultsRetention ||
+        (pending[@"committedAt"] &&
+         [identityRecoveryNow() timeIntervalSinceDate:pending[@"committedAt"]] >=
+             defaultsRetention)) {
+        cancelIdentityDefaults(marker);
+        return false;
+    }
+    NSDictionary* current = identityDefaultSelections(catalog.read());
+    for (NSString* key in current)
+        if (![current[key] isEqual:before[key]] &&
+            ![current[key] isEqual:pending[@"fallback"][key]]) {
+            cancelIdentityDefaults(marker); // Preserve cancellation across a later reload/crash.
+            return false;
+        }
+    checkpoint("identity-defaults-pending");
+    if (!afterActivation && identityDefaultsAttempted)
+        return false;
+    if (!afterActivation)
+        identityDefaultsAttempted = true;
+    pending[@"attempts"] = @([pending[@"attempts"] unsignedLongLongValue] + 1);
+    pending[@"lastAttempt"] = identityRecoveryNow();
+    saveIdentityMarker(marker, pending);
+    try {
+        const auto budget = afterActivation ? 15s : 0s;
+        restoreAudioDefaults(before, catalog, physicalOnly, budget);
+        if (!physicalOnly)
+            removeIdentityMarker(marker);
+        return true;
+    } catch (const AudioMaintenanceInterruption&) {
+        throw;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+void retryIdentityDefaults(const fs::path& payload) {
+    const auto reload = support / "identity-rollback-reload.plist";
+    if (fs::exists(reload) && [plist(reload, 32 * 1024 * 1024)[@"audioReloaded"] isEqual:@YES])
+        return; // The saved post-reload fallback must be applied before evaluating a later choice.
+    AudioCatalog catalog(payload);
+    restoreIdentityDefaults(nil, catalog, fs::exists(support / "identity-rollback-reload.plist"),
+                            false);
+}
+fs::path identityLocationBrokerRescue();
+void pruneIdentityRecoveryArtifacts() {
+    if (fs::exists(support / "maintenance.plist") ||
+        fs::exists(support / "maintenance-session.plist") ||
+        fs::exists(support / "identity-migration/context.plist") ||
+        fs::exists(identityLocationBrokerRescue() / "manifest.plist"))
+        return;
+    try {
+        NSDate* commit = nil;
+        const auto receipt = support / "identity-machine-receipt.plist";
+        if (fs::exists(receipt)) {
+            validateInstalledEntry(receipt, false, 0);
+            NSDictionary* proof = plist(receipt);
+            if (identityMachineRecordShapeValid(proof))
+                commit = proof[@"time"];
+        }
+        for (NSString* prefix :
+             @[ @".preserved-legacy-", @"identity-default-restoration.quarantined-" ]) {
+            std::vector<std::pair<fs::path, NSTimeInterval>> files;
+            for (const auto& entry : fs::directory_iterator(support)) {
+                NSString* leaf = text(entry.path().filename());
+                if (![leaf hasPrefix:prefix])
+                    continue;
+                struct stat info{};
+                if (lstat(entry.path().c_str(), &info) || info.st_uid != installOwner() ||
+                    (!S_ISREG(info.st_mode) && !S_ISLNK(info.st_mode)))
+                    continue;
+                NSTimeInterval timestamp = info.st_mtimespec.tv_sec;
+                NSString* first = [[[leaf substringFromIndex:prefix.length]
+                    componentsSeparatedByString:@"-"] firstObject];
+                if (first.length && first.length <= 12 &&
+                    [first
+                        rangeOfCharacterFromSet:NSCharacterSet.decimalDigitCharacterSet.invertedSet]
+                            .location == NSNotFound)
+                    timestamp = first.longLongValue;
+                files.push_back({entry.path(), timestamp});
+            }
+            std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) {
+                return a.second > b.second;
+            });
+            for (size_t index = 0; index < files.size(); ++index) {
+                const auto age = identityRecoveryNow().timeIntervalSince1970 - files[index].second;
+                const bool expired =
+                    commit &&
+                    [identityRecoveryNow() timeIntervalSinceDate:commit] >= 7 * 24 * 60 * 60 &&
+                    age >= 7 * 24 * 60 * 60;
+                if (index >= 5 || expired) {
+                    std::error_code error;
+                    fs::remove(files[index].first, error); // Unlink symlinks; never traverse them.
+                }
+            }
+        }
+    } catch (const std::exception&) {
+    } // Diagnostic cleanup cannot gate audio maintenance.
 }
 int identityAccountDirectory(const fs::path& path, uid_t uid) {
     int fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -519,12 +761,12 @@ bool identityMachineRecordShapeValid(NSDictionary* record) {
     }
     return true;
 }
-bool identityMachineRecordValid(NSDictionary* record) {
+bool identityMachineRecordValid(NSDictionary* record, bool requireLegacyAbsent = true) {
     const auto targets = identityMachineTargets();
     NSArray* digests = record[@"digests"];
     if (!identityMachineRecordShapeValid(record))
         return false;
-    for (size_t i = 0; i < targets.size(); ++i) {
+    for (size_t i = 0; i < (requireLegacyAbsent ? targets.size() : 7); ++i) {
         validateInstalledEntry(targets[i], false, 0);
         if (![digests[i] isEqual:@(audioTreeDigest(targets[i]).c_str())])
             return false;
@@ -538,15 +780,142 @@ bool identityMachineRecordValid(NSDictionary* record) {
         verify(path, identifier, false, true);
     return [plist(daemon) isEqual:identityDaemon(false)];
 }
+bool identityMachineCoreVerified() {
+    try {
+        const auto receipt = support / "identity-machine-receipt.plist";
+        validateInstalledEntry(receipt, false, 0);
+        return identityMachineRecordValid(plist(receipt), false);
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+bool identityLegacyBrokersAbsent() {
+    // A missing plist does not prove launchd has unloaded its cached job.
+    for (const auto* label : {LOOPZ_ID_LEGACY_ROUTING_DAEMON_LABEL, LOOPZ_ID_LEGACY_BRIDGE})
+        if (identityJobPresent(
+                command({"/bin/launchctl", "print", std::string("system/") + label}, false)))
+            return false;
+    return true;
+}
 bool identityMachineMigrated() {
     const auto receipt = support / "identity-machine-receipt.plist";
     try {
         if (!targetIdentityBuild || !fs::exists(receipt))
             return false;
         validateInstalledEntry(receipt, false, 0);
-        return identityMachineRecordValid(plist(receipt));
+        return identityMachineRecordValid(plist(receipt)) && identityLegacyBrokersAbsent();
     } catch (...) {
         return false;
+    }
+}
+void retireIdentitySetupJob() {
+    require(identityMachineMigrated(),
+            "The machine commit must be verified before helper cleanup.");
+    const auto label = std::string("system/") + LOOPZ_ID_LEGACY_SETUP;
+    const auto status = command({"/bin/launchctl", "print", label}, false);
+    if (!identityJobPresent(status))
+        return;
+    const fs::path app =
+        fixture ? fixture->root / "Applications/LoopZ.app" : fs::path("/Applications/LoopZ.app");
+    const auto definition = @{@"ProgramArguments" : @[ @"LoopZSetup", @"--service" ]};
+    const auto path = app / "Contents/Library/LaunchDaemons/" LOOPZ_ID_LEGACY_SETUP_PLIST;
+    const auto executable = app / "Contents/Library/Helpers/LoopZSetup";
+    require(identityLoadedDefinition(status, path, definition, text(executable)),
+            "The loaded legacy setup job changed.");
+    command({"/bin/launchctl", "bootout", label});
+    require(!identityJobPresent(command({"/bin/launchctl", "print", label}, false)),
+            "The legacy setup job did not stop.");
+    checkpoint("identity-legacy-setup-stopped");
+}
+void cleanIdentityMachineRemnants() {
+    const auto receipt = support / "identity-machine-receipt.plist";
+    validateInstalledEntry(receipt, false, 0);
+    NSDictionary* proof = plist(receipt);
+    require(identityMachineRecordShapeValid(proof), "Invalid machine identity receipt.");
+    const auto targets = identityMachineTargets();
+    NSArray* digests = proof[@"digests"];
+    // An ordinary target update may have changed the historical digests. Exact
+    // target signatures still prove its generation; otherwise leave repair to
+    // the ordinary plan. Legacy reinstallation admission runs before this path.
+    bool matching = true;
+    for (size_t i = 0; i < 7; ++i)
+        if (![digests[i] isEqual:@(audioTreeDigest(targets[i]).c_str())])
+            matching = false;
+    if (!matching) {
+        try {
+            for (const auto& [path, identifier] : std::array<std::pair<fs::path, NSString*>, 5>{
+                     {{targets[0], @LOOPZ_ID_TARGET_BUNDLES_ROUTING_BROKER},
+                      {targets[1], @LOOPZ_ID_TARGET_BUNDLES_CONFIG},
+                      {targets[2], @LOOPZ_ID_TARGET_ROUTING_INSTALL_CHECK},
+                      {preferred, @LOOPZ_ID_TARGET_BUNDLES_ENGINE},
+                      {driver, @LOOPZ_ID_TARGET_BUNDLES_DRIVER_COMBINED}}})
+                verify(path, identifier, false, true);
+            require([plist(daemon) isEqual:identityDaemon(false)],
+                    "The target broker definition needs repair.");
+        } catch (const std::exception&) {
+            return;
+        }
+    }
+    const auto directory = support / "identity-machine-cleanup";
+    if (!fs::exists(directory)) {
+        require(fs::create_directory(directory) && !chmod(directory.c_str(), 0700),
+                "Machine cleanup recovery directory is unavailable.");
+    }
+    requireIdentityDirectory(directory);
+    cleanIdentityOrphans(directory);
+    const std::vector<AudioInstallEntry> plan{{{}, targets[7]}, {{}, targets[8]}, {{}, targets[9]}};
+    AudioInstallTransaction transaction(directory, plan, [&](const char* phase, size_t index) {
+        checkpoint(
+            ("identity-cleanup-" + std::string(phase) + "-" + std::to_string(index)).c_str());
+    });
+    transaction.recover();
+    for (const auto& entry : plan)
+        validateInstalledEntry(entry.target, false, 0);
+    if (fs::exists(targets[9]))
+        verify(targets[9], @LOOPZ_ID_LEGACY_BROKER, false, true);
+    for (const auto& [path, bridge] :
+         std::array<std::pair<fs::path, bool>, 2>{{{targets[7], false}, {targets[8], true}}}) {
+        NSDictionary* definition = fs::exists(path) ? plist(path) : nil;
+        require(!definition || legacyIdentityDaemon(definition, bridge),
+                "An unrecognized legacy job needs manual removal.");
+        const auto label = std::string("system/") +
+                           (bridge ? LOOPZ_ID_LEGACY_BRIDGE : LOOPZ_ID_LEGACY_ROUTING_DAEMON_LABEL);
+        identityLoaded(label, path, definition); // Preflight every row before stopping any job.
+    }
+    for (const auto& [path, bridge] :
+         std::array<std::pair<fs::path, bool>, 2>{{{targets[7], false}, {targets[8], true}}}) {
+        const auto label = std::string("system/") +
+                           (bridge ? LOOPZ_ID_LEGACY_BRIDGE : LOOPZ_ID_LEGACY_ROUTING_DAEMON_LABEL);
+        stopIdentityJob(label, path, fs::exists(path) ? plist(path) : nil);
+    }
+    if (std::none_of(plan.begin(), plan.end(), [](const auto& entry) {
+            return fs::exists(entry.target);
+        })) {
+        cleanIdentityOrphans(directory);
+        if (fs::is_empty(directory))
+            fs::remove(directory);
+        return;
+    }
+    transaction.prepare();
+    try {
+        transaction.retire();
+        transaction.commit();
+    } catch (const AudioMaintenanceInterruption&) {
+        throw;
+    } catch (...) {
+        transaction.rollback();
+        throw;
+    }
+    if (fs::is_empty(directory))
+        fs::remove(directory);
+}
+void tryCleanIdentityMachineRemnants() {
+    try {
+        cleanIdentityMachineRemnants();
+    } catch (const AudioMaintenanceInterruption&) {
+        throw;
+    } catch (const std::exception&) {
+        identityMachineCleanupPending = true;
     }
 }
 void writeIdentityMachineReceipt(const std::vector<AudioInstallEntry>& plan, NSArray* committed) {
@@ -590,6 +959,9 @@ bool refreshIdentityMachineReceipt(const std::vector<AudioInstallEntry>& plan) {
                 complete.push_back({{}, target});
                 [hashes addObject:@""];
             }
+        // Repair may have made damaged target code verifiable. Retire its
+        // historical legacy debris now, before renewing absence proof.
+        tryCleanIdentityMachineRemnants();
         writeIdentityMachineReceipt(complete, hashes);
         return true;
     } catch (const AudioMaintenanceInterruption&) {
@@ -835,7 +1207,8 @@ void publishIdentityAccountOwner(const AudioInstallEntry& entry, uid_t uid, gid_
 // component changes. Editor-owned BTM steps consume the recorded login choice.
 NSDictionary* preparePassiveIdentityAccount(Session& session, const fs::path& snapshot,
                                             gid_t group) {
-    require(identityMachineMigrated(),
+    require(identityMachineMigrated() ||
+                (identityMachineCleanupPending && identityMachineCoreVerified()),
             "Account finish requires a verified machine identity receipt.");
     const auto base = support / "identity-account-data";
     const auto directory = base / session.home.filename();
@@ -1118,12 +1491,16 @@ bool identityInstalledLegacySet(const fs::path& oldDaemon, const fs::path& bridg
     if ((!fs::exists(oldDaemon) && !fs::exists(bridgeDaemon)) ||
         (fs::exists(daemon) && ![plist(daemon) isEqual:identityDaemon(false)]))
         return false;
+    try {
+        verify(driver, @LOOPZ_ID_LEGACY_DRIVER, false, true);
+    } catch (const std::exception&) {
+        return false;
+    }
     require(!fs::exists(oldDaemon) || legacyIdentityDaemon(plist(oldDaemon), false),
             "The legacy routing job was modified.");
     require(!fs::exists(bridgeDaemon) || legacyIdentityDaemon(plist(bridgeDaemon), true),
             "The legacy bridge job was modified.");
     try {
-        verify(driver, @LOOPZ_ID_LEGACY_DRIVER, false, true);
         if (fs::exists(oldDaemon))
             verify(support / "loopz-routing-broker", @LOOPZ_ID_LEGACY_ROUTING_BROKER, false, true);
         if (fs::exists(bridgeDaemon))
@@ -1138,6 +1515,368 @@ bool identityInstalledLegacySet(const fs::path& oldDaemon, const fs::path& bridg
         return false;
     }
     return true;
+}
+// Recovery supplies destinations from this fixed historical plan. The current
+// sources contain target bytes; only preserved journal backups restore legacy bytes.
+bool identityLocationContext(NSDictionary* pending) {
+    return [pending[@"transactionKind"] isEqual:@"engine-location"] ||
+           [pending[@"version"] isEqual:@1] ||
+           (!pending[@"transactionKind"] &&
+            ([pending[@"legacyTarget"] isEqual:@YES] ||
+             [pending[@"job"][@"Label"] isEqual:@LOOPZ_ID_LEGACY_SESSION_JOB_LABEL]));
+}
+fs::path identityLocationBrokerRescue() {
+    return support / "engine-location-broker-recovery";
+}
+void prepareIdentityLocationBrokerRescue(NSDictionary* definition) {
+    const auto directory = identityLocationBrokerRescue();
+    if (fs::exists(directory / "manifest.plist"))
+        return; // Validated before use; never replace a durable recovery copy.
+    if (!definition)
+        return;
+    require(legacyIdentityDaemon(definition, false),
+            "Unrecognized legacy broker recovery definition.");
+    fs::path source = support / "loopz-routing-broker";
+    if (!fs::exists(source) && fs::exists(support / "maintenance.plist")) {
+        validateInstalledEntry(support / "maintenance.plist", false, 0);
+        NSDictionary* journal = plist(support / "maintenance.plist");
+        NSString* leaf = journal[@"workspace"];
+        require([leaf isKindOfClass:NSString.class] && [leaf hasPrefix:@".maintenance-"] &&
+                    [[NSUUID alloc] initWithUUIDString:[leaf substringFromIndex:13]],
+                "Invalid Engine-location broker recovery workspace.");
+        const auto workspace = support / leaf.UTF8String;
+        requireIdentityDirectory(workspace);
+        for (NSString* generation in @[ @"old", @"new" ]) {
+            const auto candidate = workspace / generation.UTF8String / "0";
+            NSArray* hashes = journal[generation];
+            if (fs::exists(candidate) && [hashes isKindOfClass:NSArray.class] && hashes.count &&
+                [hashes[0] isEqual:@(audioTreeDigest(candidate).c_str())]) {
+                source = candidate;
+                break;
+            }
+        }
+    }
+    validateInstalledEntry(source, false, 0);
+    verify(source, @LOOPZ_ID_LEGACY_ROUTING_BROKER, false, true);
+    require(!audioTreeDigest(source).empty(), "The pre-existing legacy broker is unavailable.");
+    if (!fs::exists(directory))
+        require(fs::create_directory(directory) && !chmod(directory.c_str(), 0700),
+                "Legacy broker recovery directory is unavailable.");
+    requireIdentityDirectory(directory);
+    const auto backup = directory / "broker";
+    fs::copy_file(source, backup, fs::copy_options::overwrite_existing);
+    protectAudioTree(backup, installOwner(), installGroup());
+    require(audioTreeDigest(source) == audioTreeDigest(backup),
+            "The legacy broker changed while saving recovery.");
+    syncAudioTree(backup);
+    saveIdentityMarker(
+        directory / "manifest.plist", @{
+            @"version" : @1,
+            @"definition" : definition,
+            @"digest" : @(audioTreeDigest(backup).c_str())
+        });
+}
+void restoreIdentityLocationBroker(bool permitRescue = true) {
+    const auto path = daemon.parent_path() / LOOPZ_ID_LEGACY_ROUTING_PLIST;
+    const auto broker = support / "loopz-routing-broker";
+    const auto label = std::string("system/") + LOOPZ_ID_LEGACY_ROUTING_DAEMON_LABEL;
+    if (permitRescue && fs::exists(identityLocationBrokerRescue() / "manifest.plist")) {
+        const auto directory = identityLocationBrokerRescue();
+        requireIdentityDirectory(directory);
+        validateInstalledEntry(directory / "manifest.plist", false, 0);
+        NSDictionary* rescue = plist(directory / "manifest.plist");
+        require([rescue[@"version"] isEqual:@1] &&
+                    legacyIdentityDaemon(rescue[@"definition"], false) &&
+                    [rescue[@"digest"] isEqual:@(audioTreeDigest(directory / "broker").c_str())],
+                "The saved legacy broker recovery copy changed.");
+        verify(directory / "broker", @LOOPZ_ID_LEGACY_ROUTING_BROKER, false, true);
+        const auto status = command({"/bin/launchctl", "print", label}, false);
+        if (identityJobPresent(status) &&
+            identityLoadedDefinition(status, path, rescue[@"definition"]))
+            return; // A failed retry must not stop or re-publish a working rescue.
+    }
+    try {
+        validateInstalledEntry(path, false, 0);
+        NSDictionary* definition = plist(path);
+        require(legacyIdentityDaemon(definition, false),
+                "The restored legacy broker is unrecognized.");
+        validateInstalledEntry(broker, false, 0);
+        verify(broker, @LOOPZ_ID_LEGACY_ROUTING_BROKER, false, true);
+        if (!identityLoaded(label, path, definition))
+            command({"/bin/launchctl", "bootstrap", "system", path.string()});
+        require(identityLoaded(label, path, definition),
+                "The recovered legacy broker did not load.");
+        return;
+    } catch (const AudioMaintenanceInterruption&) {
+        throw;
+    } catch (const std::exception&) {
+        if (!permitRescue)
+            throw;
+        const auto directory = identityLocationBrokerRescue();
+        requireIdentityDirectory(directory);
+        validateInstalledEntry(directory / "manifest.plist", false, 0);
+        NSDictionary* rescue = plist(directory / "manifest.plist");
+        NSDictionary* definition = rescue[@"definition"];
+        require([rescue[@"version"] isEqual:@1] && legacyIdentityDaemon(definition, false) &&
+                    [rescue[@"digest"] isEqual:@(audioTreeDigest(directory / "broker").c_str())],
+                "The saved legacy broker recovery copy changed.");
+        verify(directory / "broker", @LOOPZ_ID_LEGACY_ROUTING_BROKER, false, true);
+        // Keep failed bytes for diagnosis. A crash between these renames retries
+        // from the durable fixed-path copy; no payload source is involved.
+        for (const auto& [target, source] : std::array<std::pair<fs::path, fs::path>, 2>{
+                 {{broker, directory / "broker"}, {path, directory / "daemon.publish"}}}) {
+            if (target == path)
+                saveIdentityMarker(source, definition);
+            if (audioTreeDigest(target) == audioTreeDigest(source))
+                continue;
+            const auto staged = directory / "component.publish";
+            fs::copy_file(source, staged, fs::copy_options::overwrite_existing);
+            protectAudioTree(staged, installOwner(), installGroup());
+            syncAudioTree(staged);
+            if (fs::exists(fs::symlink_status(target))) {
+                validateInstalledEntry(target, false, 0);
+                // An earlier rollback may have restored this entry before a
+                // later entry failed. Keep its journal backup before publishing
+                // rescue bytes, so that the original rollback can still retry.
+                const auto journalPath = support / "maintenance.plist";
+                if (fs::exists(journalPath)) {
+                    validateInstalledEntry(journalPath, false, 0);
+                    NSDictionary* journal = plist(journalPath);
+                    NSString* leaf = journal[@"workspace"];
+                    NSArray* hashes = journal[@"old"];
+                    const size_t index = target == broker ? 0 : 4;
+                    require([leaf isKindOfClass:NSString.class] &&
+                                [leaf hasPrefix:@".maintenance-"] &&
+                                [[NSUUID alloc] initWithUUIDString:[leaf substringFromIndex:13]] &&
+                                [hashes isKindOfClass:NSArray.class] && hashes.count > index,
+                            "Invalid legacy broker rollback journal.");
+                    const auto workspace = support / leaf.UTF8String;
+                    requireIdentityDirectory(workspace);
+                    const auto backup = workspace / "old" / std::to_string(index);
+                    if (![journal[@"phase"] isEqual:@"committed"] && !fs::exists(backup) &&
+                        [hashes[index] isEqual:@(audioTreeDigest(target).c_str())]) {
+                        fs::copy_file(target, backup);
+                        syncAudioTree(backup);
+                        const int fd = open(backup.parent_path().c_str(),
+                                            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                        const bool durable = fd >= 0 && !fsync(fd);
+                        if (fd >= 0)
+                            close(fd);
+                        require(durable, "The broker rollback backup could not be preserved.");
+                    }
+                }
+                fs::rename(target, support / identityRecoveryArtifactName(".preserved-legacy-"));
+            }
+            fs::rename(staged, target);
+            syncAudioTree(target);
+        }
+        if (!identityLoaded(label, path, definition))
+            command({"/bin/launchctl", "bootstrap", "system", path.string()});
+        require(identityLoaded(label, path, definition),
+                "The fallback legacy broker did not load.");
+    }
+}
+void recoverIdentityEngineLocation(Session& session, int jobDirectory, const fs::path& payload,
+                                   const std::function<void()>& sameUser) {
+    const auto context = support / "maintenance-session.plist";
+    validateInstalledEntry(context, false, 0);
+    NSMutableDictionary* pending = [plist(context, 32 * 1024 * 1024) mutableCopy];
+    const bool version1 = [pending[@"version"] isEqual:@1];
+    require((version1 || [pending[@"version"] isEqual:@2]) &&
+                [pending[@"uid"] isEqual:@(session.uid)] &&
+                [pending[@"loaded"] isKindOfClass:NSNumber.class],
+            "Sign in to the account that started Engine-location maintenance.");
+    for (NSString* key in @[ @"catalog", @"state", @"consent" ])
+        if ([pending[key] isKindOfClass:NSData.class]) {
+            NSData* bytes = pending[key];
+            pending[key] =
+                dictionary(std::string(static_cast<const char*>(bytes.bytes), bytes.length));
+        }
+    if (version1 && !pending[@"catalog"]) {
+        // v0.2.3 stored only uid/loaded. It cannot recover a historical defaults
+        // snapshot; retain the machine's current selections while reversing files.
+        AudioCatalog catalog(payload);
+        pending[@"catalog"] = catalog.read();
+    }
+    require([pending[@"catalog"] isKindOfClass:NSDictionary.class],
+            "The Engine-location defaults snapshot is unavailable.");
+    const auto oldDaemon = daemon.parent_path() / LOOPZ_ID_LEGACY_ROUTING_PLIST;
+    auto plan = entries(payload);
+    plan[4].target = oldDaemon;
+    plan[6].target = version1 || [pending[@"legacyTarget"] isEqual:@YES] ? legacy : preferred;
+    session.expectedJob = pending[@"job"];
+    if (version1 && !session.expectedJob) {
+        session.inspect(); // v1 never rewrote the session plist.
+        pending[@"job"] = session.expectedJob;
+    }
+    if (!version1 && [pending[@"rewriteJob"] isEqual:@YES]) {
+        require(session.expectedJob && jobDirectory >= 0,
+                "The Engine-location session snapshot is unavailable.");
+        plan.push_back({payload / "unused-location-job", session.job, jobDirectory, true});
+    }
+    if (!version1 && [pending[@"retireLegacy"] isEqual:@YES])
+        plan.push_back({{}, legacy});
+    // The historical daemon filename and all destinations above are constants;
+    // neither the journal nor an account may choose a privileged destination.
+    for (const auto& entry : plan)
+        validateInstalledEntry(entry.target, entry.target == session.job || entry.target == legacy,
+                               session.uid);
+    const auto brokerLabel = std::string("system/") + LOOPZ_ID_LEGACY_ROUTING_DAEMON_LABEL;
+    const auto brokerStatus = command({"/bin/launchctl", "print", brokerLabel}, false);
+    NSDictionary* brokerDefinition = fs::exists(oldDaemon) ? plist(oldDaemon) : nil;
+    const bool brokerWasLoaded = identityJobPresent(brokerStatus);
+    if (brokerWasLoaded) {
+        bool known = false;
+        for (NSString* requirement in @[
+                 pin(@LOOPZ_ID_TARGET_BUNDLES_ENGINE), pin(@LOOPZ_ID_LEGACY_ENGINE),
+                 @LOOPZ_ID_P1_ENGINE_REQUIREMENT
+             ]) {
+            NSMutableDictionary* definition = [identityDaemon(true) mutableCopy];
+            definition[@"ProgramArguments"] =
+                @[ text(support / "loopz-routing-broker"), @"--engine-requirement", requirement ];
+            if (identityLoadedDefinition(brokerStatus, oldDaemon, definition)) {
+                known = true;
+                brokerDefinition = definition;
+            }
+        }
+        require(known, "The loaded Engine-location broker changed.");
+    }
+    if (!pending[@"brokerInitiallyLoaded"])
+        pending[@"brokerInitiallyLoaded"] = pending[@"brokerRestoreOwed"] ?: @(brokerWasLoaded);
+    pending[@"brokerRestoreOwed"] = pending[@"brokerInitiallyLoaded"];
+    if ([pending[@"brokerInitiallyLoaded"] isEqual:@YES])
+        prepareIdentityLocationBrokerRescue(brokerDefinition);
+    saveSessionContext(pending); // Initial intent is durable before either bootout.
+    const auto restoreSession = [&] {
+        if (session.expectedJob && [pending[@"loaded"] isEqual:@YES]) {
+            session.selectJob(session.expectedJob);
+            session.loaded = true;
+            session.savedRoutes =
+                audioTreeDigest(session.home / "Library/Application Support/LoopZ/routes.json");
+            const auto original = fs::path([session.expectedJob[@"ProgramArguments"][0] UTF8String])
+                                      .parent_path()
+                                      .parent_path()
+                                      .parent_path();
+            if (fs::exists(original / "Contents/MacOS/LoopZ Engine")) {
+                verify(original, @LOOPZ_ID_LEGACY_ENGINE, false, true);
+                session.restore(false);
+            } // An absent original remains eligible for forward-only migration.
+        }
+    };
+    try {
+        const auto label = session.domain + "/" LOOPZ_ID_LEGACY_SESSION_JOB_LABEL;
+        const auto status = command({"/bin/launchctl", "print", label}, false);
+        if (identityJobPresent(status)) {
+            require(session.expectedJob != nil,
+                    "The loaded legacy session has no recovery snapshot.");
+            NSMutableDictionary* moved = [session.expectedJob mutableCopy];
+            NSMutableArray* args = [moved[@"ProgramArguments"] mutableCopy];
+            require(args.count > 0, "Invalid Engine-location session snapshot.");
+            args[0] = text(preferred / "Contents/MacOS/LoopZ Engine");
+            moved[@"ProgramArguments"] = args;
+            require(identityLoadedDefinition(status, session.job, session.expectedJob) ||
+                        identityLoadedDefinition(status, session.job, moved),
+                    "The loaded Engine-location session changed.");
+            sameUser();
+            command({"/bin/launchctl", "bootout", label});
+            require(!identityJobPresent(command({"/bin/launchctl", "print", label}, false)),
+                    "The Engine-location session did not stop.");
+            checkpoint("identity-location-user-stopped");
+        }
+        if (brokerWasLoaded && ![pending[@"brokerStopCompleted"] isEqual:@YES]) {
+            pending[@"brokerStopCompleted"] = @YES;
+            saveSessionContext(pending); // Retry never stops a broker restored after a failure.
+            command({"/bin/launchctl", "bootout", brokerLabel});
+        }
+        const auto journalPath = support / "maintenance.plist";
+        if (fs::exists(journalPath)) {
+            NSDictionary* journal = plist(journalPath);
+            if (![journal[@"phase"] isEqual:@"committed"] &&
+                [journal[@"attempted"] unsignedLongLongValue] >= 6) {
+                pending[@"driverMayHaveChanged"] = @YES;
+                saveSessionContext(pending); // Survives rollback removing its file journal.
+            }
+        }
+        AudioInstallTransaction transaction(support, plan);
+        transaction.recover({}, [&] {
+            // A committed historical location update is verified before its journal
+            // is cleaned. Persist the correct job for a crash after that cleanup.
+            if ([pending[@"rewriteJob"] isEqual:@YES]) {
+                NSMutableDictionary* moved = [session.expectedJob mutableCopy];
+                NSMutableArray* args = [moved[@"ProgramArguments"] mutableCopy];
+                args[0] = text(preferred / "Contents/MacOS/LoopZ Engine");
+                moved[@"ProgramArguments"] = args;
+                pending[@"job"] = moved;
+                session.expectedJob = moved;
+            }
+            pending[@"locationFilesRecovered"] = @YES;
+            saveSessionContext(pending);
+        });
+        if ([pending[@"driverMayHaveChanged"] isEqual:@YES]) {
+            NSData* catalogBytes =
+                [NSJSONSerialization dataWithJSONObject:pending[@"catalog"] options:0 error:nil];
+            require(catalogBytes != nil, "Invalid Engine-location defaults snapshot.");
+            saveIdentityMarker(
+                support / "identity-rollback-reload.plist", @{
+                    @"uid" : @(session.uid),
+                    @"catalog" : catalogBytes,
+                    @"created" : identityRecoveryNow(),
+                    @"driver" : @(audioTreeDigest(driver).c_str()),
+                    @"bridgeBroker" : @NO,
+                    @"broker" : @(audioTreeDigest(support / "loopz-routing-broker").c_str())
+                });
+            recordPendingActivation(session.uid);
+        }
+        checkpoint("identity-location-files-recovered");
+        if ([pending[@"brokerRestoreOwed"] isEqual:@YES])
+            restoreIdentityLocationBroker(false);
+        restoreSession();
+        AudioCatalog catalog(payload);
+        restoreIdentityDefaults(pending[@"catalog"], catalog,
+                                [pending[@"driverMayHaveChanged"] isEqual:@YES]);
+        checkpoint("identity-location-restored");
+        if (fs::exists(identityLocationBrokerRescue()))
+            fs::remove_all(identityLocationBrokerRescue());
+        removeIdentityMarker(context);
+        pruneIdentityRecoveryArtifacts();
+        session.expected = nil;
+        session.expectedJob = nil;
+        session.loaded = session.paused = false;
+    } catch (const AudioMaintenanceInterruption&) {
+        throw;
+    } catch (...) {
+        const auto failure = std::current_exception();
+        if ([pending[@"brokerRestoreOwed"] isEqual:@YES]) {
+            try {
+                restoreIdentityLocationBroker();
+            } catch (const std::exception&) {
+            } // Keep durable rescue/context for another request.
+        }
+        try {
+            restoreSession();
+        } catch (const std::exception&) {
+        } // One bad account job cannot strand the broker.
+        std::rethrow_exception(failure);
+    }
+}
+void finishIdentityMachineCleanup(const fs::path& directory, const fs::path& payload,
+                                  bool activationVerified = false) {
+    if (activationVerified) {
+        removeIdentityMarker(support / "identity-rollback-reload.plist");
+        removeIdentityMarker(support / "activation-required.plist");
+        removeIdentityMarker(support / "restart-required");
+    }
+    retryIdentityDefaults(payload);
+    pruneIdentityRecoveryArtifacts();
+    if (fs::exists(directory) && fs::is_empty(directory))
+        fs::remove(directory);
+    try {
+        retireIdentitySetupJob();
+    } catch (const AudioMaintenanceInterruption&) {
+        throw;
+    } catch (const std::exception&) {
+        identitySetupRetirementPending = true;
+    }
 }
 NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
                                          const fs::path& payload, const fs::path& snapshot,
@@ -1156,8 +1895,16 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
     const auto backup = session.home / "Library/Application Support/LoopZ/routes.json.backup";
     const auto reloadMarker = support / "identity-rollback-reload.plist";
     const auto machineReceipt = support / "identity-machine-receipt.plist";
-    if ([request[@"action"] isEqual:@"identity-account-finish"] && !fs::exists(context))
+    retryIdentityDefaults(payload);
+    pruneIdentityRecoveryArtifacts();
+    if ([request[@"action"] isEqual:@"identity-account-finish"] && !fs::exists(context)) {
+        if (fs::exists(machineReceipt)) {
+            tryCleanIdentityMachineRemnants();
+            if (identityMachineCleanupPending && !identityMachineCoreVerified())
+                return identityPending(@"account-finish-required", false);
+        }
         return preparePassiveIdentityAccount(session, snapshot, userGroup);
+    }
     const bool legacyReinstall = !fs::exists(context) &&
                                  (fs::exists(machineReceipt) || fs::exists(daemon)) &&
                                  identityInstalledLegacySet(oldDaemon, bridgeDaemon);
@@ -1192,6 +1939,7 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
                 return nil; // Its fixed target-only journal verifies and renews the receipt.
             }
         }
+        tryCleanIdentityMachineRemnants();
         const bool verifiedMachine = identityMachineMigrated();
         if (!verifiedMachine) {
             // The root receipt records a historical machine commit. A damaged
@@ -1215,6 +1963,7 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
             NSDictionary* committed = plist(context, 32 * 1024 * 1024);
             require([committed[@"commitObserved"] isEqual:@YES],
                     "Unverified identity context after machine commit.");
+            finishIdentityMachineCleanup(directory, payload, true);
             fs::remove(context);
         }
         const auto journal = directory / "maintenance.plist";
@@ -1232,7 +1981,7 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
             fs::remove_all(directory / leaf.UTF8String);
         }
         cleanIdentityOrphans(directory);
-        fs::remove(support / "activation-required.plist");
+        finishIdentityMachineCleanup(directory, payload);
         if (fs::exists(identityAccountFinalization(session.home)))
             return finishIdentityAccountCommit(session, snapshot, userGroup);
         // Dormant legacy jobs are inert. WP4b finishes this account, without
@@ -1251,11 +2000,24 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
         }
         return nil;
     }
-    if (!fs::exists(context) && fs::exists(reloadMarker)) {
+    const auto locationContext = support / "maintenance-session.plist";
+    const bool locationRecoveryPending =
+        fs::exists(locationContext) && identityLocationContext(plist(locationContext));
+    if (!fs::exists(context) && fs::exists(reloadMarker) && !locationRecoveryPending) {
         validateInstalledEntry(reloadMarker, false, session.uid);
         NSDictionary* pending = plist(reloadMarker, 32 * 1024 * 1024);
-        require([pending[@"uid"] isEqual:@(session.uid)],
-                "Sign in to the account that needs the legacy audio reload.");
+        if (![pending[@"created"] isKindOfClass:NSDate.class]) {
+            struct stat info{};
+            require(!lstat(reloadMarker.c_str(), &info),
+                    "The reload marker could not be inspected.");
+            NSMutableDictionary* dated = [pending mutableCopy];
+            dated[@"created"] = [NSDate dateWithTimeIntervalSince1970:info.st_mtimespec.tv_sec];
+            saveIdentityMarker(reloadMarker, dated);
+            pending = dated;
+        }
+
+        // This restores machine-wide bytes and defaults, not account state.
+        // Any current console account may finish it after the root rollback.
         const auto reloadBroker =
             support /
             ([pending[@"bridgeBroker"] isEqual:@YES] ? "loopz-broker" : "loopz-routing-broker");
@@ -1288,11 +2050,12 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
             NSMutableDictionary* verified = [pending mutableCopy];
             verified[@"driver"] = @(audioTreeDigest(driver).c_str());
             verified[@"broker"] = @(audioTreeDigest(reloadBroker).c_str());
+            [verified removeObjectForKey:@"audioReloaded"];
             writeIdentityStage(reloadMarker, verified);
             syncAudioTree(reloadMarker);
             pending = verified;
         }
-        if (!allowActivation) {
+        if (!allowActivation && ![pending[@"audioReloaded"] isEqual:@YES]) {
             NSMutableDictionary* result = [identityPending(@"activation-required") mutableCopy];
             result[@"activationRequired"] = @YES;
             result[@"audioReloadRequired"] = @YES;
@@ -1311,46 +2074,74 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
             if (loopz_identity::isLoopZDeviceUid(before[key]))
                 [saved addObject:loopz_identity::canonicalDeviceUid(before[key])];
         }
-        requireIdle(restored.read(), saved);
-        sameUser();
-        verify(driver, @LOOPZ_ID_LEGACY_DRIVER, false, true);
-        verify(reloadBroker,
-               [pending[@"bridgeBroker"] isEqual:@YES] ? @LOOPZ_ID_LEGACY_BROKER
-                                                       : @LOOPZ_ID_LEGACY_ROUTING_BROKER,
-               false, true);
-        activateAudioService(coreAudio());
-        restoreAudioDefaults(before, restored);
-        fs::remove(reloadMarker);
-        fs::remove(support / "activation-required.plist");
+        if (![pending[@"audioReloaded"] isEqual:@YES]) {
+            requireIdle(restored.read(), saved);
+            sameUser();
+            verify(driver, @LOOPZ_ID_LEGACY_DRIVER, false, true);
+            verify(reloadBroker,
+                   [pending[@"bridgeBroker"] isEqual:@YES] ? @LOOPZ_ID_LEGACY_BROKER
+                                                           : @LOOPZ_ID_LEGACY_ROUTING_BROKER,
+                   false, true);
+            activateAudioService(coreAudio());
+            NSMutableDictionary* activated = [pending mutableCopy];
+            activated[@"audioReloaded"] = @YES;
+            activated[@"fallback"] = identityDefaultSelections(restored.read());
+            saveIdentityMarker(reloadMarker, activated);
+            pending = activated;
+            checkpoint("identity-legacy-reloaded");
+        }
+        // Save the defaults debt before clearing activation proof. A timeout
+        // or crash from here can never cause Finish to reload audio again.
+        // Resume from the saved post-reload fallback after a crash; never
+        // recapture a later user selection as permission to overwrite it.
+        if (![pending[@"fallback"] isKindOfClass:NSDictionary.class]) {
+            NSMutableDictionary* observed = [pending mutableCopy];
+            observed[@"fallback"] = identityDefaultSelections(restored.read());
+            saveIdentityMarker(reloadMarker, observed);
+            pending = observed;
+        }
+        restoreIdentityDefaults(before, restored, false, true, pending);
+        removeIdentityMarker(reloadMarker);
+        removeIdentityMarker(support / "activation-required.plist");
         return @{@"ok" : @YES, @"legacyReloadCompleted" : @YES, @"identityMigrated" : @NO};
     }
     if (!fs::exists(context)) {
+        const auto ordinaryJournal = support / "maintenance.plist";
+        const auto ordinaryContext = support / "maintenance-session.plist";
+        if (fs::exists(ordinaryJournal) || fs::exists(ordinaryContext)) {
+            NSDictionary* pending =
+                fs::exists(ordinaryContext) ? plist(ordinaryContext, 32 * 1024 * 1024) : nil;
+            const bool location = identityLocationContext(pending);
+            if (location) {
+                try {
+                    recoverIdentityEngineLocation(session, jobDirectory, payload, sameUser);
+                } catch (const AudioMaintenanceInterruption&) {
+                    throw;
+                } catch (const std::exception& error) {
+                    NSMutableDictionary* result =
+                        [identityPending(@"engine-location-recovery-required") mutableCopy];
+                    result[@"recoveryAction"] = @"retry-engine-location-rollback";
+                    result[@"detail"] = @(error.what());
+                    deferral = result;
+                    return nil;
+                }
+            } else {
+                if (!pending && (fs::exists(oldDaemon) || fs::exists(bridgeDaemon))) {
+                    NSMutableDictionary* result =
+                        [identityPending(@"engine-location-recovery-required") mutableCopy];
+                    result[@"recoveryAction"] = @"run-compatible-legacy-repair";
+                    deferral = result;
+                }
+                return nil; // Ordinary target repair owns its own fixed plan.
+            }
+        }
         session.inspect();
         const bool legacyInstalled =
             fs::exists(oldDaemon) || fs::exists(bridgeDaemon) ||
+            fs::exists(support / "loopz-broker") ||
             [session.expectedJob[@"Label"] isEqual:@LOOPZ_ID_LEGACY_SESSION_JOB_LABEL];
-        // Ordinary target repair must not depend on another account's data.
         if (!legacyInstalled)
             return nil;
-        if (fs::exists(support / "maintenance.plist")) {
-            NSDictionary* pending =
-                fs::exists(support / "maintenance-session.plist")
-                    ? plist(support / "maintenance-session.plist", 32 * 1024 * 1024)
-                    : nil;
-            const bool location =
-                [pending[@"transactionKind"] isEqual:@"engine-location"] ||
-                [pending[@"version"] isEqual:@1] || [pending[@"legacyTarget"] isEqual:@YES] ||
-                [pending[@"job"][@"Label"] isEqual:@LOOPZ_ID_LEGACY_SESSION_JOB_LABEL];
-            if (legacyInstalled && (location || !pending)) {
-                NSMutableDictionary* result =
-                    [identityPending(@"engine-location-recovery-required") mutableCopy];
-                result[@"recoveryAction"] = @"run-compatible-legacy-repair";
-                result[@"detail"] = @"Recover the interrupted legacy Engine-location update with "
-                                    @"matching legacy components first.";
-                deferral = result;
-            }
-            return nil; // Ordinary repair owns its own journal and fixed plan.
-        }
     }
     cleanIdentityOrphans(directory);
     if (fs::exists(context) && !fs::exists(directory / "maintenance.plist")) {
@@ -1392,6 +2183,7 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
         if (inventory.count)
             deferral = inventory;
         if (!fs::exists(oldDaemon) && !fs::exists(bridgeDaemon) &&
+            !fs::exists(support / "loopz-broker") &&
             ![session.expectedJob[@"Label"] isEqual:@LOOPZ_ID_LEGACY_SESSION_JOB_LABEL])
             return nil;
     }
@@ -1446,6 +2238,7 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
         // A fresh install or an already migrated account is ordinary P2
         // maintenance. Presence of another account alone never triggers migration.
         if (!fs::exists(oldDaemon) && !fs::exists(bridgeDaemon) &&
+            !fs::exists(support / "loopz-broker") &&
             ![session.expectedJob[@"Label"] isEqual:@LOOPZ_ID_LEGACY_SESSION_JOB_LABEL])
             return nil;
         if (otherAccountLegacyActive(session.uid, session.home)) {
@@ -1614,50 +2407,75 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
         stopIdentityJob(bridgeLabel, bridgeDaemon, oldBridge);
     };
     const auto restoreOldJobs = [&] {
-        require(!oldBroker || [plist(oldDaemon) isEqual:oldBroker],
-                "The legacy routing definition changed during recovery.");
-        require(!oldBridge || [plist(bridgeDaemon) isEqual:oldBridge],
-                "The legacy bridge definition changed during recovery.");
-        require(!oldJob || [plist(session.job) isEqual:oldJob],
-                "The legacy session definition changed during recovery.");
-        if ([record[@"brokerLoaded"] isEqual:@YES] &&
-            !identityLoaded(oldLabel, oldDaemon, oldBroker))
-            command({"/bin/launchctl", "bootstrap", "system", oldDaemon.string()});
-        if ([record[@"bridgeLoaded"] isEqual:@YES] &&
-            !identityLoaded(bridgeLabel, bridgeDaemon, oldBridge))
-            command({"/bin/launchctl", "bootstrap", "system", bridgeDaemon.string()});
-        if (oldJob && [record[@"loaded"] isEqual:@YES] && ![record[@"forwardOnly"] isEqual:@YES]) {
-            // A missing original Engine was already broken. Restore its files,
-            // but do not make rollback depend on starting an absent executable.
-            session.selectJob(oldJob);
-            session.savedRoutes = audioTreeDigest(routes);
-            session.restore(false);
-        }
-        if ([record[@"targetBrokerLoaded"] isEqual:@YES]) {
-            require([plist(daemon) isEqual:identityDaemon(false)],
-                    "The stale target definition changed during rollback.");
-            if (!identityLoaded(targetLabel, daemon, identityDaemon(false)))
-                command({"/bin/launchctl", "bootstrap", "system", daemon.string()});
-        }
-        sameUser();
-        if (([record[@"activationOccurred"] isEqual:@YES] ||
-             [record[@"driverPromoted"] isEqual:@YES])) {
-            writeIdentityStage(
-                reloadMarker, @{
-                    @"uid" : @(session.uid),
-                    @"catalog" : record[@"catalog"],
-                    @"driver" : @(audioTreeDigest(driver).c_str()),
-                    @"bridgeBroker" : @(!oldBroker && oldBridge != nil),
-                    @"broker" : @(audioTreeDigest(support / (!oldBroker && oldBridge
-                                                                 ? "loopz-broker"
-                                                                 : "loopz-routing-broker"))
-                                      .c_str())
-                });
-            syncAudioTree(reloadMarker);
-            recordPendingActivation(session.uid);
-            restoreAudioDefaults(originalCatalog, catalog, true);
-        } else
-            restoreAudioDefaults(originalCatalog, catalog);
+        std::exception_ptr failure;
+        const auto attempt = [&](const auto& restore) {
+            try {
+                restore();
+            } catch (const AudioMaintenanceInterruption&) {
+                throw;
+            } catch (...) {
+                if (!failure)
+                    failure = std::current_exception();
+            }
+        };
+        // Restore independent services even if one definition/backup is bad.
+        // Check each definition immediately before its own bootstrap.
+        attempt([&] {
+            require(!oldBroker || [plist(oldDaemon) isEqual:oldBroker],
+                    "The legacy routing definition changed during recovery.");
+            if ([record[@"brokerLoaded"] isEqual:@YES] &&
+                !identityLoaded(oldLabel, oldDaemon, oldBroker))
+                command({"/bin/launchctl", "bootstrap", "system", oldDaemon.string()});
+        });
+        attempt([&] {
+            require(!oldBridge || [plist(bridgeDaemon) isEqual:oldBridge],
+                    "The legacy bridge definition changed during recovery.");
+            if ([record[@"bridgeLoaded"] isEqual:@YES] &&
+                !identityLoaded(bridgeLabel, bridgeDaemon, oldBridge))
+                command({"/bin/launchctl", "bootstrap", "system", bridgeDaemon.string()});
+        });
+        attempt([&] {
+            require(!oldJob || [plist(session.job) isEqual:oldJob],
+                    "The legacy session definition changed during recovery.");
+            if (oldJob && [record[@"loaded"] isEqual:@YES] &&
+                ![record[@"forwardOnly"] isEqual:@YES]) {
+                // An absent original Engine was already broken before migration.
+                session.selectJob(oldJob);
+                session.savedRoutes = audioTreeDigest(routes);
+                session.restore(false);
+            }
+        });
+        attempt([&] {
+            if ([record[@"targetBrokerLoaded"] isEqual:@YES]) {
+                require([plist(daemon) isEqual:identityDaemon(false)],
+                        "The stale target definition changed during rollback.");
+                if (!identityLoaded(targetLabel, daemon, identityDaemon(false)))
+                    command({"/bin/launchctl", "bootstrap", "system", daemon.string()});
+            }
+        });
+        attempt([&] {
+            sameUser();
+            if ([record[@"activationOccurred"] isEqual:@YES] ||
+                [record[@"driverPromoted"] isEqual:@YES]) {
+                saveIdentityMarker(
+                    reloadMarker, @{
+                        @"uid" : @(session.uid),
+                        @"catalog" : record[@"catalog"],
+                        @"created" : identityRecoveryNow(),
+                        @"driver" : @(audioTreeDigest(driver).c_str()),
+                        @"bridgeBroker" : @(!oldBroker && oldBridge != nil),
+                        @"broker" : @(audioTreeDigest(support / (!oldBroker && oldBridge
+                                                                     ? "loopz-broker"
+                                                                     : "loopz-routing-broker"))
+                                          .c_str())
+                    });
+                recordPendingActivation(session.uid);
+                restoreIdentityDefaults(originalCatalog, catalog, true);
+            } else
+                restoreIdentityDefaults(originalCatalog, catalog, false);
+        });
+        if (failure)
+            std::rethrow_exception(failure);
     };
     const auto immutableCommittedEntry = [&](size_t index) {
         return plan[index].target != routes && plan[index].target != backup &&
@@ -1756,7 +2574,9 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
                                        session.job, targetJob),
                         "The committed target session did not load.");
             }
+            finishIdentityMachineCleanup(directory, payload, true);
             fs::remove(context);
+            pruneIdentityRecoveryArtifacts();
             checkpoint("identity-machine-committed");
             NSDictionary* result = finishIdentityAccountCommit(session, snapshot, userGroup);
             if (![result[@"ok"] isEqual:@YES])
@@ -1863,7 +2683,9 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
         prepared = true;
         step("identity-prepared");
         servicesTouched = true;
+        step("identity-user-stopping"); // Durable loaded intent before the first bootout.
         stopSessions();
+        checkpoint("identity-user-booted-out");
         step("identity-user-stopped");
         stopBrokers();
         step("identity-brokers-stopped");
@@ -1947,7 +2769,9 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
         transaction.commit();
         prepared = false;
         committedFiles = true;
+        finishIdentityMachineCleanup(directory, payload, true);
         fs::remove(context);
+        pruneIdentityRecoveryArtifacts();
         checkpoint("identity-machine-committed");
         NSDictionary* result = finishIdentityAccountCommit(session, snapshot, userGroup);
         if (![result[@"ok"] isEqual:@YES])

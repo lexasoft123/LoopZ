@@ -45,6 +45,10 @@ thread_local fs::path legacy = legacyEnginePath;
 thread_local fs::path accounts = "/Users";
 thread_local AudioMaintenanceFixture* fixture = nullptr;
 thread_local bool identityProofRenewalFailed = false;
+thread_local bool identitySetupRetirementPending = false;
+thread_local bool identityMachineCleanupPending = false;
+thread_local bool identityDefaultsQuarantined = false;
+thread_local bool identityDefaultsAttempted = false;
 uid_t installOwner() {
     return fixture ? geteuid() : 0;
 }
@@ -137,9 +141,16 @@ void validateInstalledEntry(const fs::path& root, bool userOwned, uid_t uid) {
         }
     for (const auto& path : paths) {
         struct stat info{};
-        require(!lstat(path.c_str(), &info) && (S_ISREG(info.st_mode) || S_ISDIR(info.st_mode)) &&
-                    (info.st_uid == installOwner() || (userOwned && info.st_uid == uid)) &&
-                    !(info.st_mode & 0022) && (S_ISDIR(info.st_mode) || info.st_nlink == 1),
+        require(!lstat(path.c_str(), &info),
+                "An installed audio component could not be inspected.");
+        const auto owner = fixture && fixture->installedEntryOwner
+                               ? fixture->installedEntryOwner(path, info.st_uid)
+                               : info.st_uid;
+        const auto rootOwner =
+            fixture && fixture->installedRootOwner ? *fixture->installedRootOwner : installOwner();
+        require((S_ISREG(info.st_mode) || S_ISDIR(info.st_mode)) &&
+                    (owner == rootOwner || (userOwned && owner == uid)) && !(info.st_mode & 0022) &&
+                    (S_ISDIR(info.st_mode) || info.st_nlink == 1),
                 "An installed audio component is not safely owned. No files were replaced.");
     }
 }
@@ -831,8 +842,11 @@ Process activateAudioService(const Process& previous) {
     throw std::runtime_error(
         "The audio service is still restarting. Wait, then choose Repair audio.");
 }
-void restoreAudioDefaults(NSDictionary* before, AudioCatalog& catalog, bool physicalOnly = false) {
+void restoreAudioDefaults(NSDictionary* before, AudioCatalog& catalog, bool physicalOnly = false,
+                          std::chrono::milliseconds budget = 15s) {
     if (fixture) {
+        if (fixture->defaultsBudget)
+            fixture->defaultsBudget(budget);
         NSMutableDictionary* selected = [before mutableCopy];
         if (physicalOnly) {
             NSDictionary* current = catalog.read();
@@ -847,7 +861,7 @@ void restoreAudioDefaults(NSDictionary* before, AudioCatalog& catalog, bool phys
             require([selected[key] isEqual:after[key]], "Fixture audio defaults changed.");
         return; // A fixture can never reach the hardware setter, including on failure.
     }
-    const auto deadline = std::chrono::steady_clock::now() + 15s;
+    const auto deadline = std::chrono::steady_clock::now() + budget;
     while (true) {
         try {
             NSDictionary* after = catalog.read();
@@ -1073,6 +1087,10 @@ void verifyAudioPayload(const fs::path& app) {
 static NSDictionary* maintainAudioComponentsImpl(const fs::path& app, bool allowAudioActivation,
                                                  uid_t expectedUser, NSDictionary* request) {
     identityProofRenewalFailed = false;
+    identitySetupRetirementPending = false;
+    identityMachineCleanupPending = false;
+    identityDefaultsQuarantined = false;
+    identityDefaultsAttempted = false;
     if ([@[ @"identity-account-finish", @"migrate" ] containsObject:request[@"action"] ?: @""] &&
         !(targetIdentityBuild && (fixture ? fixture->migrateIdentity : kMigrateIdentity)))
         return identityPending(@"identity-migration-disabled");
@@ -1192,17 +1210,26 @@ static NSDictionary* maintainAudioComponentsImpl(const fs::path& app, bool allow
     const auto payload = snapshot / "LoopZ.app/Contents/Resources/AudioComponents";
     chmod(snapshot.c_str(), 0711); // Signed, root-owned binaries may run as the console account.
     const auto staleLocationContext = support / "maintenance-session.plist";
-    if (fs::exists(staleLocationContext) && !fs::exists(support / "maintenance.plist")) {
+    if (fs::exists(staleLocationContext) && !fs::exists(support / "maintenance.plist") &&
+        !(targetIdentityBuild && (fixture ? fixture->migrateIdentity : kMigrateIdentity) &&
+          identityLocationContext(plist(staleLocationContext)))) {
         validateInstalledEntry(staleLocationContext, false, console.st_uid);
         fs::remove(staleLocationContext);
     }
     NSDictionary* identityDeferral = nil;
     const auto withIdentityDeferral = [&](NSDictionary* result) -> NSDictionary* {
-        if (!identityDeferral)
+        const bool defaultsPending = fs::exists(support / "identity-default-restoration.plist");
+        if (!identityDeferral && !defaultsPending)
             return result;
         NSMutableDictionary* merged = [result mutableCopy];
-        merged[@"audioRepairCompleted"] = result[@"ok"] ?: @NO;
-        [merged addEntriesFromDictionary:identityDeferral];
+        if (identityDeferral) {
+            merged[@"audioRepairCompleted"] = result[@"ok"] ?: @NO;
+            [merged addEntriesFromDictionary:identityDeferral];
+        }
+        if (defaultsPending) {
+            merged[@"audioDefaultsPreserved"] = @NO;
+            merged[@"audioDefaultsRestorationPending"] = @YES;
+        }
         return merged;
     };
     if (!(targetIdentityBuild && (fixture ? fixture->migrateIdentity : kMigrateIdentity)) &&
@@ -1759,6 +1786,19 @@ NSDictionary* maintainAudioComponents(const fs::path& app, bool activate, uid_t 
     NSDictionary* status = audioMaintenanceIdentityStatus();
     result[@"identityMachineMigrated"] = status[@"identityMachineMigrated"];
     result[@"targetIdentityVerified"] = status[@"targetIdentityVerified"];
+    NSMutableArray* notices = [NSMutableArray array];
+    if (identitySetupRetirementPending) {
+        result[@"legacyHelperRetirementPending"] = @YES;
+        [notices addObject:@"legacy-helper-retirement-pending"];
+    }
+    if (identityMachineCleanupPending) {
+        result[@"legacyComponentCleanupPending"] = @YES;
+        [notices addObject:@"legacy-component-cleanup-pending"];
+    }
+    if (identityDefaultsQuarantined)
+        [notices addObject:@"audio-defaults-marker-quarantined"];
+    if (notices.count)
+        result[@"notices"] = notices;
     return result;
 }
 NSDictionary* maintainAudioComponents(const fs::path& app, bool activate, uid_t user,

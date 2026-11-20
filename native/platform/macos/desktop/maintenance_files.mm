@@ -330,7 +330,7 @@ void AudioInstallTransaction::rollback() {
                     syncFile(directory_, true);
                 } else
                     require(current.empty() || current == newHashes_[i] ||
-                                (entry.preserveModifiedOnRollback && current == oldHashes_[i]),
+                                current == oldHashes_[i], // A verified rescue may already be old.
                             "A changed audio component was preserved for manual review.");
                 if (!current.empty() && !entry.source.empty())
                     removeTarget(i);
