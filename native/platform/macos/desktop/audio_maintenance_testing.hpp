@@ -3,6 +3,7 @@
 #include "audio_maintenance.hpp"
 #include "session_host.hpp"
 #include <functional>
+#include <chrono>
 #include <optional>
 
 namespace loopz::macos {
@@ -39,6 +40,11 @@ struct AudioMaintenanceFixture {
     std::function<void()> validateGraph;
     std::function<void()> activate;
     std::function<void(NSDictionary*)> restoreDefaults;
+    std::function<void(std::chrono::milliseconds)> defaultsBudget;
+    std::function<NSDate*()> identityNow;
+    // Model distinct system/account ownership without privileged chown in fixtures.
+    std::optional<uid_t> installedRootOwner;
+    std::function<uid_t(const std::filesystem::path&, uid_t)> installedEntryOwner;
     std::function<void(const char*)> checkpoint;
     std::function<void()>
         identityOwnershipChange; // Observe only, after stat guards, before fchown.
