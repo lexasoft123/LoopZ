@@ -681,6 +681,18 @@ NSDictionary* IdentityEditorMigration::perform(NSDictionary* request) {
         return [request[@"action"] isEqual:@"status"] ? snapshot() : editorError(@"busy");
     if ([request[@"action"] isEqual:@"status"]) {
         std::unique_lock refresh(operationMutex_, std::try_to_lock);
+        if (refresh.owns_lock() && !pending_ && [model_[@"state"] isEqual:@"idle"] &&
+            op_.installed()) {
+            const int legacy = op_.loginStatus(true);
+            NSString* observed = observedLogin(legacy);
+            NSNumber* known = @(legacy == 1 || legacy == 2);
+            if (![model_[@"legacyLoginObserved"] isEqual:observed] ||
+                ![model_[@"legacyLoginKnown"] isEqual:known]) {
+                model_[@"legacyLoginObserved"] = observed;
+                model_[@"legacyLoginKnown"] = known;
+                publish(model_[@"state"], model_[@"result"]);
+            }
+        }
         if (refresh.owns_lock() && pending_ && [pending_[@"loginChoice"] isEqual:@"on"] &&
             op_.installed()) {
             const int status = op_.loginStatus(false);
@@ -783,7 +795,8 @@ NSDictionary* IdentityEditorMigration::run(NSDictionary* request) {
                 publish(@"cancelled");
                 return snapshot();
             }
-            return editorError(@"identity-not-prepared");
+            return editorError([action isEqual:@"recover"] ? @"identity-recovery-record-missing"
+                                                           : @"identity-not-prepared");
         }
         model_[@"requiredConsent"] = requiredConsent();
         model_[@"loginChoice"] = pending_[@"loginChoice"];

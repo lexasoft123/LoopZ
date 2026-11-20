@@ -211,7 +211,7 @@ void productionRecoveryStates() {
     const auto bridge = paths.components.daemon.parent_path() / LOOPZ_ID_LEGACY_BRIDGE_PLIST;
     std::ofstream(bridge) << "legacy bridge";
     if (std::string_view(LOOPZ_ID_BUNDLES_EDITOR) == LOOPZ_ID_TARGET_BUNDLES_EDITOR)
-        assert(probe().identityMigrationState == "consent-reprompt-expected");
+        assert(probe().identityMigrationState == "identity-migration-required");
     fs::remove(bridge);
     paths.document = f.root / "account/Library/Application Support/LoopZ/routes.json";
     const auto legacyPreferences =

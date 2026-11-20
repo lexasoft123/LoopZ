@@ -764,6 +764,17 @@ void validation() {
             [validateIdentityEditorRequest(request)[@"code"] isEqual:@"invalid-identity-request"]);
     Fixture f;
     auto m = f.migration();
+    NSDictionary* initial = m->perform(@{@"action" : @"status"});
+    assert([initial[@"legacyLoginKnown"] isEqual:@YES]);
+    assert([initial[@"legacyLoginObserved"] isEqual:@"enabled"]);
+    f.legacy = 3;
+    initial = m->perform(@{@"action" : @"status"});
+    assert([initial[@"legacyLoginKnown"] isEqual:@NO]);
+    assert([initial[@"legacyLoginObserved"] isEqual:@"unavailable"]);
+    assert([initial[@"loginChoice"] isEqual:@"on"]);
+    assert([m->perform(@{@"action" : @"recover"})[@"code"]
+        isEqual:@"identity-recovery-record-missing"]);
+    assert(f.requests == 0 && f.registrations == 0);
     assert([m->perform(@{@"action" : @"continue"})[@"code"] isEqual:@"identity-not-prepared"]);
     prepare(*m);
     assert([m->perform(@{@"action" : @"ask", @"kind" : @"microphone"})[@"code"]

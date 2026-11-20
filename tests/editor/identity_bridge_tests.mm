@@ -1,4 +1,5 @@
 #include "../../native/platform/macos/desktop/desktop.hpp"
+#include <loopz/macos/identities.hpp>
 #include <cassert>
 #include <cstdio>
 #include <unistd.h>
@@ -80,6 +81,24 @@ void actualBridgeBoundary() {
                          error = failure;
                      }];
     assert([result[@"state"] isEqual:@"idle"] && !error);
+    assert([result[@"deviceUidGeneration"] isEqual:@LOOPZ_ID_TARGET_UID_GENERATION]);
+    result = nil;
+    message.body = @{
+        @"version" : @1,
+        @"operation" : @"identity-migration",
+        @"request" : @{@"action" : @"prepare", @"loginChoice" : @"on"}
+    };
+    [bridge userContentController:(WKUserContentController*)(id)[NSObject new]
+          didReceiveScriptMessage:(WKScriptMessage*)(id)message
+                     replyHandler:^(id value, NSString* failure) {
+                         result = value;
+                         error = failure;
+                     }];
+    NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+    while (!result && deadline.timeIntervalSinceNow > 0)
+        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    assert([result[@"code"] isEqual:@"wrong-location"] && !error);
+    assert([result[@"deviceUidGeneration"] isEqual:@LOOPZ_ID_TARGET_UID_GENERATION]);
     frame.isMainFrame = NO;
     [bridge userContentController:(WKUserContentController*)(id)[NSObject new]
           didReceiveScriptMessage:(WKScriptMessage*)(id)message
@@ -150,6 +169,9 @@ int main() {
         assert(!appendIdentityMigrationState(base, migration, false)[@"identityMigration"]);
         assert([appendIdentityMigrationState(base, migration, true)[@"identityMigration"][@"state"]
             isEqual:@"idle"]);
+        assert([appendIdentityMigrationState(base, migration,
+                                             true)[@"identityMigration"][@"deviceUidGeneration"]
+            isEqual:@LOOPZ_ID_TARGET_UID_GENERATION]);
         actualBridgeBoundary();
         std::puts("PASS: actual bridge validation and gate-OFF state compatibility");
     }

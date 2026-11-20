@@ -681,7 +681,7 @@ def main():
                 "account_fifo_blocks": "special-file open blocked",
                 "account_job_not_migrated": "account target session definition changed",
                 "account_consent_recheck_removed": "rejected",
-                "probe_ignores_bridge_only": "consent-reprompt-expected",
+                "probe_ignores_bridge_only": "identity-migration-required",
                 "account_rollback_before_legacy_restore": "LOOPZ_ID_LEGACY_ROUTING_DAEMON_LABEL",
                 "approved_context_rolls_back": "identityMigrated",
                 "missing_other_account_recheck": "activationRequired",

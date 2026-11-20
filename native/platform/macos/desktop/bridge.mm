@@ -32,12 +32,18 @@ NSDictionary* validateIdentityMigrationBridgeRequest(NSDictionary* body) {
         };
     return validateIdentityEditorRequest(body[@"request"]);
 }
+NSDictionary* identityMigrationResponse(NSDictionary* value) {
+    NSMutableDictionary* result = [value mutableCopy];
+    result[@"deviceUidGeneration"] = @LOOPZ_ID_TARGET_UID_GENERATION;
+    return result;
+}
 NSDictionary* appendIdentityMigrationState(NSDictionary* base, IdentityEditorMigration& migration,
                                            bool enabled) {
     if (!enabled)
         return base;
     NSMutableDictionary* result = [base mutableCopy];
-    result[@"identityMigration"] = migration.perform(@{@"action" : @"status"});
+    result[@"identityMigration"] =
+        identityMigrationResponse(migration.perform(@{@"action" : @"status"}));
     return result;
 }
 } // namespace loopz::macos
@@ -366,22 +372,26 @@ void refreshInstallation(std::shared_ptr<Worker> state, uint64_t now) {
             NSDictionary* request = body[@"request"];
             const auto state = _worker;
             if ([request[@"action"] isEqual:@"status"]) {
-                reply(state->identityMigration->perform(@{@"action" : @"status"}), nil);
+                reply(identityMigrationResponse(
+                          state->identityMigration->perform(@{@"action" : @"status"})),
+                      nil);
                 return;
             }
             if ([request[@"action"] isEqual:@"cancel"] && state->installingAudio.load()) {
-                reply(state->identityMigration->perform(request), nil);
+                reply(identityMigrationResponse(state->identityMigration->perform(request)), nil);
                 return;
             }
             if (state->installingAudio.exchange(true)) {
-                reply(failure(@"busy", @"Audio setup is already running."), nil);
+                reply(
+                    identityMigrationResponse(failure(@"busy", @"Audio setup is already running.")),
+                    nil);
                 return;
             }
             dispatch_async(state->setupQueue, ^{
                 @autoreleasepool {
-                    NSDictionary* result = state->running.load()
-                                               ? state->identityMigration->perform(request)
-                                               : failure(@"unavailable", @"The editor is closing.");
+                    NSDictionary* result = identityMigrationResponse(
+                        state->running.load() ? state->identityMigration->perform(request)
+                                              : failure(@"unavailable", @"The editor is closing."));
                     dispatch_async(state->queue, ^{
                         state->nextInstallationCheck = 0;
                         dispatch_async(dispatch_get_main_queue(), ^{

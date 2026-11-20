@@ -353,7 +353,7 @@ InstallationProbe makeProductionInstallationProbe(ProductionInstallationPaths pa
                          fs::exists(components.daemon.parent_path() /
                                     LOOPZ_ID_LEGACY_ROUTING_PLIST) ||
                          fs::exists(components.daemon.parent_path() / LOOPZ_ID_LEGACY_BRIDGE_PLIST))
-                    result.identityMigrationState = "consent-reprompt-expected";
+                    result.identityMigrationState = "identity-migration-required";
             }
         }
         if (invalidJob)

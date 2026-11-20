@@ -42,9 +42,12 @@ bool installed() {
 std::mutex statusLock;
 SMAppServiceStatus cachedStatus = SMAppServiceStatusNotFound;
 CFAbsoluteTime cachedAt = 0;
+SMAppServiceStatus cachedLegacyStatus = SMAppServiceStatusNotFound;
+CFAbsoluteTime cachedLegacyAt = 0;
 void invalidateStatus() {
     std::lock_guard guard(statusLock);
     cachedAt = 0;
+    cachedLegacyAt = 0;
 }
 SMAppServiceStatus currentStatus() {
     std::lock_guard guard(statusLock);
@@ -60,6 +63,16 @@ SMAppServiceStatus currentStatus() {
                 serviceStatusName(cachedStatus));
     }
     return cachedStatus;
+}
+SMAppServiceStatus legacyStatus() {
+    std::lock_guard guard(statusLock);
+    const auto now = CFAbsoluteTimeGetCurrent();
+    if (cachedLegacyAt == 0 || now - cachedLegacyAt > 2.0 || now < cachedLegacyAt) {
+        cachedLegacyStatus =
+            [SMAppService agentServiceWithPlistName:@LOOPZ_ID_LEGACY_LOGIN_PLIST].status;
+        cachedLegacyAt = now;
+    }
+    return cachedLegacyStatus;
 }
 } // namespace
 NSDictionary* loginStartupStatus() {
@@ -258,10 +271,7 @@ std::shared_ptr<IdentityEditorMigration> productionIdentityEditorMigration() {
                           : service();
         };
         ops.status = [](bool legacy) {
-            return static_cast<int>(
-                legacy
-                    ? [SMAppService agentServiceWithPlistName:@LOOPZ_ID_LEGACY_LOGIN_PLIST].status
-                    : currentStatus());
+            return static_cast<int>(legacy ? legacyStatus() : currentStatus());
         };
         ops.legacySetup = [] {
             return [SMAppService daemonServiceWithPlistName:@LOOPZ_ID_LEGACY_SETUP_PLIST];
