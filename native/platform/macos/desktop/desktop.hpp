@@ -7,6 +7,7 @@
 #include "microphone_setup.hpp"
 #include "installation_setup.hpp"
 #include "app_log_bridge.hpp"
+#include "identity_account.hpp"
 
 @interface LZResources : NSObject <WKURLSchemeHandler>
 - (instancetype)initWithRoot:(NSURL*)root;
@@ -27,6 +28,8 @@
                installationProbe:(loopz::macos::InstallationProbe)installationProbe;
 - (void)shutdown:(dispatch_block_t)completion;
 - (NSDictionary*)editingContext;
+// Native-only fixture injection; set before driving the bridge.
+- (void)setIdentityMigration:(std::shared_ptr<loopz::macos::IdentityEditorMigration>)migration;
 // Replaces the Save panel (isolated fixtures and tests only).
 - (void)setLogSaveChooser:(loopz::macos::LogSaveChooser)chooser;
 @end
@@ -38,3 +41,9 @@ bool loopzValidateDesktopBundle();
 // The verifier runs off-main; completion returns to the UI thread.
 void loopzValidateDesktopBundleAsync(std::function<bool()> verify, void (^completion)(bool));
 int loopzPrintRoutingStatus();
+
+namespace loopz::macos {
+NSDictionary* validateIdentityMigrationBridgeRequest(NSDictionary* body);
+NSDictionary* appendIdentityMigrationState(NSDictionary* base, IdentityEditorMigration& migration,
+                                           bool enabled);
+} // namespace loopz::macos

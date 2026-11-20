@@ -6,6 +6,7 @@
 #include <loopz/macos/device_inventory.hpp>
 #include "session.hpp"
 #include "login.hpp"
+#include "identity_migration.hpp"
 #include <loopz/macos/capture.hpp>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <ServiceManagement/ServiceManagement.h>
@@ -16,6 +17,30 @@
 #include <utility>
 #include <cmath>
 
+namespace loopz::macos {
+NSDictionary* validateIdentityMigrationBridgeRequest(NSDictionary* body) {
+    if (![body isKindOfClass:NSDictionary.class] || body.count != 3 ||
+        ![body[@"operation"] isEqual:@"identity-migration"] ||
+        ![body[@"version"] isKindOfClass:NSNumber.class] ||
+        CFGetTypeID((__bridge CFTypeRef)body[@"version"]) == CFBooleanGetTypeID() ||
+        [body[@"version"] doubleValue] != 1 || ![body[@"request"] isKindOfClass:NSDictionary.class])
+        return @{
+            @"ok" : @NO,
+            @"code" : @"invalid-identity-request",
+            @"field" : @"request",
+            @"detail" : @"An identity update requires a valid version-1 request."
+        };
+    return validateIdentityEditorRequest(body[@"request"]);
+}
+NSDictionary* appendIdentityMigrationState(NSDictionary* base, IdentityEditorMigration& migration,
+                                           bool enabled) {
+    if (!enabled)
+        return base;
+    NSMutableDictionary* result = [base mutableCopy];
+    result[@"identityMigration"] = migration.perform(@{@"action" : @"status"});
+    return result;
+}
+} // namespace loopz::macos
 namespace {
 using namespace loopz::macos;
 NSString* text(const std::string& value) {
@@ -108,6 +133,8 @@ struct Worker {
     MicrophoneSetup microphoneSetup;
     InstallationProbe installationProbe;
     std::shared_ptr<const InstallationSnapshot> installation; // Transport queue only.
+    std::shared_ptr<IdentityEditorMigration> identityMigration{productionIdentityEditorMigration()};
+    bool identityMigrationFixture{false};
     bool checkingInstallation{false};
     uint64_t nextInstallationCheck{0}; // Transport queue only.
     Worker(EditorServiceEndpoint endpoint, std::unique_ptr<SessionHost> host, MicrophoneSetup setup,
@@ -251,6 +278,10 @@ void refreshInstallation(std::shared_ptr<Worker> state, uint64_t now) {
                                           nullptr, answer);
     });
 }
+- (void)setIdentityMigration:(std::shared_ptr<IdentityEditorMigration>)migration {
+    _worker->identityMigration = std::move(migration);
+    _worker->identityMigrationFixture = true;
+}
 - (NSDictionary*)editingContext {
     return _editingContext ?: @{};
 }
@@ -285,6 +316,7 @@ void refreshInstallation(std::shared_ptr<Worker> state, uint64_t now) {
     _logPusher.reset();
     const auto state = _worker;
     state->running.store(false);
+    state->identityMigration->cancelConsent();
     dispatch_async(state->queue, ^{
         state->connection.reset();
         dispatch_async(state->permissionQueue, ^{
@@ -318,6 +350,57 @@ void refreshInstallation(std::shared_ptr<Worker> state, uint64_t now) {
             // Handled before the generic field/busy gates: logs must stay readable
             // while audio maintenance is stuck or the editor is busy.
             [self handleLogs:operation body:body webView:message.webView reply:reply];
+            return;
+        }
+        if ([operation isEqual:@"identity-migration"]) {
+            if (!(kMigrateIdentity && targetIdentityBuild) && !_worker->identityMigrationFixture) {
+                reply(failure(@"identity-migration-disabled",
+                              @"Identity migration is disabled in this build."),
+                      nil);
+                return;
+            }
+            if (NSDictionary* invalid = validateIdentityMigrationBridgeRequest(body)) {
+                reply(invalid, nil);
+                return;
+            }
+            NSDictionary* request = body[@"request"];
+            const auto state = _worker;
+            if ([request[@"action"] isEqual:@"status"]) {
+                reply(state->identityMigration->perform(@{@"action" : @"status"}), nil);
+                return;
+            }
+            if ([request[@"action"] isEqual:@"cancel"] && state->installingAudio.load()) {
+                reply(state->identityMigration->perform(request), nil);
+                return;
+            }
+            if (state->installingAudio.exchange(true)) {
+                reply(failure(@"busy", @"Audio setup is already running."), nil);
+                return;
+            }
+            dispatch_async(state->setupQueue, ^{
+                @autoreleasepool {
+                    NSDictionary* result = state->running.load()
+                                               ? state->identityMigration->perform(request)
+                                               : failure(@"unavailable", @"The editor is closing.");
+                    dispatch_async(state->queue, ^{
+                        state->nextInstallationCheck = 0;
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            state->installingAudio.store(false);
+                            if (state->running.load()) {
+                                [message.webView
+                                    callAsyncJavaScript:@"window.dispatchEvent(new "
+                                                        @"CustomEvent('loopz-identity-migration', "
+                                                        @"{detail: state}));"
+                                              arguments:@{@"state" : result}
+                                                inFrame:nil
+                                         inContentWorld:WKContentWorld.pageWorld
+                                      completionHandler:nil];
+                            }
+                            reply(result, nil);
+                        });
+                    });
+                }
+            });
             return;
         }
         if ([operation isEqual:@"audio-setup"]) {
@@ -676,6 +759,10 @@ void refreshInstallation(std::shared_ptr<Worker> state, uint64_t now) {
                                     : "device inventory: ok");
                         }
                         const auto installation = state->installation;
+                        const bool migrationEnabled = (kMigrateIdentity && targetIdentityBuild) ||
+                                                      state->identityMigrationFixture;
+                        if (migrationEnabled && [snapshot isKindOfClass:NSDictionary.class])
+                            recordIdentityMigrationSnapshot(snapshot);
                         value = @{
                             @"version" : @1,
                             @"connection" : @{
@@ -694,6 +781,8 @@ void refreshInstallation(std::shared_ptr<Worker> state, uint64_t now) {
                                 @"login" : loginStartupStatus()
                             }
                         };
+                        value = appendIdentityMigrationState(value, *state->identityMigration,
+                                                             migrationEnabled);
                     } else if (hardwareBuffer) {
                         NSMutableDictionary* forwarded = [buffer mutableCopy];
                         forwarded[@"version"] = buffer.count == 1 ? @2 : @1;

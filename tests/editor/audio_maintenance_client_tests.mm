@@ -381,6 +381,41 @@ int main() {
             assert(xpc_dictionary_get_uint64(message, "version") == 1);
             assert([@(xpc_dictionary_get_string(message, "action")) isEqual:action]);
         }
+        {
+            auto message = audioMaintenanceMessage(@{
+                @"version" : @1,
+                @"action" : @"migrate",
+                @"loginChoice" : @"on",
+                @"loginObserved" : @"requires-approval",
+                @"consent" : @{@"microphone" : @"authorized"},
+                @"consentWaived" : @{@"application-capture" : @YES},
+                @"allowActivation" : @NO
+            });
+            assert(xpc_dictionary_get_count(message) == 7);
+            assert([@(xpc_dictionary_get_string(message, "loginChoice")) isEqual:@"on"]);
+            assert([@(xpc_dictionary_get_string(xpc_dictionary_get_value(message, "consent"),
+                                                "microphone")) isEqual:@"authorized"]);
+            assert(xpc_get_type(
+                       xpc_dictionary_get_value(xpc_dictionary_get_value(message, "consentWaived"),
+                                                "application-capture")) == XPC_TYPE_BOOL);
+            assert(xpc_dictionary_get_bool(xpc_dictionary_get_value(message, "consentWaived"),
+                                           "application-capture"));
+            assert(!xpc_dictionary_get_bool(message, "allowActivation"));
+            Fixture f;
+            assert([requestAudioMaintenance(@"register", f.ops)[@"ok"] isEqual:@YES]);
+            assert(!f.actions && !f.probes);
+            f.ops.exchange = [](NSString* action, double, double, const auto&) -> NSDictionary* {
+                assert([action isEqual:@"identity-status"]);
+                return @{
+                    @"ok" : @YES,
+                    @"identityMachineMigrated" : @YES,
+                    @"targetIdentityVerified" : @YES
+                };
+            };
+            assert([requestAudioMaintenance(@"identity-status", f.ops)[@"identityMachineMigrated"]
+                isEqual:@YES]);
+            assert(!f.service.registrations && !f.service.unregistrations);
+        }
         auto reply = xpc_dictionary_create(nullptr, nullptr, 0);
         NSData* bytes = [NSJSONSerialization dataWithJSONObject:@{
             @"ok" : @YES

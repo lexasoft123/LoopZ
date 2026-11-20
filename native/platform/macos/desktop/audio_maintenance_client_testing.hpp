@@ -26,6 +26,7 @@ struct AudioMaintenanceClientOperations {
     std::function<NSDictionary*(NSString*, double, double, const std::function<void()>&)> exchange;
 };
 xpc_object_t audioMaintenanceMessage(NSString* action);
+xpc_object_t audioMaintenanceMessage(NSDictionary* request);
 NSDictionary* audioMaintenanceReply(xpc_object_t reply, uid_t peerUID);
 struct AudioMaintenanceTransport {
     std::function<void(const std::function<void()>&)> activate;
