@@ -149,6 +149,14 @@ int main() {
         invalid(call(log, @"logs.note",
                      @{@"level" : @"info", @"message" : @"x", @"source" : @"engine"}));
 
+        assert([call(log, @"logs.page", @{@"message" : @"page exception"})[@"ok"] isEqual:@YES]);
+        assert(log.entries().back().source == "ui" && log.entries().back().level == LogLevel::Warn);
+        invalid(call(log, @"logs.page", @{@"message" : @""}));
+        invalid(call(log, @"logs.page", @{@"message" : @"x", @"source" : @"engine"}));
+        for (int i = 0; i < 19; ++i)
+            assert([call(log, @"logs.page", @{@"message" : @"error"})[@"ok"] isEqual:@YES]);
+        invalid(call(log, @"logs.page", @{@"message" : @"error"}), @"rate-limited");
+
         invalid(call(log, @"logs.bogus", @{}), @"unknown");
         assert(isLogsOperation(@"logs.get") && !isLogsOperation(@"state") && !isLogsOperation(nil));
 

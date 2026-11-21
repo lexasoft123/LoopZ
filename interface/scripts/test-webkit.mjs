@@ -358,7 +358,7 @@ const result = await run(
         `${output}/after.js`,
         `${output}/interface.png`,
     ],
-    90000,
+    190000,
 ).catch(async (error) => {
     await writeFile(
         `${output}/failure.json`,

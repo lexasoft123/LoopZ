@@ -142,6 +142,32 @@ export function consentRows(snapshot, result) {
 }
 export const consentSatisfied = (rows) =>
     rows.every((row) => row.group === "allowed" || row.group === "waived");
+// The native adapter may spell a kind its own way ("applicationCapture"); the
+// page matches on the canonical kebab kind and tolerates both.
+export const canonicalKind = (kind) =>
+    kind === "applicationCapture" ? "application-capture" : kind;
+// A bounded, localized reason for a failed consent check, chosen ONLY from the
+// structured status. The native detail is English and may contain paths, so it
+// never reaches the screen; it stays in the Logs panel ("Show logs").
+const consentReasons = {
+    "engine-unavailable": "LoopZ could not reach LoopZ Engine.",
+    timeout: "The request timed out before macOS answered.",
+};
+export const consentReason = (row, last) =>
+    row.group === "unverified" && canonicalKind(last?.kind) === row.kind
+        ? t(
+              consentReasons[last?.status] ||
+                  "LoopZ could not confirm the answer.",
+          )
+        : null;
+
+// An interrupted update (any recorded phase other than the two "choose" phases)
+// that needs a consent answer is resumed with "recover": an ordinary "continue"
+// would start a new transaction over the interrupted one.
+export const resumesRecovery = (snapshot) =>
+    !!snapshot?.pendingPhase &&
+    snapshot.pendingPhase !== "prepared" &&
+    snapshot.pendingPhase !== "account-pending";
 export const consentLine = (row) =>
     ({
         allowed: "Allowed",
@@ -219,6 +245,7 @@ export const dormantAccounts = (result) =>
 // The notice depends on the ORIGINAL inventory, not on the filtered names.
 export const dormantAny = (result) =>
     asArray(result?.otherAccountsLegacyDormant).length > 0;
+// Retained for older native builds; current recovery can ask the helper without a record.
 export const recordMissingCode = "identity-recovery-record-missing";
 
 // Device selections are kept (owner decision), so the warning needs an explicit
@@ -263,6 +290,13 @@ export function migrationView(state) {
     const probe = state.installation?.identityMigrationState;
     const result = snapshot.result || {};
     const code = snapshot.state;
+    if (
+        snapshot.launchRetrying === true &&
+        (probeRequired.has(probe) ||
+            probe === "identity-recovery-required" ||
+            probe === "account-finish-required")
+    )
+        return make("busy", snapshot, { busy: true });
     if (busyStates.has(code)) return make("busy", snapshot);
     if (code === "awaiting-choices")
         return make("sheet-prepared", snapshot, {
@@ -277,21 +311,34 @@ export function migrationView(state) {
             names: activeNames(result),
             blocking: true,
         });
+    if (result.activationRequired === true && result.ok !== true)
+        return make("activation-required", snapshot, {
+            blocking: true,
+            recovery: result.recoveredInterruptedUpdate === true,
+        });
     if (
         code === "consent-required" ||
         (code === "consent-reprompt-expected" &&
-            result.consentWaiverRequired === true)
+            (result.consentWaiverRequired === true ||
+                result.preMigrationConsentRequired === true))
     )
         return make("sheet-prepared", snapshot, {
-            waiverRequired: true,
+            waiverRequired: result.consentWaiverRequired === true,
             accountFinish: result.accountFinish === true,
         });
-    if (code === "consent-reprompt-expected" && result.ok !== true)
+    if (
+        code === "consent-reprompt-expected" &&
+        result.ok !== true &&
+        (result.rollbackCompleted === true ||
+            result.legacyServicesRestored === true)
+    )
         return make("consent-rolled-back", snapshot, {
             rolledBack: consentRows(snapshot, result).map((row) => row.kind),
             blocking: true,
         });
-    if (code === "consent-reprompt-expected") return make("success", snapshot);
+    // This code is a helper failure; there is no successful variant.
+    if (code === "consent-reprompt-expected")
+        return make("failed", snapshot, { blocking: true });
     if (code === "login-item-approval-required")
         return make("login-approval", snapshot, { blocking: true });
     if (code === "login-item-unavailable")
@@ -319,6 +366,7 @@ export function migrationView(state) {
     if (code === "retirement-pending")
         // Non-blocking: the app stays usable with a notice.
         return make("retirement-pending", snapshot, { blocking: false });
+    // legacy-component-untrusted is reserved for compatibility; no current native path emits it.
     if (
         code === "legacy-reload-state-changed" ||
         code === "engine-location-recovery-required" ||
@@ -410,6 +458,12 @@ export function logLine(snapshot) {
         "consentWaiverRequired",
     ])
         if (result[key] !== undefined) parts.push(`${key}=${result[key]}`);
+    for (const kind of consentKinds) {
+        if (snapshot?.consent?.[kind])
+            parts.push(`consent.${kind}=${snapshot.consent[kind]}`);
+        if (snapshot?.consentWaived?.[kind] === true)
+            parts.push(`waived=${kind}`);
+    }
     if (snapshot?.notice?.code) parts.push(`notice=${snapshot.notice.code}`);
     if (snapshot?.notice?.path) parts.push(`path=${snapshot.notice.path}`);
     for (const path of strings(result.preservedUserEdits))

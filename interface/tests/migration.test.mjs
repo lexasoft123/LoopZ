@@ -6,12 +6,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import copy from "../src/locales/copy.json" with { type: "json" };
+// The markup of one consent row (matched by data-kind) in rendered output.
+const html_row = (html, kind) => {
+    const start = html.indexOf(`data-kind="${kind}"`);
+    assert(start >= 0, kind);
+    return html.slice(start, html.indexOf("</li>", start));
+};
 import {
     labelText,
     loginUnknown,
     blocksMaintenance,
     consentRows,
     loginRowState,
+    resumesRecovery,
     migrationView,
     unreachableCodes,
 } from "../src/migration.js";
@@ -294,6 +301,25 @@ export function renderSetup(state) {
             "recovery",
         );
         assert.equal(screen(snapshot("idle")), null);
+        assert.equal(screen(snapshot("idle", { launchRetrying: true })), null);
+        assert.equal(
+            screen(
+                snapshot("idle", { launchRetrying: true }),
+                "identity-migration-required",
+            ),
+            "busy",
+        );
+        assert.equal(
+            blocksMaintenance(
+                state(snapshot("idle", { launchRetrying: true })),
+            ),
+            false,
+        );
+        assert(
+            !renderSetup(
+                state(snapshot("idle", { launchRetrying: true })),
+            ).includes("disabled"),
+        );
         assert.equal(screen(snapshot("awaiting-choices")), "sheet-prepared");
         assert.equal(screen(snapshot("migrating")), "busy");
         assert.equal(
@@ -305,10 +331,10 @@ export function renderSetup(state) {
         const code = "consent-reprompt-expected";
         assert.equal(
             screen(snapshot(code, {}, { ok: true, identityMigrated: true })),
-            "success",
+            "failed",
         );
         assert.equal(
-            screen(snapshot(code, {}, { ok: false })),
+            screen(snapshot(code, {}, { ok: false, rollbackCompleted: true })),
             "consent-rolled-back",
         );
         assert.equal(
@@ -325,6 +351,31 @@ export function renderSetup(state) {
             ),
             "sheet-prepared",
         );
+        assert.equal(
+            screen(
+                snapshot(
+                    code,
+                    {},
+                    { ok: false, preMigrationConsentRequired: true },
+                ),
+            ),
+            "sheet-prepared",
+        );
+        assert.equal(
+            screen(
+                snapshot(
+                    code,
+                    {},
+                    {
+                        ok: false,
+                        activationRequired: true,
+                        rollbackCompleted: true,
+                    },
+                ),
+            ),
+            "activation-required",
+        );
+        assert.equal(screen(snapshot(code, {}, { ok: false })), "failed");
         assert.equal(
             screen(
                 snapshot(
@@ -621,7 +672,7 @@ export function renderSetup(state) {
         assert(
             page(
                 "consent-reprompt-expected",
-                { ok: false },
+                { ok: false, rollbackCompleted: true },
                 { requiredConsent: ["application-capture"] },
             ).includes(
                 "LoopZ Engine was not allowed to use app audio, so LoopZ restored the previous version.",
@@ -1214,6 +1265,295 @@ export function renderSetup(state) {
             ),
         );
         assert(denied.includes("Microphone: Not allowed"));
+    });
+    test("an unverified consent row shows a localized reason and its own logs action", () => {
+        const page = (kind, status, detail, language = "en") =>
+            render(
+                state(
+                    snapshot("awaiting-choices", {
+                        requiredConsent: ["microphone", "application-capture"],
+                        consent: {
+                            microphone: "unverified",
+                            "application-capture": "unverified",
+                        },
+                        lastConsentResult: { kind, status, detail },
+                    }),
+                ),
+                language,
+            ).html;
+        const reasons = {
+            "engine-unavailable": "LoopZ could not reach LoopZ Engine.",
+            timeout: "The request timed out before macOS answered.",
+            unverified: "LoopZ could not confirm the answer.",
+        };
+        // Both spellings of the app audio kind (the native adapter says
+        // "applicationCapture") attach the reason to the app audio row only.
+        for (const kind of [
+            "microphone",
+            "application-capture",
+            "applicationCapture",
+        ])
+            for (const [status, reason] of Object.entries(reasons)) {
+                const html = page(kind, status, "Fixture validation failed.");
+                const owner =
+                    kind === "microphone"
+                        ? "microphone"
+                        : "application-capture";
+                const other =
+                    owner === "microphone"
+                        ? "application-capture"
+                        : "microphone";
+                assert(html_row(html, owner).includes("Show logs"), kind);
+                assert(!html_row(html, other).includes("Show logs"), kind);
+                assert(html.includes(reason), `${kind} ${status}`);
+                // The raw native detail is English diagnostics: never on screen.
+                assert(!html.includes("Fixture validation failed."));
+            }
+        const mic = page("microphone", "unverified", "x");
+        assert(html_row(mic, "microphone").includes("LoopZ could not confirm"));
+        assert(
+            !html_row(mic, "application-capture").includes(
+                "LoopZ could not confirm",
+            ),
+        );
+        const app = page("applicationCapture", "unverified", "x");
+        assert(
+            html_row(app, "application-capture").includes(
+                "LoopZ could not confirm",
+            ),
+        );
+        assert(
+            !html_row(app, "microphone").includes("LoopZ could not confirm"),
+        );
+        // Unknown statuses fall back to the generic localized line.
+        assert(
+            page("microphone", "surprise", "x").includes(reasons.unverified),
+        );
+        assert(
+            html_row(mic, "microphone").includes(
+                'aria-label="Try microphone again"',
+            ),
+        );
+        assert(
+            html_row(mic, "microphone").includes(
+                'aria-label="Skip microphone for now"',
+            ),
+        );
+        // A row that is not unverified shows no reason, even for its own kind.
+        const allowed = render(
+            state(
+                snapshot("awaiting-choices", {
+                    requiredConsent: ["microphone"],
+                    consent: { microphone: "authorized" },
+                    lastConsentResult: {
+                        kind: "microphone",
+                        status: "engine-unavailable",
+                        detail: "stale",
+                    },
+                }),
+            ),
+        ).html;
+        assert(!allowed.includes("LoopZ could not reach"));
+    });
+    test("a consent detail with a path never reaches the screen in en, ru or zh", () => {
+        const detail =
+            "Engine validation failed at /Users/ana/private/LoopZ Engine.app (code -67062)";
+        for (const [language, index] of [
+            ["en", -1],
+            ["ru", 0],
+            ["zh-CN", 1],
+        ]) {
+            for (const status of [
+                "engine-unavailable",
+                "timeout",
+                "unverified",
+            ]) {
+                const html = render(
+                    state(
+                        snapshot("awaiting-choices", {
+                            requiredConsent: ["application-capture"],
+                            consent: { "application-capture": "unverified" },
+                            lastConsentResult: {
+                                kind: "applicationCapture",
+                                status,
+                                detail,
+                            },
+                        }),
+                    ),
+                    language,
+                ).html;
+                for (const leak of [
+                    "/Users",
+                    "/ana",
+                    "private/",
+                    "67062",
+                    "Engine.app",
+                ])
+                    assert(
+                        !html.includes(leak),
+                        `${language} ${status} leaked ${leak}`,
+                    );
+                const text = (key) => (index < 0 ? key : copy[key][index]);
+                const reason = {
+                    "engine-unavailable": "LoopZ could not reach LoopZ Engine.",
+                    timeout: "The request timed out before macOS answered.",
+                    unverified: "LoopZ could not confirm the answer.",
+                }[status];
+                assert(html.includes(text(reason)), `${language} ${status}`);
+                assert(html.includes(text("Show logs")), language);
+            }
+        }
+    });
+    test("an interrupted update resumes with recover, an ordinary one with continue", () => {
+        assert.equal(resumesRecovery({ pendingPhase: "requesting" }), true);
+        assert.equal(resumesRecovery({ pendingPhase: "committed" }), true);
+        assert.equal(resumesRecovery({ pendingPhase: "prepared" }), false);
+        assert.equal(
+            resumesRecovery({ pendingPhase: "account-pending" }),
+            false,
+        );
+        assert.equal(resumesRecovery({}), false);
+        assert.equal(resumesRecovery(null), false);
+    });
+    test("every published migration state offers an enabled control that makes progress", () => {
+        const states = [
+            "idle",
+            "preparing",
+            "awaiting-choices",
+            "asking-consent",
+            "migrating",
+            "retiring",
+            "rolling-back",
+            "consent-required",
+            "failed",
+            "cancelled",
+            "recovery-required",
+            "committed-pending-proof",
+            "account-finish-required",
+            "activation-required",
+            "identity-recovered",
+            "complete",
+            "wrong-location",
+            "identity-migration-required",
+            "other-account-active",
+            "login-item-unavailable",
+        ];
+        const phases = [
+            undefined,
+            "prepared",
+            "account-pending",
+            "requesting",
+            "committed",
+            "committed-pending-proof",
+        ];
+        const consents = [
+            {},
+            { microphone: "unverified" },
+            { microphone: "authorized" },
+            { microphone: "denied", "application-capture": "timed-out" },
+            { microphone: "authorized", "application-capture": "authorized" },
+        ];
+        const results = [
+            undefined,
+            { ok: false, code: "consent-required" },
+            {
+                ok: false,
+                code: "consent-reprompt-expected",
+                consentWaiverRequired: true,
+            },
+            { ok: false, activationRequired: true, rollbackCompleted: true },
+            {
+                ok: false,
+                code: "other-account-active",
+                otherAccountsLegacyActive: ["a"],
+            },
+            { ok: true },
+        ];
+        const probes = [
+            undefined,
+            "identity-migration-required",
+            "identity-recovery-required",
+        ];
+        // Diagnostic or informational controls never make progress.
+        const passive = new Set([
+            "Show logs",
+            "Open Privacy settings",
+            "Open settings",
+        ]);
+        let shown = 0;
+        for (const code of states)
+            for (const pendingPhase of phases)
+                for (const consent of consents)
+                    for (const result of results)
+                        for (const probe of probes) {
+                            const html = render(
+                                state(
+                                    snapshot(
+                                        code,
+                                        {
+                                            requiredConsent: [
+                                                "microphone",
+                                                "application-capture",
+                                            ],
+                                            consent,
+                                            ...(pendingPhase
+                                                ? { pendingPhase }
+                                                : {}),
+                                        },
+                                        result,
+                                    ),
+                                    probe,
+                                ),
+                            ).html;
+                            const screen = /data-screen="([^"]+)"/.exec(
+                                html,
+                            )?.[1];
+                            if (!screen) continue;
+                            shown += 1;
+                            const buttons = [
+                                ...html.matchAll(
+                                    /<button([^>]*)>(.*?)<\/button>/g,
+                                ),
+                            ]
+                                .map((match) => ({
+                                    disabled: /\sdisabled(=|\s|$)/.test(
+                                        match[1],
+                                    ),
+                                    label: match[2]
+                                        .replace(/<[^>]*>/g, "")
+                                        .trim(),
+                                }))
+                                .filter(
+                                    (button) =>
+                                        button.label &&
+                                        !passive.has(button.label),
+                                );
+                            const description = JSON.stringify({
+                                code,
+                                pendingPhase,
+                                consent,
+                                result,
+                                probe,
+                                screen,
+                                buttons,
+                            });
+                            // Transient work states are driven by native code; everything
+                            // else (and Ask, which can be cancelled) needs a way forward.
+                            if (screen === "busy" && code !== "asking-consent")
+                                continue;
+                            // Non-blocking notices leave the whole app usable.
+                            if (
+                                ["login-unavailable", "success"].includes(
+                                    screen,
+                                )
+                            )
+                                continue;
+                            assert(
+                                buttons.some((button) => !button.disabled),
+                                "dead end: " + description,
+                            );
+                        }
+        assert(shown > 100, `enumerated ${shown} screens`);
     });
     test("the Settings start-at-login row reports on, needs approval or off", () => {
         assert.equal(loginRowState({ registered: true }), "on");

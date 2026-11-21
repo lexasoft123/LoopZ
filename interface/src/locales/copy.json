@@ -18,6 +18,11 @@
     "Redo": ["Повторить", "重做"],
     "Done": ["Готово", "完成"],
     "Cancel": ["Отмена", "取消"],
+    "Start over": ["Начать заново", "重新开始"],
+    "LoopZ is still working. You can check the logs.": [
+        "LoopZ продолжает работу. Можно проверить журналы.",
+        "LoopZ 仍在运行。您可以查看日志。"
+    ],
     "Delete": ["Удалить", "删除"],
     "Disabled": ["Выключено", "已停用"],
     "Connected": ["Подключено", "已连接"],
@@ -804,6 +809,19 @@
     "Update steps": ["Шаги обновления", "更新步骤"],
     "Continue": ["Продолжить", "继续"],
     "Update LoopZ": ["Обновить LoopZ", "更新 LoopZ"],
+    "LoopZ could not reach LoopZ Engine.": [
+        "LoopZ не удалось связаться с LoopZ Engine.",
+        "LoopZ 无法连接 LoopZ Engine。"
+    ],
+    "The request timed out before macOS answered.": [
+        "Запрос истёк до ответа macOS.",
+        "在 macOS 回应之前请求已超时。"
+    ],
+    "LoopZ could not confirm the answer.": [
+        "LoopZ не удалось подтвердить ответ.",
+        "LoopZ 无法确认结果。"
+    ],
+    "Retry": ["Повторить", "重试"],
     "Recover": ["Восстановить", "恢复"],
     "Try again": ["Повторить попытку", "重试"],
     "Open Privacy settings": ["Настройки приватности", "隐私设置"],

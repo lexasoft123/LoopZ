@@ -410,12 +410,16 @@ std::unique_ptr<SessionHost> productionSessionHost() {
                                   engineRequirement);
 }
 std::unique_ptr<SessionHost> productionSessionHost(const std::filesystem::path& engine) {
+    return productionSessionHost(engine, engineRequirement);
+}
+std::unique_ptr<SessionHost> productionSessionHost(const std::filesystem::path& engine,
+                                                   const std::string& requirement) {
     struct passwd* user = getpwuid(getuid());
     if (!user || !user->pw_dir)
         throw std::runtime_error("The current user’s home directory is unavailable.");
     const auto support = std::filesystem::path(user->pw_dir) / "Library/Application Support/LoopZ";
     return makeSessionHost({engine, support / "routes.json", support / "Session", engineJobLabel,
                             engineControlService},
-                           engineRequirement);
+                           requirement);
 }
 } // namespace loopz::macos

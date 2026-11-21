@@ -401,6 +401,10 @@ NSDictionary* IdentityEditorMigration::snapshot() {
 }
 void IdentityEditorMigration::publish(NSString* state, NSDictionary* result) {
     model_[@"state"] = state;
+    if (pending_)
+        model_[@"pendingPhase"] = pending_[@"phase"];
+    else
+        [model_ removeObjectForKey:@"pendingPhase"];
     model_[@"busy"] =
         @([@[ @"preparing", @"asking-consent", @"migrating", @"retiring", @"rolling-back" ]
             containsObject:state]);
@@ -534,7 +538,7 @@ void IdentityEditorMigration::retireHelper(NSDictionary* proof) {
     // never consume E2 or unregister this account's legacy Login Item.
     op_.retireHelper();
 }
-void IdentityEditorMigration::retire(NSDictionary* proof) {
+void IdentityEditorMigration::retire(NSDictionary* proof, bool readOnlyResume) {
     check(identityEditorMachineVerified(proof) && finalAccountResult(pending_[@"committedResult"]));
     publish(@"retiring", proof);
     step(5, @"running");
@@ -542,7 +546,16 @@ void IdentityEditorMigration::retire(NSDictionary* proof) {
         // E2->E3 crashes and asynchronous BTM loss must not strand login.
         // Approval is non-blocking for E5, but account retirement waits for a
         // replacement that is actually enabled, or an explicit off choice.
-        targetLogin(true);
+        if (readOnlyResume) {
+            const int status = op_.loginStatus(false);
+            model_[@"loginObserved"] = observedLogin(status);
+            if (status != 1) {
+                step(2, @"needs-approval");
+                model_[@"notice"] = @{@"code" : @"login-item-approval-required", @"blocking" : @NO};
+            }
+        } else {
+            targetLogin(true);
+        }
         if (![pending_[@"loginChoice"] isEqual:@"on"] || op_.loginStatus(false) != 1) {
             // Shared Setup retirement never waits for Login Item approval.
             retireHelper(proof);
@@ -581,10 +594,11 @@ void IdentityEditorMigration::retire(NSDictionary* proof) {
     publish(@"complete", completed);
 }
 void IdentityEditorMigration::observeResult(NSDictionary* proof) {
-    if (observingMigration == this || !identityEditorMachineVerified(proof))
+    if (observingMigration == this || launchRetrying_.load() ||
+        !identityEditorMachineVerified(proof))
         return;
     std::unique_lock lock(operationMutex_, std::try_to_lock);
-    if (!lock.owns_lock() || !op_.installed())
+    if (!lock.owns_lock() || launchRetrying_.load() || !op_.installed())
         return;
     MigrationObservationScope observation(this);
     try {
@@ -592,7 +606,7 @@ void IdentityEditorMigration::observeResult(NSDictionary* proof) {
         if (pending_ && finalAccountResult(pending_[@"committedResult"])) {
             pending_[@"phase"] = @"committed";
             save();
-            retire(proof);
+            retire(proof, true);
         } else {
             retireHelper(proof);
             if (pending_) {
@@ -622,22 +636,45 @@ NSDictionary* IdentityEditorMigration::launchRetry() {
         return editorError(@"busy");
     if (!op_.installed())
         return editorError(@"wrong-location");
+    if (launchRetrying_.exchange(true))
+        return editorError(@"busy");
+    struct RetryGuard {
+        std::atomic<bool>& active;
+        ~RetryGuard() {
+            active.store(false);
+        }
+    } retryGuard{launchRetrying_};
     MigrationObservationScope observation(this);
     bool machineVerified = false;
     try {
         loadPending();
+        if (pending_)
+            publish(@"preparing");
+        else {
+            model_[@"launchRetrying"] = @YES;
+            publish(@"idle");
+        }
         if (pending_ && [pending_[@"phase"] isEqual:@"rollback"]) {
             rollback();
             publish(@"cancelled");
             return snapshot();
         }
-        NSDictionary* proof = op_.helper(@{@"version" : @1, @"action" : @"identity-status"});
+        NSDictionary* proof = nil;
+        lock.unlock();
+        try {
+            proof = op_.helper(@{@"version" : @1, @"action" : @"identity-status"});
+        } catch (...) {
+            lock.lock();
+            throw;
+        }
+        lock.lock();
+        [model_ removeObjectForKey:@"launchRetrying"];
         machineVerified = identityEditorMachineVerified(proof);
         if (machineVerified) {
             if (pending_ && finalAccountResult(pending_[@"committedResult"])) {
                 pending_[@"phase"] = @"committed";
                 save();
-                retire(proof);
+                retire(proof, true);
             } else {
                 retireHelper(proof);
                 if (pending_) {
@@ -651,15 +688,25 @@ NSDictionary* IdentityEditorMigration::launchRetry() {
                     publish(@"idle", proof);
             }
         } else if (pending_) {
-            if ([pending_[@"phase"] isEqual:@"prepared"])
+            if ([pending_[@"phase"] isEqual:@"prepared"]) {
                 model_[@"requiredConsent"] = requiredConsent();
-            publish([pending_[@"phase"] isEqual:@"committed-pending-proof"]
-                        ? @"committed-pending-proof"
-                        : @"recovery-required",
-                    proof);
+                model_[@"loginObserved"] = observedLogin(op_.loginStatus(false));
+                step(3, [model_[@"requiredConsent"] count] ? @"waiting" : @"done");
+                publish(@"awaiting-choices");
+            } else {
+                publish([pending_[@"phase"] isEqual:@"committed-pending-proof"]
+                            ? @"committed-pending-proof"
+                            : @"recovery-required",
+                        proof);
+            }
         } else
             publish(@"idle", proof);
     } catch (const std::exception& error) {
+        [model_ removeObjectForKey:@"launchRetrying"];
+        if (!pending_ && !machineVerified) {
+            publish(@"idle");
+            return snapshot();
+        }
         publish(
             machineVerified ? @"retirement-pending" : @"recovery-required", @{
                 @"ok" : @(machineVerified),
@@ -679,10 +726,14 @@ NSDictionary* IdentityEditorMigration::perform(NSDictionary* request) {
         return invalid;
     if (observingMigration == this)
         return [request[@"action"] isEqual:@"status"] ? snapshot() : editorError(@"busy");
+    if (launchRetrying_.load() && ![request[@"action"] isEqual:@"status"])
+        return editorError(@"busy");
     if ([request[@"action"] isEqual:@"status"]) {
+        if (launchRetrying_.load())
+            return snapshot();
         std::unique_lock refresh(operationMutex_, std::try_to_lock);
-        if (refresh.owns_lock() && !pending_ && [model_[@"state"] isEqual:@"idle"] &&
-            op_.installed()) {
+        if (refresh.owns_lock() && !launchRetrying_.load() && !pending_ &&
+            [model_[@"state"] isEqual:@"idle"] && op_.installed()) {
             const int legacy = op_.loginStatus(true);
             NSString* observed = observedLogin(legacy);
             NSNumber* known = @(legacy == 1 || legacy == 2);
@@ -693,8 +744,8 @@ NSDictionary* IdentityEditorMigration::perform(NSDictionary* request) {
                 publish(model_[@"state"], model_[@"result"]);
             }
         }
-        if (refresh.owns_lock() && pending_ && [pending_[@"loginChoice"] isEqual:@"on"] &&
-            op_.installed()) {
+        if (refresh.owns_lock() && !launchRetrying_.load() && pending_ &&
+            [pending_[@"loginChoice"] isEqual:@"on"] && op_.installed()) {
             const int status = op_.loginStatus(false);
             NSString* observed = observedLogin(status);
             if (![model_[@"loginObserved"] isEqual:observed]) {
@@ -718,6 +769,8 @@ NSDictionary* IdentityEditorMigration::perform(NSDictionary* request) {
         }
         return editorError(@"busy");
     }
+    if (launchRetrying_.load())
+        return editorError(@"busy");
     if (!op_.installed())
         return editorError(@"wrong-location");
     MigrationObservationScope observation(this);
@@ -738,7 +791,17 @@ NSDictionary* IdentityEditorMigration::run(NSDictionary* request) {
         if (!pending_)
             loadPending();
         if (pending_) {
-            publish(@"recovery-required", editorError(@"identity-account-pending"));
+            if ([pending_[@"phase"] isEqual:@"prepared"]) {
+                pending_[@"loginChoice"] = request[@"loginChoice"];
+                model_[@"loginChoice"] = request[@"loginChoice"];
+                save();
+                model_[@"requiredConsent"] = requiredConsent();
+                targetLogin();
+                step(3, [model_[@"requiredConsent"] count] ? @"waiting" : @"done");
+                publish(@"awaiting-choices");
+            } else {
+                publish(@"recovery-required", editorError(@"identity-account-pending"));
+            }
             return snapshot();
         }
         NSMutableArray* freshSteps = [NSMutableArray array];
@@ -795,8 +858,21 @@ NSDictionary* IdentityEditorMigration::run(NSDictionary* request) {
                 publish(@"cancelled");
                 return snapshot();
             }
-            return editorError([action isEqual:@"recover"] ? @"identity-recovery-record-missing"
-                                                           : @"identity-not-prepared");
+            if ([action isEqual:@"recover"]) {
+                publish(@"rolling-back");
+                NSDictionary* result = op_.helper(@{
+                    @"version" : @1,
+                    @"action" : @"repair",
+                    @"allowActivation" : request[@"allowActivation"] ?: @NO
+                });
+                if (!result)
+                    result = editorError(@"helper-unavailable");
+                publish(result[@"code"]
+                            ?: ([result[@"ok"] isEqual:@YES] ? @"identity-recovered" : @"failed"),
+                        result);
+                return snapshot();
+            }
+            return editorError(@"identity-not-prepared");
         }
         model_[@"requiredConsent"] = requiredConsent();
         model_[@"loginChoice"] = pending_[@"loginChoice"];
@@ -808,8 +884,16 @@ NSDictionary* IdentityEditorMigration::run(NSDictionary* request) {
         publish(@"cancelled");
         return snapshot();
     }
+    // Recovery of an interrupted update (phase "requesting") can newly require a
+    // consent kind. Its consent screen is published as "consent-required"; the user
+    // must be able to answer it. Answers are saved in the pending record and the
+    // next action is "recover", which preserves the interrupted transaction (the
+    // phase is never changed to "prepared" here).
+    const bool recoveryConsent = [pending_[@"phase"] isEqual:@"requesting"] &&
+                                 ([model_[@"state"] isEqual:@"consent-required"] ||
+                                  [model_[@"state"] isEqual:@"awaiting-choices"]);
     if ([action isEqual:@"login-choice"]) {
-        if (![pending_[@"phase"] isEqual:@"prepared"] &&
+        if (![pending_[@"phase"] isEqual:@"prepared"] && !recoveryConsent &&
             ![pending_[@"phase"] isEqual:@"account-pending"] &&
             ![pending_[@"phase"] isEqual:@"committed"] &&
             ![pending_[@"phase"] isEqual:@"committed-pending-proof"])
@@ -818,7 +902,7 @@ NSDictionary* IdentityEditorMigration::run(NSDictionary* request) {
         save();
         model_[@"loginChoice"] = request[@"loginChoice"];
         const bool choosing = [pending_[@"phase"] isEqual:@"prepared"] ||
-                              [pending_[@"phase"] isEqual:@"account-pending"];
+                              [pending_[@"phase"] isEqual:@"account-pending"] || recoveryConsent;
         if (choosing)
             targetLogin();
         publish(choosing ? @"awaiting-choices" : @"retirement-pending");
@@ -827,7 +911,7 @@ NSDictionary* IdentityEditorMigration::run(NSDictionary* request) {
     if ([action isEqual:@"ask"] || [action isEqual:@"waive"]) {
         NSString* kind = request[@"kind"];
         if ((![pending_[@"phase"] isEqual:@"prepared"] &&
-             ![pending_[@"phase"] isEqual:@"account-pending"]) ||
+             ![pending_[@"phase"] isEqual:@"account-pending"] && !recoveryConsent) ||
             ![model_[@"requiredConsent"] containsObject:kind])
             return editorError(@"invalid-identity-transition", @"kind");
         if ([action isEqual:@"waive"]) {
@@ -839,11 +923,12 @@ NSDictionary* IdentityEditorMigration::run(NSDictionary* request) {
             publish(@"asking-consent");
             step(3, @"running");
             NSDictionary* answer = op_.askConsent(kind, consentRunning_);
-            if (!consentRunning_.load()) {
-                rollback();
-                publish(@"cancelled");
-                return snapshot();
-            }
+            if (!consentRunning_.load())
+                answer = @{
+                    @"kind" : kind,
+                    @"status" : @"cancelled",
+                    @"detail" : @"The consent request was cancelled."
+                };
             NSString* status = answer[@"status"];
             if (![@[
                     @"authorized", @"denied", @"not-determined", @"restricted", @"unverified",
@@ -856,7 +941,12 @@ NSDictionary* IdentityEditorMigration::run(NSDictionary* request) {
                                 ? @"unverified"
                                 : status;
             model_[@"consent"] = consent;
-            model_[@"lastConsentResult"] = answer ?: @{};
+            // The adapter may name the kind in its own spelling (application capture
+            // is "applicationCapture" there); the editor contract is the canonical kind.
+            NSMutableDictionary* published =
+                [answer mutableCopy] ?: [NSMutableDictionary dictionary];
+            published[@"kind"] = kind;
+            model_[@"lastConsentResult"] = published;
             NSMutableDictionary* waived = [model_[@"consentWaived"] mutableCopy];
             [waived removeObjectForKey:kind];
             model_[@"consentWaived"] = waived;
@@ -872,6 +962,7 @@ NSDictionary* IdentityEditorMigration::run(NSDictionary* request) {
     check([action isEqual:@"continue"] || [action isEqual:@"recover"]);
     if ([pending_[@"phase"] isEqual:@"committed"] ||
         [pending_[@"phase"] isEqual:@"committed-pending-proof"]) {
+        publish(@"retiring");
         NSDictionary* proof = op_.helper(@{@"version" : @1, @"action" : @"identity-status"});
         if (!identityEditorMachineVerified(proof)) {
             publish(@"committed-pending-proof", proof);
@@ -990,6 +1081,11 @@ NSDictionary* IdentityEditorMigration::run(NSDictionary* request) {
         pending_[@"accountFinish"] = @YES;
         pending_[@"phase"] = @"account-pending";
         save();
+    } else if ([result[@"activationRequired"] isEqual:@YES] &&
+               ([result[@"rollbackCompleted"] isEqual:@YES] ||
+                [result[@"code"] isEqual:@"audio-update-rolled-back"])) {
+        pending_[@"phase"] = @"requesting";
+        save();
     } else if ([result[@"rollbackCompleted"] isEqual:@YES] ||
                [result[@"code"] isEqual:@"audio-update-rolled-back"]) {
         rollback();
@@ -1006,6 +1102,14 @@ NSDictionary* IdentityEditorMigration::run(NSDictionary* request) {
                 if (editorKind(kind) && ![required containsObject:kind])
                     [required addObject:kind];
             model_[@"requiredConsent"] = required;
+            if ([field isEqual:@"requiredConsent"] &&
+                [result[@"preMigrationConsentRequired"] isEqual:@YES]) {
+                NSMutableDictionary* consent = [model_[@"consent"] mutableCopy];
+                for (id kind in result[field])
+                    if (editorKind(kind))
+                        consent[kind] = @"unverified";
+                model_[@"consent"] = consent;
+            }
         }
     }
     if (pending_) {

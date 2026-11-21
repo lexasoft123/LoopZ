@@ -12,6 +12,7 @@
 #import <ServiceManagement/ServiceManagement.h>
 
 #include <atomic>
+#include <chrono>
 #include <algorithm>
 #include <set>
 #include <utility>
@@ -32,7 +33,57 @@ NSDictionary* validateIdentityMigrationBridgeRequest(NSDictionary* body) {
         };
     return validateIdentityEditorRequest(body[@"request"]);
 }
+std::string identityLogField(id value) {
+    if (![value isKindOfClass:NSString.class])
+        return "-";
+    NSString* safe =
+        [[value componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]
+            componentsJoinedByString:@" "];
+    if (safe.length > 160)
+        safe = [safe substringToIndex:160];
+    return safe.UTF8String ?: "-";
+}
+void logIdentityReply(NSDictionary* request, NSDictionary* result,
+                      std::chrono::steady_clock::time_point started) {
+    NSDictionary* detail =
+        [result[@"result"] isKindOfClass:NSDictionary.class] ? result[@"result"] : result;
+    bool failed = [result[@"ok"] isEqual:@NO] || [detail[@"ok"] isEqual:@NO] ||
+                  [result[@"state"] isEqual:@"failed"];
+    NSDictionary* consent = [result[@"lastConsentResult"] isKindOfClass:NSDictionary.class]
+                                ? result[@"lastConsentResult"]
+                                : @{};
+    if ([request[@"action"] isEqual:@"ask"] && [consent isKindOfClass:NSDictionary.class] &&
+        [@[ @"unverified", @"timeout", @"engine-unavailable" ]
+            containsObject:consent[@"status"] ?: @""]) {
+        detail = @{
+            @"code" : consent[@"status"],
+            @"detail" : consent[@"detail"] ?: @"Consent could not be verified."
+        };
+        failed = true;
+    }
+    auto line = std::string("identity reply: action=") + identityLogField(request[@"action"]) +
+                " kind=" + identityLogField(request[@"kind"]) +
+                " ok=" + (failed ? "false" : "true") + " durationMs=" +
+                std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - started)
+                                   .count()) +
+                " state=" + identityLogField(result[@"state"]) +
+                " consentStatus=" + identityLogField(consent[@"status"]) +
+                " mechanism=" + identityLogField(consent[@"launchMechanism"]) +
+                " consentDetail=" + identityLogField(consent[@"detail"]) +
+                " code=" + identityLogField(detail[@"code"]) +
+                " field=" + identityLogField(detail[@"field"]) +
+                " reason=" + identityLogField(detail[@"detail"]);
+    loopz::AppLog::shared().log(failed ? loopz::LogLevel::Warn : loopz::LogLevel::Info, "identity",
+                                line);
+}
 NSDictionary* identityMigrationResponse(NSDictionary* value) {
+    if (![value isKindOfClass:NSDictionary.class])
+        value = @{
+            @"ok" : @NO,
+            @"code" : @"identity-bridge-failed",
+            @"detail" : @"The identity update returned no response."
+        };
     NSMutableDictionary* result = [value mutableCopy];
     result[@"deviceUidGeneration"] = @LOOPZ_ID_TARGET_UID_GENERATION;
     return result;
@@ -349,6 +400,16 @@ void refreshInstallation(std::shared_ptr<Worker> state, uint64_t now) {
         if (![version isKindOfClass:NSNumber.class] ||
             CFGetTypeID((__bridge CFTypeRef)version) == CFBooleanGetTypeID() ||
             [version doubleValue] != 1 || ![operation isKindOfClass:NSString.class]) {
+            if ([operation isEqual:@"identity-migration"]) {
+                NSDictionary* request =
+                    [body[@"request"] isKindOfClass:NSDictionary.class] ? body[@"request"] : @{};
+                loopz::AppLog::shared().warn(
+                    "identity",
+                    std::string("identity request rejected: action=") +
+                        identityLogField(request[@"action"]) +
+                        " kind=" + identityLogField(request[@"kind"]) +
+                        " code=invalid-identity-request reason=Unsupported desktop message");
+            }
             reply(nil, @"Unsupported desktop message");
             return;
         }
@@ -359,54 +420,117 @@ void refreshInstallation(std::shared_ptr<Worker> state, uint64_t now) {
             return;
         }
         if ([operation isEqual:@"identity-migration"]) {
+            NSDictionary* request =
+                [body[@"request"] isKindOfClass:NSDictionary.class] ? body[@"request"] : @{};
+            loopz::AppLog::shared().info("identity",
+                                         std::string("identity request: action=") +
+                                             identityLogField(request[@"action"]) +
+                                             " kind=" + identityLogField(request[@"kind"]));
+            const auto started = std::chrono::steady_clock::now();
+            void (^identityReply)(NSDictionary*) = ^(NSDictionary* result) {
+                logIdentityReply(request, result, started);
+                reply(result, nil);
+            };
             if (!(kMigrateIdentity && targetIdentityBuild) && !_worker->identityMigrationFixture) {
-                reply(failure(@"identity-migration-disabled",
-                              @"Identity migration is disabled in this build."),
-                      nil);
+                identityReply(failure(@"identity-migration-disabled",
+                                      @"Identity migration is disabled in this build."));
                 return;
             }
             if (NSDictionary* invalid = validateIdentityMigrationBridgeRequest(body)) {
-                reply(invalid, nil);
+                identityReply(invalid);
                 return;
             }
-            NSDictionary* request = body[@"request"];
             const auto state = _worker;
+            auto performIdentity = [state](NSDictionary* value) -> NSDictionary* {
+                @try {
+                    try {
+                        return identityMigrationResponse(state->identityMigration->perform(value));
+                    } catch (const std::exception& error) {
+                        return failure(@"identity-bridge-failed", @(error.what()));
+                    } catch (...) {
+                        return failure(@"identity-bridge-failed", @"Unknown native exception.");
+                    }
+                } @catch (NSException* error) {
+                    return failure(@"identity-bridge-failed", error.reason ?: @"Native exception.");
+                }
+            };
             if ([request[@"action"] isEqual:@"status"]) {
-                reply(identityMigrationResponse(
-                          state->identityMigration->perform(@{@"action" : @"status"})),
-                      nil);
+                identityReply(performIdentity(@{@"action" : @"status"}));
                 return;
             }
             if ([request[@"action"] isEqual:@"cancel"] && state->installingAudio.load()) {
-                reply(identityMigrationResponse(state->identityMigration->perform(request)), nil);
+                NSDictionary* snapshot = state->identityMigration->snapshot();
+                if ([snapshot[@"state"] isEqual:@"asking-consent"]) {
+                    state->identityMigration->cancelConsent();
+                    identityReply(identityMigrationResponse(snapshot));
+                } else {
+                    identityReply(identityMigrationResponse(
+                        failure(@"busy", @"Audio setup is already running.")));
+                }
                 return;
             }
             if (state->installingAudio.exchange(true)) {
-                reply(
-                    identityMigrationResponse(failure(@"busy", @"Audio setup is already running.")),
-                    nil);
+                identityReply(identityMigrationResponse(
+                    failure(@"busy", @"Audio setup is already running.")));
                 return;
             }
             dispatch_async(state->setupQueue, ^{
                 @autoreleasepool {
-                    NSDictionary* result = identityMigrationResponse(
-                        state->running.load() ? state->identityMigration->perform(request)
-                                              : failure(@"unavailable", @"The editor is closing."));
+                    NSDictionary* result = nil;
+                    @try {
+                        try {
+                            result = identityMigrationResponse(
+                                state->running.load()
+                                    ? state->identityMigration->perform(request)
+                                    : failure(@"unavailable", @"The editor is closing."));
+                        } catch (const std::exception& error) {
+                            result = failure(@"identity-bridge-failed", @(error.what()));
+                        } catch (...) {
+                            result =
+                                failure(@"identity-bridge-failed", @"Unknown native exception.");
+                        }
+                    } @catch (NSException* error) {
+                        result = failure(@"identity-bridge-failed",
+                                         error.reason ?: @"Native exception.");
+                    }
                     dispatch_async(state->queue, ^{
                         state->nextInstallationCheck = 0;
                         dispatch_async(dispatch_get_main_queue(), ^{
                             state->installingAudio.store(false);
-                            if (state->running.load()) {
-                                [message.webView
-                                    callAsyncJavaScript:@"window.dispatchEvent(new "
-                                                        @"CustomEvent('loopz-identity-migration', "
-                                                        @"{detail: state}));"
-                                              arguments:@{@"state" : result}
-                                                inFrame:nil
-                                         inContentWorld:WKContentWorld.pageWorld
-                                      completionHandler:nil];
+                            @try {
+                                if (state->running.load()) {
+                                    [message.webView
+                                        callAsyncJavaScript:
+                                            @"window.dispatchEvent(new "
+                                            @"CustomEvent('loopz-identity-migration', "
+                                            @"{detail: state}));"
+                                                  arguments:@{@"state" : result}
+                                                    inFrame:nil
+                                             inContentWorld:WKContentWorld.pageWorld
+                                          completionHandler:^(id value, NSError* error) {
+                                              (void)value;
+                                              if (error)
+                                                  loopz::AppLog::shared().warn(
+                                                      "identity",
+                                                      std::string(
+                                                          "identity event failed: action=") +
+                                                          identityLogField(request[@"action"]) +
+                                                          " kind=" +
+                                                          identityLogField(request[@"kind"]) +
+                                                          " code=identity-event-failed reason=" +
+                                                          identityLogField(
+                                                              error.localizedDescription));
+                                          }];
+                                }
+                            } @catch (NSException* error) {
+                                loopz::AppLog::shared().warn(
+                                    "identity", std::string("identity event failed: action=") +
+                                                    identityLogField(request[@"action"]) +
+                                                    " kind=" + identityLogField(request[@"kind"]) +
+                                                    " code=identity-event-failed reason=" +
+                                                    identityLogField(error.reason));
                             }
-                            reply(result, nil);
+                            identityReply(result);
                         });
                     });
                 }

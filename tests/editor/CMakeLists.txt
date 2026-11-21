@@ -246,9 +246,9 @@ if(LOOPZ_BUILD_MACOS_BACKEND)
     # so the test is valid after a partial build and fails with a clear Node
     # message, not a skip, if the build step cannot produce it.
     add_test(NAME loopz-migration-ui-bridge-build
-      COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}" --target loopz-identity-editor-tests)
+      COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}" --target loopz-identity-editor-tests loopz-identity-bridge-tests)
     set_tests_properties(loopz-migration-ui-bridge-build PROPERTIES
-      FIXTURES_SETUP loopz-identity-editor-fixture TIMEOUT 900)
+      FIXTURES_SETUP loopz-identity-editor-fixture RESOURCE_LOCK loopz-fixture-build TIMEOUT 900)
     add_test(NAME loopz-migration-ui-bridge
       COMMAND "${CMAKE_COMMAND}" -E env LOOPZ_REQUIRE_BRIDGE_FIXTURE=1
         "LOOPZ_IDENTITY_EDITOR_TESTS=$<TARGET_FILE:loopz-identity-editor-tests>"
@@ -321,4 +321,29 @@ if(LOOPZ_BUILD_MACOS_BACKEND)
     loopz_desktop_permissions loopz_desktop_setup "-framework WebKit" "-framework Security"
     "-framework UniformTypeIdentifiers" "-framework ServiceManagement" "-framework CoreServices")
   add_test(NAME loopz-identity-bridge COMMAND loopz-identity-bridge-tests)
+  # Offscreen WebKit fixture injects migration state and consent; production
+  # consent host construction is covered by loopz-microphone-setup-tests.
+  add_executable(loopz-webkit-identity-bridge-tests webkit_identity_bridge_tests.mm
+    ../../native/platform/macos/desktop/editing_actions.mm
+    ../../native/platform/macos/desktop/audio_maintenance_client.mm
+    ../../native/platform/macos/desktop/bridge.mm
+    ../../native/platform/macos/desktop/app_log_bridge.mm
+    ../../native/platform/macos/desktop/release_updates.mm
+    ../../native/platform/macos/desktop/resources.mm
+    ../../native/platform/macos/desktop/login.mm
+    ../../native/platform/macos/desktop/identity_account.mm)
+  loopz_macos_objc(loopz-webkit-identity-bridge-tests)
+  loopz_test_target(loopz-webkit-identity-bridge-tests)
+  target_link_libraries(loopz-webkit-identity-bridge-tests PRIVATE loopz_app_log loopz_editor_service
+    loopz_desktop_permissions loopz_desktop_setup "-framework WebKit" "-framework Security"
+    "-framework UniformTypeIdentifiers" "-framework ServiceManagement" "-framework CoreServices")
+  add_dependencies(loopz-webkit-identity-bridge-tests loopz-interface)
+  add_test(NAME loopz-webkit-identity-bridge-build
+    COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}" --target loopz-webkit-identity-bridge-tests)
+  set_tests_properties(loopz-webkit-identity-bridge-build PROPERTIES
+    FIXTURES_SETUP loopz-webkit-identity-fixture RESOURCE_LOCK loopz-fixture-build TIMEOUT 900)
+  add_test(NAME loopz-webkit-identity-bridge
+    COMMAND "$<TARGET_FILE:loopz-webkit-identity-bridge-tests>" "${CMAKE_BINARY_DIR}/interface")
+  set_tests_properties(loopz-webkit-identity-bridge PROPERTIES
+    FIXTURES_REQUIRED loopz-webkit-identity-fixture TIMEOUT 60)
 endif()

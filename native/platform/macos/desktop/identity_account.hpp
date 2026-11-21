@@ -55,6 +55,7 @@ class IdentityEditorMigration {
   private:
     IdentityEditorOperations op_;
     std::atomic<bool> consentRunning_{true};
+    std::atomic<bool> launchRetrying_{false};
     std::mutex operationMutex_, snapshotMutex_;
     NSDictionary* published_;
     NSMutableDictionary* model_;
@@ -67,7 +68,7 @@ class IdentityEditorMigration {
     bool loadPending();
     NSArray* requiredConsent();
     void retireHelper(NSDictionary* proof);
-    void retire(NSDictionary* proof);
+    void retire(NSDictionary* proof, bool readOnlyResume = false);
     bool finalAccountResult(NSDictionary* result);
     NSDictionary* run(NSDictionary* request);
 };

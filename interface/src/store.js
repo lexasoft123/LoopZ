@@ -1,3 +1,4 @@
+import { reportPageError } from "./page-errors.js";
 import { commandsFor, project } from "./model.js";
 import { isAppearance, normalizeAppearance } from "./appearance.js";
 import { startVisiblePolling } from "./visibility.js";
@@ -300,5 +301,19 @@ export function nativeTransport(message) {
                 "Open LoopZ in its desktop application to connect to audio.",
             ),
         );
-    return bridge.postMessage(message);
+    try {
+        return Promise.resolve(bridge.postMessage(message)).catch((error) => {
+            if (message.operation !== "logs.page")
+                reportPageError(
+                    `bridge exception operation=${message.operation}: ${error}`,
+                );
+            throw error;
+        });
+    } catch (error) {
+        if (message.operation !== "logs.page")
+            reportPageError(
+                `bridge exception operation=${message.operation}: ${error}`,
+            );
+        throw error;
+    }
 }

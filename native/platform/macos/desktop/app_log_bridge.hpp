@@ -12,6 +12,7 @@
 //   logs.read      {version, operation, name}           -> {ok, name, text, truncated}
 //   logs.save      {version, operation[, session]}      -> {ok, path} | {ok:false, code}
 //   logs.note      {version, operation, level, message} -> {ok} (page records a UI action)
+//   logs.page      {version, operation, message}        -> {ok} (rate-limited page errors)
 //   logs.unwatch   {version, operation}                 -> {ok}
 // Every failure is {ok:false, code, detail}; none throws or rejects the reply.
 namespace loopz::macos {

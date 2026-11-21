@@ -433,6 +433,44 @@ void rollbackAndRetirement() {
                f.helperRemovals == 1); // Shared helper only in a dormant account.
     }
 }
+void committedStatusPublishesBusy() {
+    for (bool pendingProof : {false, true}) {
+        for (bool throws : {false, true}) {
+            Fixture f;
+            if (pendingProof) {
+                NSMutableDictionary* result = [helperReply(@"migrate-success") mutableCopy];
+                result[@"identityMachineMigrated"] = @NO;
+                result[@"targetIdentityVerified"] = @NO;
+                f.helperResult = result;
+            } else {
+                f.afterRegister = 2;
+            }
+            IdentityEditorMigration* current = nullptr;
+            bool checking = false;
+            auto helper = f.op.helper;
+            f.op.helper = [&](NSDictionary* request) -> NSDictionary* {
+                if (checking && [request[@"action"] isEqual:@"identity-status"]) {
+                    NSDictionary* state = current->snapshot();
+                    assert([state[@"state"] isEqual:@"retiring"] && [state[@"busy"] boolValue]);
+                    if (throws)
+                        throw std::runtime_error("status fixture failure");
+                }
+                return helper(request);
+            };
+            auto m = f.migration();
+            current = m.get();
+            prepare(*m);
+            NSDictionary* first = proceed(*m);
+            assert([first[@"state"] isEqual:(pendingProof ? @"committed-pending-proof"
+                                                          : @"login-item-approval-required")]);
+            f.target = 1;
+            checking = true;
+            NSDictionary* result = proceed(*m);
+            assert([result[@"state"] isEqual:(throws ? @"failed" : @"complete")]);
+            assert(![result[@"busy"] boolValue]);
+        }
+    }
+}
 void reviewRegressions() {
     {
         Fixture f;
@@ -531,7 +569,8 @@ void reviewRegressions() {
         f.afterRegister = 3;
         auto m = f.migration();
         auto result = m->launchRetry();
-        assert([result[@"state"] isEqual:@"login-item-unavailable"]);
+        assert([result[@"state"] isEqual:@"login-item-approval-required"]);
+        assert(f.target == 0 && f.registrations == 1);
         assert([result[@"loginChoice"] isEqual:@"on"] && f.legacyRemovals == 0 &&
                fs::exists(f.op.pending));
         assert([result[@"result"][@"identityMigrated"] isEqual:@YES] &&
@@ -678,14 +717,17 @@ void cancelDuringConsent() {
     std::thread ask([&] {
         @autoreleasepool {
             assert([m->perform(@{@"action" : @"ask", @"kind" : @"microphone"})[@"state"]
-                isEqual:@"cancelled"]);
+                isEqual:@"awaiting-choices"]);
         }
     });
     assert(dispatch_semaphore_wait(entered, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) == 0);
     assert([m->perform(@{@"action" : @"status"})[@"state"] isEqual:@"asking-consent"]);
     m->perform(@{@"action" : @"cancel"});
     ask.join();
-    assert(!f.requests && f.targetRemovals == 1 && !f.legacyRemovals && !fs::exists(f.op.pending));
+    assert(!f.requests && f.targetRemovals == 0 && !f.legacyRemovals && fs::exists(f.op.pending));
+    assert([m->snapshot()[@"consent"][@"microphone"] isEqual:@"unverified"]);
+    assert([m->perform(@{@"action" : @"cancel"})[@"state"] isEqual:@"cancelled"]);
+    assert(!fs::exists(f.op.pending) && f.targetRemovals == 1);
 }
 void pendingSafety() {
     for (int kind : {0, 1, 2}) {
@@ -772,18 +814,166 @@ void validation() {
     assert([initial[@"legacyLoginKnown"] isEqual:@NO]);
     assert([initial[@"legacyLoginObserved"] isEqual:@"unavailable"]);
     assert([initial[@"loginChoice"] isEqual:@"on"]);
-    assert([m->perform(@{@"action" : @"recover"})[@"code"]
-        isEqual:@"identity-recovery-record-missing"]);
     assert(f.requests == 0 && f.registrations == 0);
     assert([m->perform(@{@"action" : @"continue"})[@"code"] isEqual:@"identity-not-prepared"]);
     prepare(*m);
     assert([m->perform(@{@"action" : @"ask", @"kind" : @"microphone"})[@"code"]
         isEqual:@"invalid-identity-transition"]);
-    assert([prepare(*m)[@"state"] isEqual:@"recovery-required"]);
+    assert([prepare(*m)[@"state"] isEqual:@"awaiting-choices"]);
     assert(identityLegacyLoginExit(true, false, false));
     assert(identityLegacyLoginExit(false, true, true));
     assert(!identityLegacyLoginExit(false, true, false));
     assert(!identityLegacyLoginExit(false, false, true));
+}
+void seamRegressions() {
+    {
+        Fixture f;
+        f.verified = false;
+        f.required = @[ @"microphone" ];
+        {
+            auto m = f.migration();
+            prepare(*m, @"off");
+            m->perform(@{@"action" : @"waive", @"kind" : @"microphone"});
+        }
+        auto resumed = f.migration();
+        NSDictionary* state = resumed->launchRetry();
+        assert([state[@"state"] isEqual:@"awaiting-choices"]);
+        assert([state[@"pendingPhase"] isEqual:@"prepared"]);
+        assert([state[@"loginChoice"] isEqual:@"off"]);
+        assert([state[@"consentWaived"][@"microphone"] isEqual:@YES]);
+        assert(f.registrations == 0 && f.targetRemovals == 0);
+        assert([resumed->perform(@{@"action" : @"ask", @"kind" : @"microphone"})[@"state"]
+            isEqual:@"awaiting-choices"]);
+        assert([prepare(*resumed, @"on")[@"loginChoice"] isEqual:@"on"]);
+        assert(f.registrations == 1);
+    }
+    {
+        Fixture f;
+        f.verified = false;
+        {
+            auto m = f.migration();
+            prepare(*m, @"on");
+        }
+        const int before = f.registrations;
+        f.target = 0; // User removed the item before relaunch.
+        auto resumed = f.migration();
+        NSDictionary* state = resumed->launchRetry();
+        assert([state[@"state"] isEqual:@"awaiting-choices"]);
+        assert([state[@"loginObserved"] isEqual:@"not-registered"]);
+        assert(f.target == 0 && f.registrations == before);
+        proceed(*resumed);
+        assert(f.registrations == before + 1);
+    }
+    {
+        Fixture f;
+        f.helperResult = @{
+            @"ok" : @NO,
+            @"code" : @"consent-reprompt-expected",
+            @"preMigrationConsentRequired" : @YES,
+            @"requiredConsent" : @[ @"microphone" ]
+        };
+        auto m = f.migration();
+        prepare(*m);
+        NSDictionary* state = proceed(*m);
+        assert([state[@"pendingPhase"] isEqual:@"prepared"]);
+        assert([state[@"requiredConsent"] containsObject:@"microphone"]);
+        assert([state[@"consent"][@"microphone"] isEqual:@"unverified"]);
+        assert([m->perform(@{@"action" : @"ask", @"kind" : @"microphone"})[@"state"]
+            isEqual:@"awaiting-choices"]);
+    }
+    {
+        Fixture f;
+        f.helperResult = @{
+            @"ok" : @NO,
+            @"code" : @"activation-required",
+            @"activationRequired" : @YES,
+            @"rollbackCompleted" : @YES
+        };
+        auto m = f.migration();
+        prepare(*m);
+        NSDictionary* state = proceed(*m);
+        assert([state[@"pendingPhase"] isEqual:@"requesting"] && fs::exists(f.op.pending));
+        f.helperResult =
+            @{@"ok" : @YES,
+              @"code" : @"identity-recovered",
+              @"rollbackCompleted" : @YES};
+        m->perform(@{@"action" : @"recover", @"allowActivation" : @YES});
+        assert([f.sent[@"action"] isEqual:@"repair"] && [f.sent[@"allowActivation"] isEqual:@YES]);
+        assert(!fs::exists(f.op.pending));
+    }
+    {
+        Fixture f;
+        f.helperResult =
+            @{@"ok" : @NO,
+              @"code" : @"activation-required",
+              @"activationRequired" : @YES};
+        auto m = f.migration();
+        NSDictionary* result = m->perform(@{@"action" : @"recover", @"allowActivation" : @NO});
+        assert([result[@"state"] isEqual:@"activation-required"]);
+        assert([f.sent[@"action"] isEqual:@"repair"] && [f.sent[@"allowActivation"] isEqual:@NO]);
+    }
+    {
+        Fixture f;
+        f.verified = false;
+        {
+            auto prepared = f.migration();
+            prepare(*prepared);
+        }
+        auto entered = dispatch_semaphore_create(0);
+        auto release = dispatch_semaphore_create(0);
+        auto helper = f.op.helper;
+        f.op.helper = [helper, entered, release](NSDictionary* request) {
+            if ([request[@"action"] isEqual:@"identity-status"]) {
+                dispatch_semaphore_signal(entered);
+                dispatch_semaphore_wait(release, DISPATCH_TIME_FOREVER);
+            }
+            return helper(request);
+        };
+        auto resumed = f.migration();
+        std::thread retry([&] {
+            @autoreleasepool {
+                resumed->launchRetry();
+            }
+        });
+        assert(dispatch_semaphore_wait(entered, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) ==
+               0);
+        NSDictionary* pending = resumed->perform(@{@"action" : @"status"});
+        assert([pending[@"state"] isEqual:@"preparing"] &&
+               [pending[@"pendingPhase"] isEqual:@"prepared"]);
+        dispatch_semaphore_signal(release);
+        retry.join();
+        assert([resumed->snapshot()[@"state"] isEqual:@"awaiting-choices"]);
+    }
+    {
+        Fixture f;
+        auto entered = dispatch_semaphore_create(0);
+        auto release = dispatch_semaphore_create(0);
+        auto helper = f.op.helper;
+        f.op.helper = [helper, entered, release](NSDictionary* request) {
+            if ([request[@"action"] isEqual:@"identity-status"]) {
+                dispatch_semaphore_signal(entered);
+                dispatch_semaphore_wait(release, DISPATCH_TIME_FOREVER);
+            }
+            return helper(request);
+        };
+        auto m = f.migration();
+        std::thread retry([&] {
+            @autoreleasepool {
+                m->launchRetry();
+            }
+        });
+        assert(dispatch_semaphore_wait(entered, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) ==
+               0);
+        NSDictionary* healthy = m->perform(@{@"action" : @"status"});
+        assert([healthy[@"state"] isEqual:@"idle"] && [healthy[@"launchRetrying"] isEqual:@YES]);
+        assert([m->perform(@{@"action" : @"prepare", @"loginChoice" : @"on"})[@"code"]
+            isEqual:@"busy"]);
+        m->observeResult(proof());
+        assert(f.helperRemovals == 0);
+        dispatch_semaphore_signal(release);
+        retry.join();
+        assert(![m->snapshot()[@"state"] isEqual:@"preparing"]);
+    }
 }
 int fixtureRunner() {
     Fixture f;
@@ -816,7 +1006,9 @@ int main(int argc, char** argv) {
         pendingSafety();
         corruptReplyMetadata();
         cancelDuringConsent();
+        committedStatusPublishesBusy();
         reviewRegressions();
+        seamRegressions();
         std::puts("PASS: editor E1-E7, all Login Item statuses, per-kind consent, final helper "
                   "states, rollback and launch recovery");
     }
