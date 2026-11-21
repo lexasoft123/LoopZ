@@ -719,30 +719,13 @@
         "Чтобы продолжить, разрешите LoopZ Engine использовать звук приложений.",
         "请允许 LoopZ Engine 使用应用音频以继续。"
     ],
-    "Update anyway. Microphone sources stay silent until you allow LoopZ Engine in Privacy settings.": [
-        "Всё равно обновить. Источники с микрофона останутся без звука, пока вы не разрешите LoopZ Engine в настройках конфиденциальности.",
-        "仍然更新。在你于“隐私”设置中允许 LoopZ Engine 之前，麦克风音源将保持静音。"
-    ],
-    "Update anyway. App audio sources stay silent until you allow LoopZ Engine in Privacy settings.": [
-        "Всё равно обновить. Источники звука приложений останутся без звука, пока вы не разрешите LoopZ Engine в настройках конфиденциальности.",
-        "仍然更新。在你于“隐私”设置中允许 LoopZ Engine 之前，应用音频音源将保持静音。"
-    ],
     "Reload audio to finish. Sound from all apps pauses briefly.": [
         "Перезагрузите аудио, чтобы завершить. Звук всех приложений ненадолго прервётся.",
         "重新加载音频以完成。所有应用的声音会短暂暂停。"
     ],
-    "Reload audio to finish": ["Перезагрузить аудио", "重新加载音频以完成"],
     "Allow LoopZ in Login Items to start it at login.": [
         "Разрешите LoopZ в пунктах входа, чтобы он запускался при входе.",
         "请在“登录项”中允许 LoopZ，以便登录时启动。"
-    ],
-    "Continue without start at login": [
-        "Продолжить без запуска при входе",
-        "继续，不在登录时启动"
-    ],
-    "Open Login Items settings": [
-        "Открыть настройки пунктов входа",
-        "打开登录项设置"
     ],
     "macOS could not add LoopZ to Login Items. You can turn it on later in Settings.": [
         "macOS не удалось добавить LoopZ в пункты входа. Вы можете включить это позже в настройках.",
@@ -800,18 +783,6 @@
     "Microphone": ["Микрофон", "麦克风"],
     "App audio": ["Звук приложений", "应用音频"],
     "Allowed": ["Разрешено", "已允许"],
-    "Update anyway chosen": [
-        "Выбрано «Всё равно обновить»",
-        "已选择“仍然更新”"
-    ],
-    "Turned off in Privacy settings": [
-        "Отключено в настройках конфиденциальности",
-        "已在“隐私”设置中关闭"
-    ],
-    "LoopZ could not check this. Try again.": [
-        "LoopZ не удалось это проверить. Повторите попытку.",
-        "LoopZ 无法检查此项。请重试。"
-    ],
     "Not asked yet": ["Ещё не запрашивалось", "尚未请求"],
     "Allow the setup helper": ["Разрешить помощник настройки", "允许设置助手"],
     "Prepare this account": ["Подготовить эту учётную запись", "准备此账户"],
@@ -833,14 +804,9 @@
     "Update steps": ["Шаги обновления", "更新步骤"],
     "Continue": ["Продолжить", "继续"],
     "Update LoopZ": ["Обновить LoopZ", "更新 LoopZ"],
-    "Ask now": ["Запросить сейчас", "立即请求"],
-    "Retry": ["Повторить", "重试"],
     "Recover": ["Восстановить", "恢复"],
     "Try again": ["Повторить попытку", "重试"],
-    "Open Privacy settings": [
-        "Открыть настройки конфиденциальности",
-        "打开隐私设置"
-    ],
+    "Open Privacy settings": ["Настройки приватности", "隐私设置"],
     "Allow the LoopZ setup helper in System Settings, then continue.": [
         "Разрешите помощник настройки LoopZ в системных настройках, затем продолжите.",
         "请在“系统设置”中允许 LoopZ 设置助手，然后继续。"
@@ -869,5 +835,40 @@
     "LoopZ could not find the record of the interrupted update. Quit LoopZ and open it again to continue.": [
         "LoopZ не нашёл запись о прерванном обновлении. Закройте LoopZ и откройте его снова, чтобы продолжить.",
         "LoopZ 找不到被中断更新的记录。请退出 LoopZ 并重新打开以继续。"
+    ],
+    "If you skip, microphone sources stay silent until you allow LoopZ Engine in Privacy settings.": [
+        "Если пропустить, источники с микрофона останутся без звука, пока вы не разрешите LoopZ Engine в настройках конфиденциальности.",
+        "如果跳过，在你于“隐私”设置中允许 LoopZ Engine 之前，麦克风音源将保持静音。"
+    ],
+    "If you skip, app audio sources stay silent until you allow LoopZ Engine in Privacy settings.": [
+        "Если пропустить, источники звука приложений останутся без звука, пока вы не разрешите LoopZ Engine в настройках конфиденциальности.",
+        "如果跳过，在你于“隐私”设置中允许 LoopZ Engine 之前，应用音频音源将保持静音。"
+    ],
+    "Not allowed": ["Не разрешено", "未允许"],
+    "Couldn't verify": ["Не удалось проверить", "无法验证"],
+    "Allow": ["Разрешить", "允许"],
+    "Skip for now": ["Пропустить", "暂时跳过"],
+    "Open Login Items": ["Пункты входа", "登录项"],
+    "Keep it off": ["Оставить выключенным", "保持关闭"],
+    "Reload audio": ["Перезагрузить аудио", "重新加载音频"],
+    "Allow microphone": ["Разрешить микрофон", "允许麦克风"],
+    "Try microphone again": ["Повторить попытку для микрофона", "重试麦克风"],
+    "Skip microphone for now": ["Пока пропустить микрофон", "暂时跳过麦克风"],
+    "Open microphone privacy settings": [
+        "Открыть настройки приватности микрофона",
+        "打开麦克风隐私设置"
+    ],
+    "Allow app audio": ["Разрешить звук приложений", "允许应用音频"],
+    "Try app audio again": [
+        "Повторить попытку для звука приложений",
+        "重试应用音频"
+    ],
+    "Skip app audio for now": [
+        "Пока пропустить звук приложений",
+        "暂时跳过应用音频"
+    ],
+    "Open app audio privacy settings": [
+        "Открыть настройки приватности звука приложений",
+        "打开应用音频隐私设置"
     ]
 }

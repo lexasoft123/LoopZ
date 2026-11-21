@@ -54,6 +54,25 @@ export const screens = [
         false,
     ],
     [
+        "consent-pending",
+        base("awaiting-choices", { ...prepared, legacyLoginKnown: true }),
+        "consent-reprompt-expected",
+        false,
+    ],
+    [
+        "consent-allowed",
+        base("awaiting-choices", {
+            ...prepared,
+            legacyLoginKnown: true,
+            consent: {
+                microphone: "authorized",
+                "application-capture": "authorized",
+            },
+        }),
+        "consent-reprompt-expected",
+        false,
+    ],
+    [
         "sheet-denied",
         base("awaiting-choices", {
             ...prepared,
@@ -273,14 +292,14 @@ await show(find("sheet-prepared")[1], "consent-reprompt-expected", "sheet-prepar
 check(text().includes("We could not read your previous setting."), "An unreadable previous login setting is explained after prepare");
 check(text().includes("Other accounts on this Mac need to open LoopZ once"), "Dormant accounts are noted");
 check(button("Update LoopZ").disabled, "Update is disabled while a required kind is neither allowed nor waived");
-check(text().includes("LoopZ could not check this. Try again.") && !text().includes("Turned off in Privacy settings"), "Unverified is not presented as denied");
-check(button("Retry") && !text().includes("Open Privacy settings"), "Unverified offers Retry and no denial path");
+check(text().includes("Couldn't verify") && !text().includes("Not allowed"), "Unverified is not presented as denied");
+check(button("Try again") && !text().includes("Open Privacy settings"), "Unverified offers Try again and no denial path");
 await sleep(500);
 check((await migrationCommands()).length === 1, "A new state does not send another request by itself");
-button("Retry").click();
+button("Try again").click();
 await until(async () => (await migrationCommands()).length === 2);
 sent = await migrationCommands();
-check(same(sent[1], {action: "ask", kind: "microphone"}), "Retry asks only the microphone kind");
+check(same(sent[1], {action: "ask", kind: "microphone"}), "Try again asks only the microphone kind");
 
 // 3. A per-kind waiver, then update (no activation without its own click).
 const ready = structuredClone(find("sheet-prepared")[1]);
@@ -316,19 +335,19 @@ entry = find("activation-required");
 await show(entry[1], entry[2], "activation-required");
 await sleep(350);
 check((await migrationCommands()).length === 5, "Activation waits for its own click");
-button("Reload audio to finish").click();
+button("Reload audio").click();
 await until(async () => (await migrationCommands()).length === 6);
 check(same((await migrationCommands())[5], {action: "recover", allowActivation: true}), "Reload audio sends the explicit activation");
 
 // 5. Login Items approval after commit keeps the editor usable.
 entry = find("login-approval");
 await show(entry[1], entry[2], "login-approval", true);
-check(text().includes("Allow LoopZ in Login Items to start it at login.") && button("Open Login Items settings") && button("Continue") && button("Continue without start at login"), "Login Items approval offers settings, Continue and continue without start at login");
+check(text().includes("Allow LoopZ in Login Items to start it at login.") && button("Open Login Items") && button("Continue") && button("Keep it off"), "Login Items approval offers settings, Continue and continue without start at login");
 check(!screen("sheet") && text().includes("Routing"), "Login Items approval does not block the routing editor");
-button("Continue without start at login").click();
+button("Keep it off").click();
 await until(async () => (await migrationCommands()).length === 8);
 sent = await migrationCommands();
-check(sent[6].action === "login-choice" && sent[6].loginChoice === "off" && sent[7].action === "continue", "Continue without start at login records off, then continues");
+check(sent[6].action === "login-choice" && sent[6].loginChoice === "off" && sent[7].action === "continue", "Keep it off records off, then continues");
 
 // 5b. Review fixes: recorded login choice, Ask cancellation, one request per click.
 const base_ = state => ({version: 1, state, busy: false, loginChoice: "on", legacyLoginKnown: false, requiredConsent: [], consent: {}, consentWaived: {}, steps: []});
@@ -366,10 +385,10 @@ asking.consent = {};
 asking.consentWaived = {};
 await fixture({...legacy(asking, "consent-reprompt-expected"), identityReplyDelay: 1.2});
 await sleep(400);
-button("Ask now").click();
+button("Allow").click();
 await until(async () => (await since(mark)).length === 1);
 await sleep(150);
-check([...document.querySelectorAll("button")].filter(item => ["Ask now", "Retry"].includes(item.textContent.trim())).every(item => item.disabled), "Pending disables the Ask buttons");
+check([...document.querySelectorAll("button")].filter(item => ["Allow", "Try again"].includes(item.textContent.trim())).every(item => item.disabled), "Pending disables the Ask buttons");
 const asked = structuredClone(asking);
 asked.state = "asking-consent";
 asked.busy = true;
@@ -420,6 +439,67 @@ await fixture(legacy(find("recovery")[1], find("recovery")[2]));
 await show(find("required")[1], "identity-migration-required", "sheet");
 check(!text().includes("could not find the record"), "A new state clears the missing-record message");
 
+// 5d. Per-kind accessibility and real Skip/Allow clicks.
+const pendingState = find("consent-pending")[1];
+const byLabel = label => document.querySelector('[aria-label="' + label + '"]');
+const liveOf = kind => document.querySelector('[data-kind="' + kind + '"] [role="status"]');
+const kinds = ["microphone", "application-capture"];
+await show(pendingState, "consent-reprompt-expected", "sheet-prepared");
+for (const kind of kinds) {
+    const group = document.querySelector('[role="group"][data-kind="' + kind + '"]');
+    check(group && document.getElementById(group.getAttribute("aria-labelledby"))?.textContent.trim() === (kind === "microphone" ? "Microphone" : "App audio"), kind + " row is a group named by its heading");
+}
+check(byLabel("Allow microphone") && byLabel("Allow app audio") && byLabel("Skip microphone for now") && byLabel("Skip app audio for now"), "Buttons carry kind-specific accessible names");
+check(byLabel("Allow microphone").textContent.trim() === "Allow" && byLabel("Skip app audio for now").textContent.trim() === "Skip for now", "Visible captions stay short");
+check(liveOf("microphone").getAttribute("aria-live") === "polite" && liveOf("microphone").textContent.trim() === "Microphone: Not asked yet", "Each row has a polite live region naming kind and state");
+// Skip microphone: one waive, double-click safe, the other kind untouched.
+mark = (await migrationCommands()).length;
+byLabel("Skip microphone for now").click();
+byLabel("Skip microphone for now")?.click();
+await sleep(400);
+let sentNow = await since(mark);
+check(sentNow.length === 1 && same(sentNow[0], {action: "waive", kind: "microphone"}), "Skip microphone sends exactly one waive for microphone, even on a double click");
+mark += 1;
+const micSkipped = structuredClone(pendingState);
+micSkipped.consentWaived = {microphone: true};
+await show(micSkipped, "consent-reprompt-expected", "sheet-prepared");
+check(liveOf("microphone").textContent.trim() === "Microphone: Skipped", "The live region announces Skipped for the microphone");
+check(liveOf("application-capture").textContent.trim() === "App audio: Not asked yet" && byLabel("Skip app audio for now") && !byLabel("Skip microphone for now"), "App audio is unaffected by skipping the microphone");
+// Skip app audio separately.
+byLabel("Skip app audio for now").click();
+byLabel("Skip app audio for now")?.click();
+await sleep(400);
+sentNow = await since(mark);
+check(sentNow.length === 1 && same(sentNow[0], {action: "waive", kind: "application-capture"}), "Skip app audio sends exactly one waive for application-capture");
+mark += 1;
+const bothSkipped = structuredClone(micSkipped);
+bothSkipped.consentWaived = {microphone: true, "application-capture": true};
+await show(bothSkipped, "consent-reprompt-expected", "sheet-prepared");
+check(liveOf("application-capture").textContent.trim() === "App audio: Skipped", "The live region announces Skipped for app audio");
+// Allow: one ask per click, double-click safe, pending disables every row.
+await fixture({...legacy(pendingState, "consent-reprompt-expected"), identityReplyDelay: 1.0});
+await sleep(400);
+mark = (await migrationCommands()).length;
+byLabel("Allow app audio").click();
+byLabel("Allow app audio").click();
+await sleep(200);
+check([byLabel("Allow microphone"), byLabel("Allow app audio"), byLabel("Skip microphone for now"), byLabel("Skip app audio for now")].every(button => button.disabled), "Pending disables Allow and Skip on every row");
+await sleep(1200);
+sentNow = await since(mark);
+check(sentNow.length === 1 && same(sentNow[0], {action: "ask", kind: "application-capture"}), "Allow sends exactly one ask for its own kind, even on a double click");
+check(![byLabel("Allow microphone"), byLabel("Skip microphone for now")].some(button => button.disabled), "The rows are usable again once the request settles");
+// Live region follows a status change (unverified, then denied).
+const states = [["unverified", "Microphone: Couldn't verify"], ["denied", "Microphone: Not allowed"], ["authorized", "Microphone: Allowed"]];
+for (const [status, expected] of states) {
+    const next = structuredClone(pendingState);
+    next.consent = {microphone: status};
+    await fixture({...legacy(next, "consent-reprompt-expected"), identityReplyDelay: 0});
+    await until(() => liveOf("microphone")?.textContent.trim() === expected);
+    checks.push("Live region announces " + expected);
+}
+await fixture({...legacy(pendingState, "consent-reprompt-expected"), identityReplyDelay: 0});
+await sleep(300);
+
 // 6. Settings row: on, needs approval, off.
 const rows = [[{registered: true, available: true}, "On"], [{registered: false, requiresApproval: true, available: true}, "Needs approval"], [{registered: false, available: true}, "Off"]];
 button("Settings").click();
@@ -444,7 +524,7 @@ const shots = (language) => `${helpers}
 await until(() => document.querySelector(".lz-window"));
 const live = await state();
 const screens = ${JSON.stringify(screens)};
-const englishTable = ["LoopZ has a new app identity", "Start LoopZ at login.", "Finish updating LoopZ", "Ask now", "Update LoopZ", "Open Login Items settings", "Reload audio to finish", "Sign out of", "up to date"];
+const englishTable = ["LoopZ has a new app identity", "Start LoopZ at login.", "Finish updating LoopZ", "Skip for now", "Update LoopZ", "Open Login Items", "Keep it off", "Sign out of", "up to date"];
 for (const [name, migration, probe, connected] of screens) {
     const envelope = structuredClone(live);
     envelope.identityMigration = migration;
@@ -453,18 +533,172 @@ for (const [name, migration, probe, connected] of screens) {
     envelope.connection = {connected, ready: connected};
     if (!connected) envelope.snapshot = null;
     await fixture(envelope);
-    const expected = {required: "sheet", "required-device-warning": "sheet", "sheet-denied": "sheet-prepared", "waiver-required": "sheet-prepared"}[name] || name;
+    const expected = {required: "sheet", "required-device-warning": "sheet", "sheet-denied": "sheet-prepared", "consent-pending": "sheet-prepared", "consent-allowed": "sheet-prepared", "waiver-required": "sheet-prepared"}[name] || name;
     await until(() => document.querySelector('[data-screen="' + expected + '"]'));
     await sleep(400);
     ${language === "en" ? "" : `check(!englishTable.some(phrase => text().includes(phrase)), "${language} screen " + name + " has no untranslated table copy");`}
+    for (const control of document.querySelectorAll(".lz-migration button, .lz-mig-actions > *, [data-screen] .lz-mig-actions button")) {
+        const rect = control.getBoundingClientRect();
+        check(control.scrollWidth <= control.clientWidth + 1 && rect.height < 46, "${language} " + name + " button does not wrap or overflow: " + control.textContent.trim());
+    }
     const box = (document.querySelector('[data-screen="' + expected + '"]')).getBoundingClientRect();
     check(box.width > 0 && box.right <= window.innerWidth + 1, "${language} " + name + " fits the minimum window width");
     const reply = await window.webkit.messageHandlers.fixture.postMessage({operation: "screenshot", name: "wp7-${language}-" + name});
+    if (name === "sheet-prepared" || name === "consent-pending") {
+        const sheet = document.querySelector('[data-screen="sheet-prepared"]');
+        sheet.scrollTop = sheet.scrollHeight;
+        await sleep(300);
+        const steps = [...sheet.querySelectorAll(".lz-mig-steps li")];
+        const footer = sheet.querySelector(".lz-mig-footer").getBoundingClientRect();
+        const last = steps[steps.length - 1].getBoundingClientRect();
+        check(last.bottom <= footer.top + 1, "${language} " + name + " last step row is fully above the footer at the end of the scroll");
+        const bottom = await window.webkit.messageHandlers.fixture.postMessage({operation: "screenshot", name: "wp7-${language}-" + name + "-bottom"});
+        check(bottom.ok === true, "bottom screenshot " + name);
+        sheet.scrollTop = 0;
+    }
     check(reply.ok === true, "screenshot wp7-${language}-" + name);
 }
 return {checks, screens: screens.length};
 `;
 
+// Keyboard focus scenarios run as their own profile: a scenario has a 30 s cap.
+const focusTests = (language) => `${helpers}
+await until(() => document.querySelector(".lz-window"));
+const live = await state();
+const screens = ${JSON.stringify(screens)};
+try {
+// Keyboard focus after consent transitions: REAL Enter/Space/Tab key events.
+// Focus is placed once, when the request settles, and only if it is still on
+// the originating control or on <body>; it is never taken from another control.
+const keyPress = async (key, shift = false) => {
+    const reply = await window.webkit.messageHandlers.fixture.postMessage({operation: "native-key", key, shift, command: false});
+    check(reply.ok === true, "${language} native " + key + " delivered");
+};
+const consentEnv = (consent, waived, extra = {}) => {
+    const envelope = structuredClone(live);
+    envelope.installation = installedParts();
+    envelope.installation.identityMigrationState = "consent-reprompt-expected";
+    envelope.identityMigration = {version: 1, state: "awaiting-choices", busy: false, loginChoice: "on", legacyLoginKnown: true, requiredConsent: ["microphone", "application-capture"], consent, consentWaived: waived, steps: [], result: {}};
+    envelope.connection = {connected: false, ready: false};
+    envelope.snapshot = null;
+    return Object.assign(envelope, extra);
+};
+const legacyEnv = () => { const envelope = structuredClone(live); envelope.installation = installedParts(); return envelope; };
+const control = (kind, act) => document.querySelector('[data-kind="' + kind + '"] [data-act="' + act + '"]');
+const rowOf = element => element?.closest("[data-kind]")?.dataset.kind || null;
+const cancelButton = () => [...document.querySelectorAll(".lz-mig-footer button")].find(item => item.hasAttribute("data-mig-cancel"));
+const logsLink = () => [...document.querySelectorAll(".lz-mig-footer button")].at(-1);
+const counted = async () => (await migrationCommands()).length;
+const goToCancel = async () => {
+    logsLink().focus();
+    await keyPress("Tab", true);
+    check(document.activeElement === cancelButton(), "${language} a real Shift+Tab reaches Cancel");
+};
+// One keyboard-driven transition. The reply is delayed so that the refreshed
+// state (after) is already rendered when the request settles, as in the app.
+const transition = async (before, after, kind, act, key, expectedAction) => {
+    await fixture(consentEnv(...before, {identityReplyDelay: 0.8}));
+    await until(() => control(kind, act));
+    await sleep(300);
+    const start = await counted();
+    control(kind, act).focus();
+    await keyPress(key);
+    await until(async () => (await counted()) === start + 1);
+    const request = (await migrationCommands())[start];
+    check(request.action === expectedAction && request.kind === kind, "${language} " + key + " on " + act + " (" + kind + ") sent one " + expectedAction);
+    await fixture(consentEnv(...after, {identityReplyDelay: 0}));
+    await sleep(1200);
+    return start + 1;
+};
+await fixture(consentEnv({}, {}));
+await until(() => control("microphone", "skip"));
+await sleep(400);
+// a) Skip (microphone): the Skip control disappears; focus stays in the row.
+await transition([{}, {}], [{}, {microphone: true}], "microphone", "skip", "Enter", "waive");
+check(document.activeElement !== document.body && rowOf(document.activeElement) === "microphone", "${language} focus stays in the microphone row after Skip");
+// b) Space on Allow (microphone) then authorized: no controls left, so the heading.
+await transition([{}, {microphone: true}], [{microphone: "authorized"}, {}], "microphone", "allow", "Space", "ask");
+check(document.activeElement?.hasAttribute("data-mig-heading") && rowOf(document.activeElement) === "microphone", "${language} focus moves to the microphone heading when its controls are gone");
+// c) Allow (app audio) becomes Try again: the same control keeps focus.
+await transition([{microphone: "authorized"}, {}], [{microphone: "authorized", "application-capture": "unverified"}, {}], "application-capture", "allow", "Enter", "ask");
+check(document.activeElement === control("application-capture", "allow"), "${language} the surviving Try again control keeps focus");
+// d) Skip (app audio) resolves every row: Update takes focus.
+await transition([{microphone: "authorized", "application-capture": "unverified"}, {}], [{microphone: "authorized", "application-capture": "unverified"}, {"application-capture": true}], "application-capture", "skip", "Space", "waive");
+check(document.activeElement?.hasAttribute("data-mig-update") && !document.activeElement.disabled, "${language} focus lands on Update when every row is resolved");
+// e) No theft: while the request is pending the user Shift+Tabs to Cancel.
+await fixture(consentEnv({}, {}, {identityReplyDelay: 0.8}));
+await until(() => control("microphone", "skip"));
+await sleep(400);
+let start = await counted();
+control("microphone", "skip").focus();
+await keyPress("Enter");
+await until(async () => (await counted()) === start + 1);
+await goToCancel();
+await fixture(consentEnv({}, {microphone: true}, {identityReplyDelay: 0}));
+await sleep(1200);
+check(document.activeElement === cancelButton(), "${language} a settled reply does not pull focus back from Cancel");
+// f) Unchanged reply: focus returns to the originating control, once.
+await fixture(consentEnv({}, {}, {identityReplyDelay: 0}));
+await until(() => control("microphone", "allow"));
+await sleep(400);
+start = await counted();
+control("microphone", "allow").focus();
+await keyPress("Enter");
+await until(async () => (await counted()) === start + 1);
+await sleep(600);
+check(document.activeElement === control("microphone", "allow"), "${language} an unchanged reply leaves focus on the originating control");
+await goToCancel();
+await sleep(1500);
+check(document.activeElement === cancelButton(), "${language} no intent outlives the request: a later poll never takes focus");
+// g) Failed reply: no focus loss, no later theft.
+await fixture(consentEnv({}, {}, {identityReply: {ok: false, code: "busy"}}));
+await sleep(400);
+start = await counted();
+control("application-capture", "skip").focus();
+await keyPress("Space");
+await until(async () => (await counted()) === start + 1);
+await sleep(600);
+check(document.activeElement && document.activeElement !== document.body, "${language} a failed reply does not drop focus to the body");
+await goToCancel();
+await sleep(1500);
+check(document.activeElement === cancelButton(), "${language} a failed request does not take focus later");
+// h) Cancel with the keyboard: one cancel request, focus not on the body.
+start = await counted();
+await keyPress("Enter");
+await until(async () => (await counted()) === start + 1);
+check((await migrationCommands())[start].action === "cancel", "${language} Enter on Cancel sent one cancel");
+await fixture(legacyEnv());
+await until(() => !document.querySelector("[data-screen]"));
+await sleep(400);
+check(document.activeElement && document.activeElement !== document.body, "${language} focus is not on the body after Cancel closes the sheet");
+// i) Screen change: removed focus goes to the heading; another focused control is left alone.
+const recovered = structuredClone(screens.find(entry => entry[0] === "recovered"));
+await fixture(Object.assign(consentEnv({}, {}), {identityMigration: recovered[1]}));
+await until(() => document.querySelector('[data-screen="recovered"]'));
+await sleep(400);
+const tryAgain = [...document.querySelectorAll(".lz-mig-footer button")].find(item => item.textContent.trim() !== "");
+tryAgain.focus();
+start = await counted();
+await keyPress("Enter");
+await until(async () => (await counted()) === start + 1);
+await fixture(consentEnv({}, {}, {identityReplyDelay: 0}));
+await until(() => document.querySelector('[data-screen="sheet-prepared"]'));
+await sleep(500);
+check(document.activeElement === document.getElementById("lz-mig-title"), "${language} when its control is removed by a screen change, focus goes to the heading");
+await fixture(Object.assign(consentEnv({}, {}), {identityMigration: recovered[1]}));
+await until(() => document.querySelector('[data-screen="recovered"]'));
+await sleep(400);
+const outside = [...document.querySelectorAll(".lz-titlebar button")].find(item => item.textContent.trim() !== "" && !item.disabled);
+outside.focus();
+await fixture(consentEnv({}, {}));
+await until(() => document.querySelector('[data-screen="sheet-prepared"]'));
+await sleep(500);
+check(document.activeElement === outside, "${language} a screen change does not take focus from a control outside the panel");
+} catch (error) {
+    throw new Error("focus scenario: " + (error && error.message ? error.message : String(error)) + " | last checks: " + JSON.stringify(checks.slice(-3)));
+}
+return {checks};
+`;
 export const beforeMigrationEn = beforeMigrationReload;
 export const afterMigrationEn = shots("en");
 const setLanguage = (language) => `${helpers}
@@ -477,3 +711,7 @@ export const beforeMigrationRu = setLanguage("ru");
 export const afterMigrationRu = shots("ru");
 export const beforeMigrationZh = setLanguage("zh-CN");
 export const afterMigrationZh = shots("zh");
+export const beforeMigrationFocus = setLanguage("en");
+export const afterMigrationFocus = focusTests("en");
+export const beforeMigrationFocusRu = setLanguage("ru");
+export const afterMigrationFocusRu = focusTests("ru");
