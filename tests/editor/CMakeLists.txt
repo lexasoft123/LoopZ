@@ -256,6 +256,26 @@ if(LOOPZ_BUILD_MACOS_BACKEND)
       WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/interface")
     set_tests_properties(loopz-migration-ui-bridge PROPERTIES
       FIXTURES_REQUIRED loopz-identity-editor-fixture TIMEOUT 180)
+
+    # The migration screens run in the real WKWebView harness
+    # (interface/scripts/test-webkit.mjs builds the interface bundle and the
+    # fixture executable itself). Each profile is its own test so a regression
+    # in any language, or in keyboard focus, fails ctest on macOS CI. A missing
+    # prerequisite (interface dependencies) FAILS the setup test, never skips.
+    add_test(NAME loopz-webkit-migration-prerequisites
+      COMMAND "${LOOPZ_NODE_EXECUTABLE}" -e
+        "const fs = require('fs'); if (!fs.existsSync('node_modules/@singz/ui')) { console.error('interface dependencies are missing: run npm ci --ignore-scripts --prefix interface'); process.exit(1); }"
+      WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/interface")
+    set_tests_properties(loopz-webkit-migration-prerequisites PROPERTIES
+      FIXTURES_SETUP loopz-webkit-migration-fixture TIMEOUT 30)
+    foreach(profile IN ITEMS migration migration-ru migration-zh migration-focus migration-focus-ru)
+      add_test(NAME loopz-webkit-${profile}
+        COMMAND "${LOOPZ_NODE_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/interface/scripts/test-webkit.mjs"
+          "${CMAKE_BINARY_DIR}/webkit/${profile}" ${profile}
+        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+      set_tests_properties(loopz-webkit-${profile} PROPERTIES
+        FIXTURES_REQUIRED loopz-webkit-migration-fixture TIMEOUT 300)
+    endforeach()
   endif()
 endif()
 

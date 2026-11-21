@@ -75,6 +75,10 @@ import {
     afterMigrationRu,
     beforeMigrationZh,
     afterMigrationZh,
+    beforeMigrationFocus,
+    afterMigrationFocus,
+    beforeMigrationFocusRu,
+    afterMigrationFocusRu,
 } from "../tests/webkit-migration-scenarios.mjs";
 
 assert.equal(
@@ -92,6 +96,8 @@ const profiles = new Map([
         ["migration", beforeMigrationEn, afterMigrationEn],
         ["migration-ru", beforeMigrationRu, afterMigrationRu],
         ["migration-zh", beforeMigrationZh, afterMigrationZh],
+        ["migration-focus", beforeMigrationFocus, afterMigrationFocus],
+        ["migration-focus-ru", beforeMigrationFocusRu, afterMigrationFocusRu],
     ].map(([name, before, after]) => [
         name,
         { before, after, label: `identity-${name}`, width: 1080 },

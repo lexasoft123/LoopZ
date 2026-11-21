@@ -11,6 +11,7 @@ import {
     deviceWarning,
     failedText,
     kindCopy,
+    labelText,
     logLine,
     loginUnknown,
     requests,
@@ -145,51 +146,143 @@ const Steps = ({ steps }) =>
     ) : null;
 
 function Consent({ view, send, pending, openPrivacy }) {
+    // Keyboard focus is placed once, when the request SETTLES (reply, unchanged
+    // reply, failure), and only if focus is still on the originating control or
+    // has fallen to <body>/a removed element. If the user moved focus elsewhere
+    // (Cancel, Logs, a dialog) nothing is moved, and no intent outlives the
+    // request, so a later poll can never take focus.
+    const root = useRef(null);
+    const latest = useRef(view);
+    latest.current = view;
+    const alive = useRef(true);
+    useEffect(() => {
+        alive.current = true;
+        return () => {
+            alive.current = false;
+        };
+    }, []);
+    const place = (kind, action, origin) => {
+        const active = document.activeElement;
+        const stillOurs =
+            !active ||
+            active === document.body ||
+            !active.isConnected ||
+            active === origin;
+        if (!stillOurs || !root.current) return;
+        const group = root.current.querySelector(`[data-kind="${kind}"]`);
+        const done = consentSatisfied(latest.current.consent);
+        const target = done
+            ? document.querySelector("[data-mig-update]:not(:disabled)")
+            : group?.querySelector(`[data-act="${action}"]:not(:disabled)`) ||
+              group?.querySelector("button:not(:disabled)") ||
+              group?.querySelector("[data-mig-heading]");
+        if (target && target !== active) target.focus({ preventScroll: false });
+    };
+    const act = async (kind, action, message, origin) => {
+        await send(message);
+        // Let the refreshed rows render, then place focus exactly once.
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        if (alive.current) place(kind, action, origin);
+    };
     if (!view.consent.length) return null;
     return (
-        <ul className="lz-mig-consent">
+        <ul className="lz-mig-consent" ref={root}>
             {view.consent.map((row) => {
                 const copy = kindCopy(row.kind);
                 const done = row.group === "allowed";
+                const headingId = `lz-mig-kind-${row.kind}`;
+                const chip = labelText(t(consentLine(row)));
                 return (
                     <li key={row.kind} data-group={row.group}>
-                        <div>
-                            <strong>{t(copy.name)}</strong>
+                        <div
+                            role="group"
+                            aria-labelledby={headingId}
+                            data-kind={row.kind}
+                        >
+                            <div className="lz-mig-consent-head">
+                                <strong
+                                    id={headingId}
+                                    tabIndex={-1}
+                                    data-mig-heading=""
+                                >
+                                    {t(copy.name)}
+                                </strong>
+                                {/* The visible chip is decorative; the polite
+                                    live region below announces each change
+                                    with its kind, in every language. */}
+                                <span
+                                    className="lz-mig-chip"
+                                    data-group={row.group}
+                                    aria-hidden="true"
+                                >
+                                    {chip}
+                                </span>
+                                <span
+                                    className="sr-only"
+                                    role="status"
+                                    aria-live="polite"
+                                    aria-atomic="true"
+                                >
+                                    {t(copy.name)}: {chip}
+                                </span>
+                            </div>
                             <p>{t(copy.allow)}</p>
-                            <p role="status">{t(consentLine(row))}</p>
-                        </div>
-                        <div className="lz-mig-actions">
                             {!done && (
-                                <Button
-                                    size="sm"
-                                    disabled={pending}
-                                    onClick={() => send(requests.ask(row.kind))}
-                                >
-                                    {row.group === "unverified"
-                                        ? t("Retry")
-                                        : t("Ask now")}
-                                </Button>
+                                <p className="lz-mig-hint">{t(copy.skip)}</p>
                             )}
-                            {row.group === "denied" && (
-                                <Button
-                                    size="sm"
-                                    onClick={() => openPrivacy(copy.pane)}
-                                >
-                                    {t("Open Privacy settings")}
-                                </Button>
-                            )}
-                            {!done && !row.waived && (
-                                <Button
-                                    size="sm"
-                                    className="lz-mig-waive"
-                                    disabled={pending}
-                                    onClick={() =>
-                                        send(requests.waive(row.kind))
-                                    }
-                                >
-                                    {t(copy.waive)}
-                                </Button>
-                            )}
+                            <div className="lz-mig-actions">
+                                {!done && (
+                                    <Button
+                                        size="sm"
+                                        variant="primary"
+                                        disabled={pending}
+                                        data-act="allow"
+                                        aria-label={t(
+                                            row.group === "unverified"
+                                                ? copy.retryLabel
+                                                : copy.allowLabel,
+                                        )}
+                                        onClick={(event) =>
+                                            act(
+                                                row.kind,
+                                                "allow",
+                                                requests.ask(row.kind),
+                                                event.currentTarget,
+                                            )
+                                        }
+                                    >
+                                        {row.group === "unverified"
+                                            ? t("Try again")
+                                            : t("Allow")}
+                                    </Button>
+                                )}
+                                {row.group === "denied" && (
+                                    <Button
+                                        size="sm"
+                                        aria-label={t(copy.privacyLabel)}
+                                        onClick={() => openPrivacy(copy.pane)}
+                                    >
+                                        {t("Open Privacy settings")}
+                                    </Button>
+                                )}
+                                {!done && !row.waived && (
+                                    <LinkButton
+                                        disabled={pending}
+                                        data-act="skip"
+                                        aria-label={t(copy.skipLabel)}
+                                        onClick={(event) =>
+                                            act(
+                                                row.kind,
+                                                "skip",
+                                                requests.waive(row.kind),
+                                                event.currentTarget,
+                                            )
+                                        }
+                                    >
+                                        {t("Skip for now")}
+                                    </LinkButton>
+                                )}
+                            </div>
                         </div>
                     </li>
                 );
@@ -247,14 +340,14 @@ function Sheet({
             )}
             <div className="lz-setting-row">
                 <div>
-                    <strong>{t("Start LoopZ at login.")}</strong>
+                    <strong>{labelText(t("Start LoopZ at login."))}</strong>
                     {prepared && loginUnknown(snapshot) && (
                         <p>{t("We could not read your previous setting.")}</p>
                     )}
                 </div>
                 <Switch
                     checked={loginOn}
-                    label={t("Start LoopZ at login.")}
+                    label={labelText(t("Start LoopZ at login."))}
                     disabled={pending || view.busy}
                     onChange={(next) =>
                         prepared
@@ -279,7 +372,7 @@ function Sheet({
                             }).catch(() => {})
                         }
                     >
-                        {t("Open audio approval settings")}
+                        {t("Open settings")}
                     </Button>
                 </>
             )}
@@ -295,12 +388,14 @@ function Sheet({
                     <>
                         <Button
                             variant="primary"
+                            data-mig-update=""
                             disabled={pending || view.busy || !ready}
                             onClick={() => send(requests.continue(false))}
                         >
                             {t("Update LoopZ")}
                         </Button>
                         <Button
+                            data-mig-cancel=""
                             disabled={
                                 view.busy && snapshot.state !== "asking-consent"
                             }
@@ -336,7 +431,7 @@ function Final({ view, send, pending }) {
             disabled={pending}
             onClick={() => send(...message)}
         >
-            {t(label)}
+            {labelText(t(label))}
         </Button>
     );
     const copy = {
@@ -383,7 +478,7 @@ function Final({ view, send, pending }) {
         recovered: () => act("Try again", [requests.prepare(chosen)]),
         "activation-required": () =>
             act(
-                "Reload audio to finish",
+                "Reload audio",
                 [
                     view.recovery
                         ? requests.recover(true)
@@ -431,11 +526,9 @@ export function MigrationPanel({ state, transport, refresh, onShowLogs }) {
     useEffect(() => {
         if (!screenId) return undefined;
         const active = document.activeElement;
-        if (
-            !active ||
-            active === document.body ||
-            !heading.current?.contains(active)
-        )
+        // Only when focus is nowhere (body) or its element was removed with the
+        // old screen; never take it from a control the user is on.
+        if (!active || active === document.body || !active.isConnected)
             heading.current?.focus({ preventScroll: true });
         return undefined;
     }, [screenId]);
@@ -557,7 +650,7 @@ export function MigrationBanners({ state, transport, refresh, onShowLogs }) {
                                 }).catch(() => {})
                             }
                         >
-                            {t("Open Login Items settings")}
+                            {t("Open Login Items")}
                         </Button>
                         <Button
                             size="sm"
@@ -577,7 +670,7 @@ export function MigrationBanners({ state, transport, refresh, onShowLogs }) {
                                 )
                             }
                         >
-                            {t("Continue without start at login")}
+                            {t("Keep it off")}
                         </Button>
                         {logs}
                     </div>

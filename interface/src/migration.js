@@ -48,17 +48,25 @@ const kindText = {
     microphone: {
         name: "Microphone",
         allow: "Allow LoopZ Engine to use the microphone to continue.",
-        waive: "Update anyway. Microphone sources stay silent until you allow LoopZ Engine in Privacy settings.",
+        skip: "If you skip, microphone sources stay silent until you allow LoopZ Engine in Privacy settings.",
         rolledBack:
             "LoopZ Engine was not allowed to use the microphone, so LoopZ restored the previous version.",
+        allowLabel: "Allow microphone",
+        retryLabel: "Try microphone again",
+        skipLabel: "Skip microphone for now",
+        privacyLabel: "Open microphone privacy settings",
         pane: "microphone",
     },
     "application-capture": {
         name: "App audio",
         allow: "Allow LoopZ Engine to use app audio to continue.",
-        waive: "Update anyway. App audio sources stay silent until you allow LoopZ Engine in Privacy settings.",
+        skip: "If you skip, app audio sources stay silent until you allow LoopZ Engine in Privacy settings.",
         rolledBack:
             "LoopZ Engine was not allowed to use app audio, so LoopZ restored the previous version.",
+        allowLabel: "Allow app audio",
+        retryLabel: "Try app audio again",
+        skipLabel: "Skip app audio for now",
+        privacyLabel: "Open app audio privacy settings",
         pane: "audio",
     },
 };
@@ -137,9 +145,9 @@ export const consentSatisfied = (rows) =>
 export const consentLine = (row) =>
     ({
         allowed: "Allowed",
-        waived: "Update anyway chosen",
-        denied: "Turned off in Privacy settings",
-        unverified: "LoopZ could not check this. Try again.",
+        waived: "Skipped",
+        denied: "Not allowed",
+        unverified: "Couldn't verify",
         pending: "Not asked yet",
     })[row.group];
 
@@ -408,3 +416,11 @@ export function logLine(snapshot) {
         parts.push(`preserved=${path}`);
     return `identity migration: ${parts.join(" ")}`.slice(0, 900);
 }
+
+// Switch, chip and button labels never end with a full stop (ASCII, Chinese or
+// fullwidth). The i18n key keeps the decision record's exact sentence; only the
+// rendered label drops it. An ellipsis is left alone.
+export const labelText = (value) =>
+    typeof value === "string"
+        ? value.replace(/(?<![.\u2026])[.\u3002\uFF0E]$/u, "")
+        : value;

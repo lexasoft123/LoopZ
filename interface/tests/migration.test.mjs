@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import copy from "../src/locales/copy.json" with { type: "json" };
 import {
+    labelText,
     loginUnknown,
     blocksMaintenance,
     consentRows,
@@ -30,11 +31,10 @@ const section11 = [
     "Sign out of {names} or quit LoopZ there, then try again.",
     "Allow LoopZ Engine to use the microphone to continue.",
     "Allow LoopZ Engine to use app audio to continue.",
-    "Update anyway. Microphone sources stay silent until you allow LoopZ Engine in Privacy settings.",
-    "Update anyway. App audio sources stay silent until you allow LoopZ Engine in Privacy settings.",
+    "If you skip, microphone sources stay silent until you allow LoopZ Engine in Privacy settings.",
+    "If you skip, app audio sources stay silent until you allow LoopZ Engine in Privacy settings.",
     "Reload audio to finish. Sound from all apps pauses briefly.",
     "Allow LoopZ in Login Items to start it at login.",
-    "Continue without start at login",
     "macOS could not add LoopZ to Login Items. You can turn it on later in Settings.",
     "Finish the update for this account.",
     "An update was interrupted. Recover to continue.",
@@ -50,8 +50,13 @@ const section11 = [
     "LoopZ kept a copy of a mix you changed during the update: {path}.",
     "LoopZ is up to date.",
     // Buttons the brief names.
-    "Open Login Items settings",
-    "Reload audio to finish",
+    "Open Login Items",
+    "Keep it off",
+    "Reload audio",
+    "Allow",
+    "Skip for now",
+    "Not allowed",
+    "Couldn't verify",
     "Show logs",
 ];
 // Strings this package adds beyond the table (headings, buttons, step labels).
@@ -60,9 +65,6 @@ const extras = [
     "Microphone",
     "App audio",
     "Allowed",
-    "Update anyway chosen",
-    "Turned off in Privacy settings",
-    "LoopZ could not check this. Try again.",
     "Not asked yet",
     "Allow the setup helper",
     "Prepare this account",
@@ -80,12 +82,18 @@ const extras = [
     "Needs attention",
     "Update steps",
     "another account",
+    "Allow microphone",
+    "Try microphone again",
+    "Skip microphone for now",
+    "Open microphone privacy settings",
+    "Allow app audio",
+    "Try app audio again",
+    "Skip app audio for now",
+    "Open app audio privacy settings",
     "{names} and another account",
     "LoopZ could not find the record of the interrupted update. Quit LoopZ and open it again to continue.",
     "Continue",
     "Update LoopZ",
-    "Ask now",
-    "Retry",
     "Recover",
     "Try again",
     "Open Privacy settings",
@@ -420,16 +428,18 @@ export function renderSetup(state) {
                 ),
             ).html;
         const unverified = page("unverified");
-        assert(unverified.includes("LoopZ could not check this. Try again."));
-        assert(unverified.includes(">Retry<"));
-        assert(!unverified.includes("Turned off in Privacy settings"));
+        assert(unverified.includes("Couldn&#x27;t verify"));
+        assert(unverified.includes(">Try again<"));
+        assert(!unverified.includes(">Allow<"));
+        assert(!unverified.includes("Not allowed"));
         assert(!unverified.includes("Open Privacy settings"));
         const denied = page("denied");
-        assert(denied.includes("Turned off in Privacy settings"));
+        assert(denied.includes("Not allowed"));
+        assert(denied.includes(">Allow<"));
         assert(denied.includes("Open Privacy settings"));
-        assert(!denied.includes("could not check"));
+        assert(!denied.includes("verify"));
     });
-    test("waivers are per kind and ask now clears a waiver's display", () => {
+    test("waivers are per kind, shown as helper text and a quiet Skip for now", () => {
         const html = render(
             state(
                 snapshot("awaiting-choices", {
@@ -439,10 +449,13 @@ export function renderSetup(state) {
                 }),
             ),
         ).html;
-        assert(html.includes("Update anyway. Microphone sources stay silent"));
-        assert(!html.includes("Update anyway. App audio sources stay silent"));
-        assert(html.includes("Update anyway chosen"));
-        assert.equal((html.match(/Ask now/g) || []).length, 2);
+        // Helper text, not a button caption.
+        assert(html.includes("If you skip, microphone sources stay silent"));
+        assert(html.includes("If you skip, app audio sources stay silent"));
+        assert(html.includes(">Skipped<"));
+        // Only the not-yet-skipped kind offers Skip for now; both offer Allow.
+        assert.equal((html.match(/Skip for now/g) || []).length, 1);
+        assert.equal((html.match(/>Allow</g) || []).length, 2);
     });
     test("the sheet shows its warnings, the login switch and the device warning only on target", () => {
         const page = (extra = {}, probe = "identity-migration-required") =>
@@ -453,9 +466,10 @@ export function renderSetup(state) {
             "LoopZ has a new app identity.",
             "macOS will ask again for microphone and app audio access.",
             "macOS may ask you to allow LoopZ in Login Items.",
-            "Start LoopZ at login.",
+            "Start LoopZ at login",
         ])
             assert(html.includes(text), text);
+        assert(!html.includes("Start LoopZ at login."), "no trailing period");
         assert(
             !html.includes("Select your LoopZ devices again"),
             "default KEEP has no device warning",
@@ -566,17 +580,15 @@ export function renderSetup(state) {
                 "Allow LoopZ Engine to use the microphone to continue.",
             ),
         );
-        assert(
-            waiver.includes("Update anyway. Microphone sources stay silent"),
-        );
+        assert(waiver.includes("If you skip, microphone sources stay silent"));
         const login = page("login-item-approval-required", {
             accountCommitted: true,
             ok: false,
         });
         for (const text of [
             "Allow LoopZ in Login Items to start it at login.",
-            "Open Login Items settings",
-            "Continue without start at login",
+            "Open Login Items",
+            ">Keep it off<",
             ">Continue<",
         ])
             assert(login.includes(text), text);
@@ -605,7 +617,7 @@ export function renderSetup(state) {
                 "Reload audio to finish. Sound from all apps pauses briefly.",
             ),
         );
-        assert(reload.includes(">Reload audio to finish<"));
+        assert(reload.includes(">Reload audio<"));
         assert(
             page(
                 "consent-reprompt-expected",
@@ -1099,6 +1111,110 @@ export function renderSetup(state) {
         ).html;
         assert(!html.includes("Select your LoopZ devices again"));
     });
+    test("switch, chip and button labels drop a trailing full stop only", () => {
+        assert.equal(
+            labelText("Start LoopZ at login."),
+            "Start LoopZ at login",
+        );
+        assert.equal(
+            labelText(copy["Start LoopZ at login."][0]),
+            "Запускать LoopZ при входе",
+        );
+        assert.equal(
+            labelText(copy["Start LoopZ at login."][1]),
+            "登录时启动 LoopZ",
+        );
+        assert.equal(labelText("登录。"), "登录");
+        assert.equal(labelText("Wait\uFF0E"), "Wait");
+        assert.equal(labelText("Loading..."), "Loading...");
+        assert.equal(labelText("Allowed"), "Allowed");
+        const label = (language) =>
+            render(
+                state(
+                    snapshot("awaiting-choices", {
+                        requiredConsent: ["microphone"],
+                    }),
+                ),
+                language,
+            ).html;
+        assert(!/Start LoopZ at login\./.test(label("en")));
+        assert(!label("ru").includes("Запускать LoopZ при входе."));
+        assert(!label("zh-CN").includes("登录时启动 LoopZ。"));
+        assert(label("zh-CN").includes("登录时启动 LoopZ"));
+        // The sentence copy keeps its full stop.
+        assert(
+            label("en").includes(
+                "Allow LoopZ Engine to use the microphone to continue.",
+            ),
+        );
+    });
+    test("each consent row is a named group; its buttons and live status name the kind", () => {
+        const page = (language, consent = {}) =>
+            render(
+                state(
+                    snapshot("awaiting-choices", {
+                        requiredConsent: ["microphone", "application-capture"],
+                        consent,
+                    }),
+                ),
+                language,
+            ).html;
+        for (const [language, index] of [
+            ["en", -1],
+            ["ru", 0],
+            ["zh-CN", 1],
+        ]) {
+            const name = (key) => (index < 0 ? key : copy[key][index]);
+            const html = page(language, { microphone: "unverified" });
+            for (const key of [
+                "Try microphone again",
+                "Skip microphone for now",
+                "Allow app audio",
+                "Skip app audio for now",
+            ])
+                assert(
+                    html.includes(
+                        `aria-label="${name(key).replace(/'/g, "&#x27;")}"`,
+                    ),
+                    `${language}: ${key}`,
+                );
+            assert(
+                !html.includes(`aria-label="${name("Allow microphone")}"`),
+                "unverified offers Try again, not Allow",
+            );
+            assert.equal((html.match(/role="group"/g) || []).length, 2);
+            assert(html.includes('aria-labelledby="lz-mig-kind-microphone"'));
+            assert(
+                html.includes(
+                    'aria-labelledby="lz-mig-kind-application-capture"',
+                ),
+            );
+            // Two live regions, one per row, each naming its kind and state.
+            const live = [
+                ...html.matchAll(
+                    /role="status" aria-live="polite"[^>]*>([^<]*(?:<!-- -->)?[^<]*(?:<!-- -->)?[^<]*)</g,
+                ),
+            ].map((match) => match[1].replace(/<!-- -->/g, ""));
+            assert.equal(live.length, 2, language);
+            assert(
+                live[0].startsWith(name("Microphone")) &&
+                    live[1].startsWith(name("App audio")),
+                live.join("|"),
+            );
+        }
+        const denied = page("en", { microphone: "denied" });
+        assert(
+            denied.includes('aria-label="Open microphone privacy settings"'),
+        );
+        // Decorative chip is hidden from the accessibility tree; the live text carries it.
+        assert(/class="lz-mig-chip"[^>]*aria-hidden="true"/.test(denied));
+        assert(
+            page("en", { microphone: "authorized" }).includes(
+                "Microphone: Allowed",
+            ),
+        );
+        assert(denied.includes("Microphone: Not allowed"));
+    });
     test("the Settings start-at-login row reports on, needs approval or off", () => {
         assert.equal(loginRowState({ registered: true }), "on");
         assert.equal(
@@ -1126,18 +1242,101 @@ export function renderSetup(state) {
             for (const text of [
                 "LoopZ has a new app identity.",
                 "Start LoopZ at login.",
-                "Ask now",
+                "Skip for now",
                 "Update LoopZ",
                 "Open Privacy settings",
             ])
                 assert(!html.includes(text), `${language}: ${text}`);
             assert(
                 html.includes(
-                    copy["Start LoopZ at login."][language === "ru" ? 0 : 1],
+                    labelText(
+                        copy["Start LoopZ at login."][
+                            language === "ru" ? 0 : 1
+                        ],
+                    ),
                 ),
             );
         }
         render(state(snapshot("idle")), "en");
+    });
+    test("button captions are at most three words, in en, ru and zh, in every state", async () => {
+        const codes = [
+            "idle",
+            "awaiting-choices",
+            "migrating",
+            "asking-consent",
+            "other-account-active",
+            "consent-reprompt-expected",
+            "login-item-approval-required",
+            "login-item-unavailable",
+            "account-finish-required",
+            "recovery-required",
+            "identity-recovered",
+            "activation-required",
+            "committed-pending-proof",
+            "retirement-pending",
+            "complete",
+            "failed",
+            "approval-required",
+        ];
+        const captions = new Set();
+        for (const language of ["en", "ru", "zh-CN"])
+            for (const code of codes)
+                for (const status of [
+                    undefined,
+                    "denied",
+                    "unverified",
+                    "authorized",
+                ]) {
+                    const { html } = render(
+                        state(
+                            snapshot(
+                                code,
+                                {
+                                    requiredConsent: [
+                                        "microphone",
+                                        "application-capture",
+                                    ],
+                                    consent: { microphone: status },
+                                },
+                                {
+                                    ok: false,
+                                    activationRequired:
+                                        code === "activation-required",
+                                    consentWaiverRequired:
+                                        code === "consent-reprompt-expected",
+                                },
+                            ),
+                            "identity-migration-required",
+                        ),
+                        language,
+                    );
+                    for (const match of html.matchAll(
+                        /<button\b[^>]*>([\s\S]*?)<\/button>/g,
+                    )) {
+                        const caption = match[1].replace(/<[^>]*>/g, "").trim();
+                        if (!caption) continue;
+                        captions.add(language + ":" + caption);
+                        assert(
+                            caption.split(/\s+/).length <= 3,
+                            `${language} caption too long: ${caption}`,
+                        );
+                        assert(
+                            !/[.!?]$/.test(caption),
+                            `${language} sentence caption: ${caption}`,
+                        );
+                        assert(
+                            caption.length <= 26,
+                            `${language} caption too wide: ${caption}`,
+                        );
+                    }
+                }
+        assert(captions.size > 40, String(captions.size));
+        const css = await readFile(
+            new URL("../src/migration.css", import.meta.url),
+            "utf8",
+        );
+        assert(/\.lz-migration button[\s\S]*white-space: nowrap/.test(css));
     });
 } finally {
     await rm(temporary, { recursive: true, force: true });
