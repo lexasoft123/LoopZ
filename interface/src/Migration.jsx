@@ -3,6 +3,7 @@ import { Banner, Button, LinkButton } from "@singz/ui";
 import { LoopZMark } from "./components/LoopZMark.jsx";
 import { Switch } from "./components/Switch.jsx";
 import { t } from "./i18n.js";
+import { reportPageError } from "./page-errors.js";
 import {
     consentLine,
     bannerScreens,
@@ -42,11 +43,59 @@ function note(transport, message) {
     }
 }
 
+const busySnapshot = (snapshot) =>
+    snapshot?.busy === true ||
+    [
+        "preparing",
+        "asking-consent",
+        "migrating",
+        "retiring",
+        "rolling-back",
+    ].includes(snapshot?.state);
+
+async function withWatchdog(transport, message, isBusy) {
+    const action = message.request?.action;
+    const cap =
+        action === "ask"
+            ? 70000
+            : ["continue", "recover"].includes(action)
+              ? 170000
+              : 10000;
+    const started = performance.now();
+    let idleSince = started;
+    let everBusy = false;
+    let timer;
+    try {
+        return await Promise.race([
+            Promise.resolve().then(() => transport(message)),
+            new Promise((resolve, reject) => {
+                timer = setInterval(() => {
+                    const now = performance.now();
+                    const busy = isBusy();
+                    if (busy) {
+                        everBusy = true;
+                        idleSince = now;
+                    }
+                    if (now - started >= cap && (busy || everBusy))
+                        resolve({ stillWorking: true });
+                    else if (!busy && now - idleSince >= 10000)
+                        reject(new Error("identity request timed out"));
+                }, 200);
+            }),
+        ]);
+    } finally {
+        clearInterval(timer);
+    }
+}
+
 // Sends exactly one bridge request per click. Nothing here reacts to a state
 // change by sending another request: every state needs a new user choice.
 function useMigrationActions(snapshot, transport, refresh, active) {
     const [pending, setPending] = useState(false);
     const [failed, setFailed] = useState(false);
+    const [stillWorking, setStillWorking] = useState(false);
+    const snapshotRef = useRef(snapshot);
+    snapshotRef.current = snapshot;
     const [errorCode, setErrorCode] = useState(null);
     const mounted = useRef(true);
     useEffect(
@@ -67,28 +116,57 @@ function useMigrationActions(snapshot, transport, refresh, active) {
     // A ref, not state: two clicks in one tick must still send one request.
     const inFlight = useRef(false);
     const cancelling = useRef(false);
+    const lastMessages = useRef([]);
     const send = async (...messages) => {
         if (inFlight.current) return;
         inFlight.current = true;
+        lastMessages.current = messages;
         setPending(true);
         setFailed(false);
+        setStillWorking(false);
         setErrorCode(null);
+        let currentMessage;
         try {
             for (const message of messages) {
-                const reply = await transport(message);
-                if (reply?.ok === false) {
+                currentMessage = message;
+                lastMessages.current = [message];
+                note(
+                    transport,
+                    `identity action sent: action=${message.request?.action || "-"} kind=${message.request?.kind || "-"}`,
+                );
+                const reply = await withWatchdog(transport, message, () =>
+                    busySnapshot(snapshotRef.current),
+                );
+                if (reply?.stillWorking) {
+                    setStillWorking(true);
+                    break;
+                }
+                const failure =
+                    reply?.ok === false
+                        ? reply
+                        : reply?.state === "failed" &&
+                            reply?.result?.ok === false
+                          ? reply.result
+                          : null;
+                if (failure) {
                     setFailed(true);
                     setErrorCode(
-                        reply.code === recordMissingCode ? reply.code : null,
+                        failure.code === recordMissingCode
+                            ? failure.code
+                            : null,
                     );
                     note(
                         transport,
-                        `identity migration request refused: code=${reply.code}`,
+                        `identity migration request refused: code=${failure.code}`,
                     );
                     break;
                 }
             }
-        } catch {
+        } catch (error) {
+            const request = currentMessage?.request;
+            reportPageError(
+                `identity action failed: action=${request?.action || "-"} kind=${request?.kind || "-"} reason=${error}`,
+            );
             setFailed(true);
         } finally {
             inFlight.current = false;
@@ -102,10 +180,18 @@ function useMigrationActions(snapshot, transport, refresh, active) {
     const cancel = async () => {
         if (cancelling.current) return;
         cancelling.current = true;
+        lastMessages.current = [requests.cancel()];
+        note(transport, "identity action sent: action=cancel kind=-");
         try {
-            const reply = await transport(requests.cancel());
+            const reply = await withWatchdog(
+                transport,
+                lastMessages.current[0],
+                () => busySnapshot(snapshotRef.current),
+            );
+            if (reply?.stillWorking) setStillWorking(true);
             if (reply?.ok === false) setFailed(true);
-        } catch {
+        } catch (error) {
+            reportPageError(`identity cancel failed: ${error}`);
             setFailed(true);
         } finally {
             cancelling.current = false;
@@ -116,8 +202,18 @@ function useMigrationActions(snapshot, transport, refresh, active) {
     const stateKey = snapshot?.state;
     useEffect(() => {
         setErrorCode(null);
+        setFailed(false);
+        setStillWorking(false);
     }, [stateKey]);
-    return { send, cancel, pending, failed, errorCode };
+    return {
+        send,
+        cancel,
+        pending,
+        failed,
+        stillWorking,
+        errorCode,
+        retry: () => send(...lastMessages.current),
+    };
 }
 
 // The one place a path appears outside the Logs panel: exactly the section 11
@@ -144,7 +240,7 @@ const Steps = ({ steps }) =>
         </ol>
     ) : null;
 
-function Consent({ view, send, pending, openPrivacy }) {
+function Consent({ view, send, pending, openPrivacy, onShowLogs }) {
     if (!view.consent.length) return null;
     return (
         <ul className="lz-mig-consent">
@@ -157,6 +253,21 @@ function Consent({ view, send, pending, openPrivacy }) {
                             <strong>{t(copy.name)}</strong>
                             <p>{t(copy.allow)}</p>
                             <p role="status">{t(consentLine(row))}</p>
+                            {row.group === "unverified" &&
+                                view.snapshot.lastConsentResult?.kind ===
+                                    row.kind && (
+                                    <>
+                                        <p>
+                                            {
+                                                view.snapshot.lastConsentResult
+                                                    .detail
+                                            }
+                                        </p>
+                                        <LinkButton onClick={onShowLogs}>
+                                            {t("Show logs")}
+                                        </LinkButton>
+                                    </>
+                                )}
                         </div>
                         <div className="lz-mig-actions">
                             {!done && (
@@ -288,6 +399,7 @@ function Sheet({
                 send={send}
                 pending={pending || view.busy}
                 openPrivacy={openPrivacy}
+                onShowLogs={onShowLogs}
             />
             <Steps steps={view.steps} />
             <div className="lz-mig-actions lz-mig-footer">
@@ -302,11 +414,19 @@ function Sheet({
                         </Button>
                         <Button
                             disabled={
-                                view.busy && snapshot.state !== "asking-consent"
+                                (view.busy &&
+                                    snapshot.state !== "asking-consent") ||
+                                (snapshot.state !== "asking-consent" &&
+                                    snapshot.pendingPhase &&
+                                    snapshot.pendingPhase !== "prepared")
                             }
                             onClick={cancel}
                         >
-                            {t("Cancel")}
+                            {t(
+                                snapshot.state === "asking-consent"
+                                    ? "Cancel"
+                                    : "Start over",
+                            )}
                         </Button>
                     </>
                 ) : (
@@ -375,25 +495,26 @@ function Final({ view, send, pending }) {
             act("Try again", [requests.continue()], true),
         "consent-rolled-back": () =>
             act("Try again", [requests.prepare(chosen)], true),
-        "account-finish": () =>
-            view.idle
-                ? act("Continue", [requests.prepare(chosen, true)], true)
-                : act("Continue", [requests.continue()], true),
-        recovery: () => act("Recover", [requests.recover()], true),
+        "account-finish": () => act("Continue", [requests.continue()], true),
+        recovery: () => (
+            <>
+                {act("Recover", [requests.recover()], true)}
+                {act("Start over", [requests.cancel()])}
+            </>
+        ),
         recovered: () => act("Try again", [requests.prepare(chosen)]),
         "activation-required": () =>
             act(
                 "Reload audio to finish",
                 [
-                    view.recovery
-                        ? requests.recover(true)
-                        : requests.continue(true),
+                    view.snapshot.pendingPhase === "prepared"
+                        ? requests.continue(true)
+                        : requests.recover(true),
                 ],
                 true,
             ),
         "committed-pending-proof": () =>
             act("Continue", [requests.continue()], true),
-        cancelled: () => act("Try again", [requests.prepare(chosen)], true),
         failed: () => act("Try again", [requests.prepare(chosen)]),
     };
     return (
@@ -417,13 +538,18 @@ function Final({ view, send, pending }) {
 
 export function MigrationPanel({ state, transport, refresh, onShowLogs }) {
     const view = migrationPanelView(state);
-    const { send, cancel, pending, failed, errorCode } = useMigrationActions(
-        state.identityMigration,
-        transport,
-        refresh,
-        !!view,
-    );
+    const { send, cancel, pending, failed, stillWorking, errorCode, retry } =
+        useMigrationActions(
+            state.identityMigration,
+            transport,
+            refresh,
+            !!view,
+        );
     const heading = useRef(null);
+    const errorRef = useRef(null);
+    useEffect(() => {
+        if (failed) errorRef.current?.scrollIntoView({ block: "nearest" });
+    }, [failed]);
     const screenId = view?.id;
     // Keyboard focus follows the screen: a click that replaces the screen would
     // otherwise leave focus on a removed button. When the panel closes, focus
@@ -465,8 +591,30 @@ export function MigrationPanel({ state, transport, refresh, onShowLogs }) {
                     {copyFor(code)}
                 </p>
             ))}
+            {(stillWorking || (pending && view.busy)) && (
+                <div role="status">
+                    <p>
+                        {t("LoopZ is still working. You can check the logs.")}
+                    </p>
+                    <LinkButton onClick={onShowLogs}>
+                        {t("Show logs")}
+                    </LinkButton>
+                </div>
+            )}
             {failed && errorCode !== recordMissingCode && (
-                <p role="alert">{failedText()}</p>
+                <div role="alert" ref={errorRef}>
+                    <p>{failedText()}</p>
+                    <Button
+                        size="sm"
+                        disabled={pending || view.busy}
+                        onClick={retry}
+                    >
+                        {t("Retry")}
+                    </Button>
+                    <LinkButton onClick={onShowLogs}>
+                        {t("Show logs")}
+                    </LinkButton>
+                </div>
             )}
             {errorCode === recordMissingCode ? (
                 // Recover found no update record and changed nothing. No retry
@@ -509,7 +657,7 @@ export function MigrationPanel({ state, transport, refresh, onShowLogs }) {
 // Non-blocking screens: success, Login Items approval and retirement notices.
 export function MigrationBanners({ state, transport, refresh, onShowLogs }) {
     const view = migrationBannerView(state);
-    const { send, pending } = useMigrationActions(
+    const { send, pending, failed, stillWorking, retry } = useMigrationActions(
         state.identityMigration,
         transport,
         refresh,
@@ -583,6 +731,24 @@ export function MigrationBanners({ state, transport, refresh, onShowLogs }) {
                     </div>
                 }
             >
+                {stillWorking && (
+                    <p role="status">
+                        {t("LoopZ is still working. You can check the logs.")}
+                    </p>
+                )}
+                {failed && (
+                    <div role="alert">
+                        <p>{failedText()}</p>
+                        <Button
+                            size="sm"
+                            disabled={pending || busySnapshot(view.snapshot)}
+                            onClick={retry}
+                        >
+                            {t("Retry")}
+                        </Button>
+                        {logs}
+                    </div>
+                )}
                 <MigrationNotes view={view} />
             </Banner>
         );

@@ -375,7 +375,7 @@ static id runScenario(WKWebView* webView, NSString* script) {
             ^BOOL {
                 return finished;
             },
-            30) ||
+            140) ||
         error) {
         std::fprintf(stderr, "WebKit scenario failed: %s\n", error.description.UTF8String);
         return nil;

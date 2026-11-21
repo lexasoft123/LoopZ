@@ -4,7 +4,12 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { migrationView, requests, unreachableCodes } from "../src/migration.js";
+import {
+    migrationView,
+    request,
+    requests,
+    unreachableCodes,
+} from "../src/migration.js";
 
 // Drives the real native bridge fixture (loopz-identity-editor-tests
 // --bridge-fixture: fake BTM, helper and consent, temporary pending file)
@@ -230,3 +235,94 @@ test("the scanner trips on a reply that exposes a removed code", () => {
     }
     assert.deepEqual(scan({ state: "awaiting-choices" }), []);
 });
+
+test(
+    "interface requests reach the production bridge dispatch",
+    { skip: missing },
+    () => {
+        const bridge = resolve(exe, "../loopz-identity-bridge-tests");
+        assert(existsSync(bridge), "loopz-identity-bridge-tests is missing");
+        const messages = [
+            request({ action: "status" }),
+            requests.prepare(true),
+            requests.loginChoice(true),
+            requests.ask("application-capture"),
+            requests.ask("microphone"),
+            { fixture: "relaunch" },
+            requests.waive("microphone"),
+            requests.ask("microphone"),
+            requests.prepare(true),
+            { fixture: "mode", value: 1 },
+            requests.continue(false),
+            requests.ask("microphone"),
+            { fixture: "mode", value: 2 },
+            requests.continue(false),
+            { fixture: "mode", value: 3 },
+            requests.recover(true),
+            requests.cancel(),
+        ];
+        const result = spawnSync(bridge, ["--ui-dispatch-fixture"], {
+            input:
+                messages.map((message) => JSON.stringify(message)).join("\n") +
+                "\n",
+            encoding: "utf8",
+            timeout: 60000,
+        });
+        assert.equal(result.status, 0, result.stderr);
+        const replies = result.stdout.trim().split("\n").map(JSON.parse);
+        assert.equal(replies.length, messages.length);
+        assert.equal(replies[1].state, "awaiting-choices");
+        assert.deepEqual(replies[1].requiredConsent, ["microphone"]);
+        assert.equal(replies[2].state, "awaiting-choices");
+        assert.equal(replies[3].code, "invalid-identity-transition");
+        assert.equal(replies[4].consent.microphone, "authorized");
+        assert.equal(replies[4].lastConsentResult.kind, "microphone");
+        assert.equal(replies[5].state, "awaiting-choices");
+        assert.equal(replies[5].consent.microphone, "authorized");
+        assert.equal(replies[6].consentWaived.microphone, true);
+        assert.equal(replies[8].state, "awaiting-choices");
+        assert.equal(replies[10].result.preMigrationConsentRequired, true);
+        assert.equal(replies[10].consent.microphone, "unverified");
+        assert.equal(replies[13].pendingPhase, "requesting");
+        assert.equal(replies[13].result.activationRequired, true);
+        assert.equal(replies[15].state, "identity-recovered");
+        for (const reply of replies)
+            assert.notEqual(reply.code, "invalid-identity-request");
+        const recovery = spawnSync(bridge, ["--ui-dispatch-fixture"], {
+            input:
+                [{ fixture: "mode", value: 2 }, requests.recover(false)]
+                    .map(JSON.stringify)
+                    .join("\n") + "\n",
+            encoding: "utf8",
+            timeout: 60000,
+        });
+        assert.equal(recovery.status, 0, recovery.stderr);
+        const recovered = recovery.stdout.trim().split("\n").map(JSON.parse);
+        assert.equal(recovered[1].state, "activation-required");
+        assert.equal(recovered[1].result.activationRequired, true);
+        const startup = spawnSync(bridge, ["--ui-dispatch-fixture"], {
+            input:
+                [
+                    { fixture: "mode", value: 4 },
+                    { fixture: "launch-retry" },
+                    request({ action: "status" }),
+                    requests.prepare(true),
+                    { fixture: "join-retry" },
+                    request({ action: "status" }),
+                ]
+                    .map(JSON.stringify)
+                    .join("\n") + "\n",
+            encoding: "utf8",
+            timeout: 60000,
+        });
+        assert.equal(startup.status, 0, startup.stderr);
+        const startupReplies = startup.stdout
+            .trim()
+            .split("\n")
+            .map(JSON.parse);
+        assert.equal(startupReplies[2].state, "idle");
+        assert.equal(startupReplies[2].launchRetrying, true);
+        assert.equal(startupReplies[3].code, "busy");
+        assert.equal(startupReplies[5].state, "idle");
+    },
+);

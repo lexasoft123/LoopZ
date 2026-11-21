@@ -28,6 +28,8 @@ using MigrationConsentCommand =
 // fixed by the implementation; neither the page nor environment can set them.
 MigrationConsentRequest makeMigrationConsentRequest(MigrationConsentValidate validate,
                                                     MigrationConsentCommand command);
+std::unique_ptr<SessionHost> makeMigrationConsentHost(const std::filesystem::path& path,
+                                                      const std::string& requirement);
 MigrationConsentRequest productionMigrationConsentRequest();
 #endif
 } // namespace loopz::macos

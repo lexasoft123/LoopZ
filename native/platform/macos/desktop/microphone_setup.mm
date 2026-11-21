@@ -170,10 +170,14 @@ MigrationConsentRequest makeMigrationConsentRequest(MigrationConsentValidate val
         }
     };
 }
+std::unique_ptr<SessionHost> makeMigrationConsentHost(const std::filesystem::path& path,
+                                                      const std::string& requirement) {
+    return productionSessionHost(path, requirement);
+}
 MigrationConsentRequest productionMigrationConsentRequest() {
     return makeMigrationConsentRequest(
         [](const auto& path, const auto& requirement) {
-            auto host = makeSessionHost({path, {}, {}, {}, {}}, requirement);
+            auto host = makeMigrationConsentHost(path, requirement);
             host->validateEngine();
         },
         [](const auto& arguments, auto timeout, const auto& running, auto responsibility) {

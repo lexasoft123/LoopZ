@@ -169,6 +169,19 @@ static void applicationConsent() {
             decodeMigrationConsent(@"applicationCapture", {0, "{}", "posix-spawn-inherited"});
         },
         "The consent launch did not disclaim responsibility.");
+    // Production validation must construct a host without inspecting or launching
+    // the actual installed Engine; the former empty SessionPaths always threw.
+    auto host = makeMigrationConsentHost("/private/tmp/loopz-test-engine.app", "anchor apple");
+    assert(host);
+    bool reachedValidation = false;
+    try {
+        host->validateEngine();
+    } catch (const std::exception& error) {
+        reachedValidation =
+            std::string(error.what()).find("Background routing requires") == std::string::npos;
+    }
+    assert(
+        reachedValidation); // A missing fixture bundle fails signature validation, not construction.
     std::atomic<bool> cancelled{false};
     auto request = productionMigrationConsentRequest();
     assert([request(@"microphone", cancelled)[@"status"] isEqual:@"cancelled"]);

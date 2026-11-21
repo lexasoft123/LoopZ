@@ -286,6 +286,25 @@ export function renderSetup(state) {
             "recovery",
         );
         assert.equal(screen(snapshot("idle")), null);
+        assert.equal(screen(snapshot("idle", { launchRetrying: true })), null);
+        assert.equal(
+            screen(
+                snapshot("idle", { launchRetrying: true }),
+                "identity-migration-required",
+            ),
+            "busy",
+        );
+        assert.equal(
+            blocksMaintenance(
+                state(snapshot("idle", { launchRetrying: true })),
+            ),
+            false,
+        );
+        assert(
+            !renderSetup(
+                state(snapshot("idle", { launchRetrying: true })),
+            ).includes("disabled"),
+        );
         assert.equal(screen(snapshot("awaiting-choices")), "sheet-prepared");
         assert.equal(screen(snapshot("migrating")), "busy");
         assert.equal(
@@ -297,10 +316,10 @@ export function renderSetup(state) {
         const code = "consent-reprompt-expected";
         assert.equal(
             screen(snapshot(code, {}, { ok: true, identityMigrated: true })),
-            "success",
+            "failed",
         );
         assert.equal(
-            screen(snapshot(code, {}, { ok: false })),
+            screen(snapshot(code, {}, { ok: false, rollbackCompleted: true })),
             "consent-rolled-back",
         );
         assert.equal(
@@ -317,6 +336,31 @@ export function renderSetup(state) {
             ),
             "sheet-prepared",
         );
+        assert.equal(
+            screen(
+                snapshot(
+                    code,
+                    {},
+                    { ok: false, preMigrationConsentRequired: true },
+                ),
+            ),
+            "sheet-prepared",
+        );
+        assert.equal(
+            screen(
+                snapshot(
+                    code,
+                    {},
+                    {
+                        ok: false,
+                        activationRequired: true,
+                        rollbackCompleted: true,
+                    },
+                ),
+            ),
+            "activation-required",
+        );
+        assert.equal(screen(snapshot(code, {}, { ok: false })), "failed");
         assert.equal(
             screen(
                 snapshot(
@@ -609,7 +653,7 @@ export function renderSetup(state) {
         assert(
             page(
                 "consent-reprompt-expected",
-                { ok: false },
+                { ok: false, rollbackCompleted: true },
                 { requiredConsent: ["application-capture"] },
             ).includes(
                 "LoopZ Engine was not allowed to use app audio, so LoopZ restored the previous version.",
@@ -1098,6 +1142,24 @@ export function renderSetup(state) {
             state(snapshot("idle"), "identity-migration-required"),
         ).html;
         assert(!html.includes("Select your LoopZ devices again"));
+    });
+    test("an unverified consent row shows its reason and logs action", () => {
+        const html = render(
+            state(
+                snapshot("awaiting-choices", {
+                    requiredConsent: ["microphone"],
+                    consent: { microphone: "unverified" },
+                    lastConsentResult: {
+                        kind: "microphone",
+                        status: "engine-unavailable",
+                        detail: "Fixture validation failed.",
+                    },
+                }),
+            ),
+        ).html;
+        assert(html.includes("LoopZ could not check this. Try again."));
+        assert(html.includes("Fixture validation failed."));
+        assert(html.includes("Show logs"));
     });
     test("the Settings start-at-login row reports on, needs approval or off", () => {
         assert.equal(loginRowState({ registered: true }), "on");

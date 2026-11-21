@@ -1,6 +1,7 @@
 #include "app_log_bridge.hpp"
 #include <atomic>
 #include <mutex>
+#include <chrono>
 
 namespace loopz::macos {
 struct LogPusher::State {
@@ -182,6 +183,32 @@ void handleLogsOperation(AppLog& log, NSString* operation, NSDictionary* body,
                     @"current" : @(session.current)
                 }];
             reply(@{@"ok" : @YES, @"sessions" : rows});
+            return;
+        }
+        if ([operation isEqual:@"logs.page"]) {
+            if (!onlyKeys(body, @[ @"version", @"operation", @"message" ]) ||
+                ![body[@"message"] isKindOfClass:NSString.class] ||
+                [body[@"message"] length] == 0 || [body[@"message"] length] > 1000) {
+                reply(failed(@"invalid", @"The page error is not valid."));
+                return;
+            }
+            static std::mutex pageLock;
+            static auto start = std::chrono::steady_clock::now();
+            static unsigned count = 0;
+            {
+                std::lock_guard guard(pageLock);
+                auto now = std::chrono::steady_clock::now();
+                if (now - start >= std::chrono::minutes(1)) {
+                    start = now;
+                    count = 0;
+                }
+                if (count++ >= 20) {
+                    reply(failed(@"rate-limited", @"Too many page errors."));
+                    return;
+                }
+            }
+            log.warn("ui", [body[@"message"] UTF8String]);
+            reply(@{@"ok" : @YES});
             return;
         }
         if ([operation isEqual:@"logs.note"]) {

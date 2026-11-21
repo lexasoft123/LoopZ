@@ -24,7 +24,7 @@ import { initialDeviceRate, sampleRateLabel } from "./sample-rates.js";
 import OutputPairRemoval from "./OutputPairRemoval.jsx";
 import HardwareBufferSettings from "./HardwareBufferSettings.jsx";
 import { installationComponents } from "./installation.js";
-import { loginRowState } from "./migration.js";
+import { blocksMaintenance, loginRowState } from "./migration.js";
 import { LogPanel } from "./LogPanel.jsx";
 function ModalFocus({ returnFocus, kind }) {
     const currentKind = useRef(kind);
@@ -1219,6 +1219,8 @@ export default function Dialogs({
                             label={t("Start routing at login")}
                             disabled={
                                 backgroundBusy ||
+                                blocksMaintenance(state) ||
+                                !!state.identityMigration?.pendingPhase ||
                                 !state.background.login?.available
                             }
                             onChange={(enabled) =>

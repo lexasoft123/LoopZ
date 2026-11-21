@@ -110,7 +110,7 @@ export const screens = [
         base(
             "consent-reprompt-expected",
             { requiredConsent: ["microphone"] },
-            { ok: false },
+            { ok: false, rollbackCompleted: true },
         ),
         "consent-reprompt-expected",
         false,
@@ -329,6 +329,11 @@ button("Continue without start at login").click();
 await until(async () => (await migrationCommands()).length === 8);
 sent = await migrationCommands();
 check(sent[6].action === "login-choice" && sent[6].loginChoice === "off" && sent[7].action === "continue", "Continue without start at login records off, then continues");
+await fixture({...legacy(entry[1], entry[2], true), identityReply: {ok: false, code: "busy", detail: "fixture busy"}});
+await sleep(300);
+button("Continue").click();
+await until(() => document.querySelector('[data-screen="login-approval"] [role="alert"]'));
+check(text().includes("LoopZ could not finish the update. Show logs for details."), "Banner refusal is visible");
 
 // 5b. Review fixes: recorded login choice, Ask cancellation, one request per click.
 const base_ = state => ({version: 1, state, busy: false, loginChoice: "on", legacyLoginKnown: false, requiredConsent: [], consent: {}, consentWaived: {}, steps: []});
@@ -353,6 +358,99 @@ await sleep(100);
 button("Continue").click();
 await until(async () => (await since(mark)).length === 1);
 check(same((await since(mark))[0], {action: "prepare", loginChoice: "off", accountFinish: true}), "Account finish sends the switch the user chose");
+mark += 1;
+// A slow prepare can publish its prepared state before its reply arrives.
+await fixture({...legacy(base_("idle"), "identity-migration-required"), identityReplyDelay: 2});
+await sleep(400);
+button("Continue").click();
+await until(async () => (await since(mark)).length === 1);
+await fixture({...legacy(find("sheet-prepared")[1], "consent-reprompt-expected"), identityReplyDelay: 0});
+await sleep(400);
+check(button("Retry").disabled, "Prepared state remains locked while prepare reply is pending");
+await sleep(2100);
+check(!button("Retry").disabled, "Prepare reply releases the lock after the state was published");
+button("Retry").click();
+await until(async () => (await since(mark)).length === 2);
+check(same((await since(mark))[1], {action: "ask", kind: "microphone"}), "Ask reaches bridge after slow prepare");
+mark += 2;
+// A consent prompt can legitimately outlive ten seconds while native is busy.
+const longAsk = structuredClone(find("sheet-prepared")[1]);
+longAsk.consent = {};
+longAsk.consentWaived = {};
+await fixture({...legacy(longAsk, "identity-migration-required"), identityReplyDelay: 12});
+await sleep(400);
+button("Ask now").click();
+await until(async () => (await since(mark)).length === 1);
+const longAsking = {...longAsk, state: "asking-consent", busy: true};
+await fixture({...legacy(longAsking, "identity-migration-required"), identityReplyDelay: 0});
+await sleep(10500);
+check(text().includes("LoopZ is still working. You can check the logs."), "Long Ask shows working progress");
+check(!document.querySelector('[role="alert"]'), "Long Ask has no timeout error while native is busy");
+const longAllowed = {...longAsk, consent: {microphone: "authorized"}};
+await fixture({...legacy(longAllowed, "identity-migration-required"), identityReplyDelay: 0});
+await sleep(2100);
+check(!document.querySelector('[role="alert"]'), "Successful Ask clears any error");
+mark += 1;
+// A helper migration may also legitimately remain busy past ten seconds.
+const readyLong = {...longAsk, requiredConsent: ["microphone"], consent: {microphone: "authorized"}};
+await fixture({...legacy(readyLong, "identity-migration-required"), identityReplyDelay: 12});
+await sleep(400);
+button("Update LoopZ").click();
+await until(async () => (await since(mark)).length === 1);
+await fixture({...legacy({...readyLong, state: "migrating", busy: true}, "identity-migration-required"), identityReplyDelay: 0});
+await sleep(10500);
+check(text().includes("LoopZ is still working. You can check the logs."), "Long update shows working progress");
+check(!document.querySelector('[role="alert"]'), "Long update has no timeout error while native is busy");
+await fixture({...legacy(base_("complete"), "", true), identityReplyDelay: 0});
+await sleep(2100);
+check(!document.querySelector('[role="alert"]'), "Successful update clears any error");
+mark += 1;
+// Continue after commit can wait for the helper status before retiring.
+for (const name of ["login-approval", "committed-pending-proof"]) {
+    const pendingEntry = structuredClone(find(name));
+    await fixture({...legacy(pendingEntry[1], pendingEntry[2], name === "login-approval"), identityReplyDelay: 12});
+    await sleep(400);
+    button("Continue").click();
+    await until(async () => (await since(mark)).length === 1);
+    await fixture({...legacy({...pendingEntry[1], state: "retiring", busy: true}, pendingEntry[2]), identityReplyDelay: 0});
+    await sleep(10500);
+    check(!document.querySelector('[role="alert"]'), name + " delayed status has no timeout error");
+    check(text().includes("Show logs"), name + " delayed status offers logs");
+    await fixture({...legacy(base_("complete"), "", true), identityReplyDelay: 0});
+    await sleep(2100);
+    check(!document.querySelector('[role="alert"]'), name + " status success has no error");
+    mark += 1;
+}
+// An unanswered request must not leave the sheet locked forever.
+await fixture({...legacy(find("sheet-prepared")[1], "consent-reprompt-expected"), identityReplyDelay: 15});
+await sleep(400);
+button("Retry").click();
+await until(async () => (await since(mark)).length === 1);
+await sleep(10300);
+await until(() => document.querySelector('[role="alert"]'));
+check(document.querySelector('[role="alert"]'), "Timeout displays an inline error");
+check(!document.querySelector('.lz-mig-consent button').disabled, "Timeout releases the pending lock");
+check(document.querySelector('[role="alert"]').textContent.includes("Show logs"), "Timeout offers logs");
+window.dispatchEvent(new ErrorEvent("error", {message: "fixture page error"}));
+window.dispatchEvent(new PromiseRejectionEvent("unhandledrejection", {promise: Promise.resolve(), reason: "fixture rejection"}));
+await sleep(300);
+const pageLogs = (await window.webkit.messageHandlers.loopz.postMessage({version: 1, operation: "logs.get"})).entries;
+check(pageLogs.some(entry => entry.line.includes("identity request timed out")), "Timeout is recorded in AppLog");
+check(pageLogs.some(entry => entry.line.includes("fixture page error")), "Window error is recorded in AppLog");
+check(pageLogs.some(entry => entry.line.includes("fixture rejection")), "Unhandled rejection is recorded in AppLog");
+await fixture({...legacy(find("sheet-prepared")[1], "consent-reprompt-expected"), identityReplyDelay: 0});
+document.querySelector('[role="alert"] button').click();
+await until(async () => (await since(mark)).length === 2);
+check((await since(mark))[1].action === "ask", "Retry explicitly sends the failed action again");
+mark += 2;
+await sleep(5000);
+await fixture({...legacy(find("sheet-prepared")[1], "identity-migration-required"), identityReply: {ok: false, code: "busy", detail: "fixture refusal"}});
+await sleep(300);
+button("Retry").click();
+await until(() => document.querySelector('[role="alert"]'));
+await fixture({...legacy({...find("sheet-prepared")[1], state: "asking-consent", busy: true}, "identity-migration-required")});
+await until(() => !document.querySelector('[role="alert"]'));
+checks.push("State change clears a previous error");
 mark += 1;
 // Double click is one request, and the pending state disables the actions.
 await show(base_("idle"), "identity-migration-required", "sheet");
@@ -432,9 +530,16 @@ for (const [login, label] of rows) {
     await until(() => [...document.querySelectorAll(".lz-setting-row")].some(row => row.textContent.includes("Start routing at login") && row.textContent.includes(label)));
     checks.push("Settings start at login row shows " + label);
 }
+const activeSettings = legacy(base_("awaiting-choices"), "identity-migration-required", true);
+activeSettings.identityMigration.pendingPhase = "prepared";
+activeSettings.background = {...(activeSettings.background || {}), login: {registered: true, available: true}};
+await fixture(activeSettings);
+await until(() => [...document.querySelectorAll(".lz-setting-row")].some(row => row.textContent.includes("Start routing at login") && row.querySelector('[role="switch"]')?.disabled));
+checks.push("Settings login switch is disabled during migration");
 button("Done").click();
 await until(() => !document.querySelector('[role="dialog"]'));
 await fixture(legacy(null, "", true));
+await until(() => !document.querySelector("[data-screen]"));
 check(!document.querySelector("[data-screen]"), "Gate-off state shows no migration screen");
 check(same((await state()).snapshot.document, saved), "The migration screens never touch saved routing");
 return {checks};

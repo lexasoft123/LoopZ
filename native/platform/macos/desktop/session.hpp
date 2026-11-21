@@ -34,4 +34,6 @@ class SessionSupervisor {
 };
 std::unique_ptr<SessionHost> productionSessionHost();
 std::unique_ptr<SessionHost> productionSessionHost(const std::filesystem::path& engine);
+std::unique_ptr<SessionHost> productionSessionHost(const std::filesystem::path& engine,
+                                                   const std::string& requirement);
 } // namespace loopz::macos
