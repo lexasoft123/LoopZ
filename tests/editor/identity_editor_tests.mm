@@ -35,6 +35,9 @@ struct Fixture {
         helperRemovals{0}, requests{0}, prompts{0};
     bool available{true}, helperApproved{true}, verified{true}, helperRetireFails{false},
         legacyRetireFails{false}, saveFails{false}, helperRegistered{true};
+    // The saved mix cannot be read (production login.mm throws for inaccessible, unsafe
+    // or invalid routes.json), so requiredConsent() fails.
+    bool requiredThrows{false};
     NSString* crash{nil};
     NSArray* required {
         @[]
@@ -118,6 +121,8 @@ struct Fixture {
             return result;
         };
         op.requiredConsent = [this] {
+            if (requiredThrows)
+                throw std::runtime_error("The saved mix could not be read.");
             return required;
         };
         op.askConsent = [this](NSString* kind, const std::atomic<bool>&) {
@@ -366,6 +371,27 @@ void rollbackAndRetirement() {
             assert([proceed(*restarted)[@"state"] isEqual:@"complete"]);
             assert([f.sent[@"action"] isEqual:@"identity-account-finish"]);
         }
+    }
+    // The helper goes quiet, the user quits, and the machine finishes meanwhile
+    // (identity-status now proves it). Relaunch is an interrupted update: Recover,
+    // never the generic failure the raw helper code would map to.
+    for (NSString* code in
+         @[ @"maintenance-timeout", @"maintenance-interrupted", @"helper-unavailable" ]) {
+        Fixture f;
+        f.helperResult = @{@"ok" : @NO, @"code" : code};
+        {
+            auto m = f.migration();
+            prepare(*m);
+            assert([proceed(*m)[@"state"] isEqual:code]);
+        }
+        auto restarted = f.migration();
+        auto result = restarted->launchRetry();
+        assert([result[@"state"] isEqual:@"recovery-required"]);
+        assert([result[@"pendingPhase"] isEqual:@"account-pending"]);
+        assert(f.helperRemovals == 1 && !f.legacyRemovals && fs::exists(f.op.pending));
+        f.helperResult = nil;
+        assert([restarted->perform(@{@"action" : @"recover"})[@"state"] isEqual:@"complete"]);
+        assert([f.sent[@"action"] isEqual:@"identity-account-finish"] && f.legacyRemovals == 1);
     }
     {
         Fixture f;
@@ -766,6 +792,63 @@ void pendingSafety() {
         assert([proceed(*restarted)[@"state"] isEqual:@"consent-required"] && !f.requests);
     }
 }
+// A prepared record exists, then launch cannot read the saved mix. Native recover is
+// refused for a prepared record and native cancel is accepted, so the interface must
+// offer Start over (cancelAvailable in migration.js derives it from pendingPhase).
+// Every other durable phase rejects cancel with recovery-required.
+void launchReadFailure() {
+    {
+        Fixture f;
+        f.verified = false;
+        {
+            auto m = f.migration();
+            assert([prepare(*m, @"off")[@"pendingPhase"] isEqual:@"prepared"]);
+            assert(fs::exists(f.op.pending));
+        }
+        f.requiredThrows = true;
+        auto restarted = f.migration();
+        auto result = restarted->launchRetry();
+        assert([result[@"state"] isEqual:@"recovery-required"]);
+        assert([result[@"pendingPhase"] isEqual:@"prepared"]);
+        assert(fs::exists(f.op.pending) && !f.requests && !f.legacyRemovals);
+        NSDictionary* recover = restarted->perform(
+            @{@"action" : @"recover",
+              @"allowActivation" : @NO});
+        assert([recover[@"ok"] isEqual:@NO] &&
+               [recover[@"code"] isEqual:@"invalid-identity-transition"]);
+        assert(fs::exists(f.op.pending) && !f.requests);
+        NSDictionary* cancel = restarted->perform(@{@"action" : @"cancel"});
+        assert([cancel[@"state"] isEqual:@"cancelled"] && !cancel[@"ok"]);
+        assert(!fs::exists(f.op.pending) && !f.requests && !f.legacyRemovals);
+        // Once the saved mix can be read again, a fresh update starts.
+        f.requiredThrows = false;
+        assert([prepare(*restarted)[@"state"] isEqual:@"awaiting-choices"]);
+    }
+    // The other durable phases: cancel is rejected and the record is kept.
+    for (NSString* phase : @[ @"requesting", @"account-pending" ]) {
+        Fixture f;
+        f.helperResult = @{@"ok" : @NO, @"code" : @"maintenance-timeout"};
+        {
+            auto m = f.migration();
+            prepare(*m);
+            assert([proceed(*m)[@"pendingPhase"] isEqual:@"requesting"]);
+        }
+        auto restarted = f.migration();
+        if ([phase isEqual:@"account-pending"]) {
+            auto result = restarted->launchRetry(); // The helper finished meanwhile.
+            assert([result[@"state"] isEqual:@"recovery-required"]);
+            assert([result[@"pendingPhase"] isEqual:@"account-pending"]);
+        } else {
+            f.verified = false;
+            auto result = restarted->launchRetry();
+            assert([result[@"state"] isEqual:@"recovery-required"]);
+            assert([result[@"pendingPhase"] isEqual:@"requesting"]);
+        }
+        NSDictionary* cancel = restarted->perform(@{@"action" : @"cancel"});
+        assert([cancel[@"ok"] isEqual:@NO] && [cancel[@"code"] isEqual:@"recovery-required"]);
+        assert(fs::exists(f.op.pending));
+    }
+}
 void corruptReplyMetadata() {
     Fixture f;
     {
@@ -1005,6 +1088,7 @@ int main(int argc, char** argv) {
         validation();
         pendingSafety();
         corruptReplyMetadata();
+        launchReadFailure();
         cancelDuringConsent();
         committedStatusPublishesBusy();
         reviewRegressions();

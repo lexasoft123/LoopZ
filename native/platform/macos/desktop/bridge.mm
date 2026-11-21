@@ -182,10 +182,7 @@ struct Worker {
     std::atomic<bool> installingAudio{false};
     const std::string serviceName;
     std::unique_ptr<EditorConnection> connection;
-    DeviceInventory inventory{{},
-                              {},
-                              DeviceInventory::DiscoveryMode::Automatic,
-                              DeviceInventory::SafetyRefresh::DesktopIdle};
+    DeviceInventory inventory;
     SessionSupervisor session;
     MicrophoneSetup microphoneSetup;
     InstallationProbe installationProbe;
@@ -194,10 +191,16 @@ struct Worker {
     bool identityMigrationFixture{false};
     bool checkingInstallation{false};
     uint64_t nextInstallationCheck{0}; // Transport queue only.
+    // An empty provider and writer select native Core Audio discovery and
+    // buffer writes: the production behavior. Isolated fixtures may inject both.
     Worker(EditorServiceEndpoint endpoint, std::unique_ptr<SessionHost> host, MicrophoneSetup setup,
-           InstallationProbe probe)
+           InstallationProbe probe, DeviceInventory::Provider inventoryProvider = {},
+           DeviceInventory::BufferWriter bufferWriter = {})
         : serviceName(endpoint.serviceName),
           connection(std::make_unique<EditorConnection>(std::move(endpoint))),
+          inventory(std::move(inventoryProvider), std::move(bufferWriter),
+                    DeviceInventory::DiscoveryMode::Automatic,
+                    DeviceInventory::SafetyRefresh::DesktopIdle),
           session(std::move(host)), microphoneSetup(std::move(setup)),
           installationProbe(std::move(probe)) {
         if (!microphoneSetup || !installationProbe)
@@ -363,10 +366,23 @@ void refreshInstallation(std::shared_ptr<Worker> state, uint64_t now) {
                      sessionHost:(std::unique_ptr<SessionHost>)sessionHost
                  microphoneSetup:(MicrophoneSetup)microphoneSetup
                installationProbe:(InstallationProbe)installationProbe {
+    return [self initWithEndpoint:std::move(endpoint)
+                      sessionHost:std::move(sessionHost)
+                  microphoneSetup:std::move(microphoneSetup)
+                installationProbe:std::move(installationProbe)
+                  deviceInventory:{}
+                     bufferWriter:{}];
+}
+- (instancetype)initWithEndpoint:(EditorServiceEndpoint)endpoint
+                     sessionHost:(std::unique_ptr<SessionHost>)sessionHost
+                 microphoneSetup:(MicrophoneSetup)microphoneSetup
+               installationProbe:(InstallationProbe)installationProbe
+                 deviceInventory:(DeviceInventory::Provider)inventoryProvider
+                    bufferWriter:(DeviceInventory::BufferWriter)bufferWriter {
     if ((self = [super init]))
-        _worker =
-            std::make_shared<Worker>(std::move(endpoint), std::move(sessionHost),
-                                     std::move(microphoneSetup), std::move(installationProbe));
+        _worker = std::make_shared<Worker>(std::move(endpoint), std::move(sessionHost),
+                                           std::move(microphoneSetup), std::move(installationProbe),
+                                           std::move(inventoryProvider), std::move(bufferWriter));
     return self;
 }
 - (void)shutdown:(dispatch_block_t)completion {

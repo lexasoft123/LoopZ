@@ -8,6 +8,7 @@
 #include "installation_setup.hpp"
 #include "app_log_bridge.hpp"
 #include "identity_account.hpp"
+#include <loopz/macos/device_inventory.hpp>
 
 @interface LZResources : NSObject <WKURLSchemeHandler>
 - (instancetype)initWithRoot:(NSURL*)root;
@@ -26,6 +27,14 @@
                      sessionHost:(std::unique_ptr<loopz::macos::SessionHost>)sessionHost
                  microphoneSetup:(loopz::macos::MicrophoneSetup)microphoneSetup
                installationProbe:(loopz::macos::InstallationProbe)installationProbe;
+// Isolated fixtures only: replaces native Core Audio discovery and hardware
+// buffer writes. Production passes neither (see the shorter initializers).
+- (instancetype)initWithEndpoint:(loopz::macos::EditorServiceEndpoint)endpoint
+                     sessionHost:(std::unique_ptr<loopz::macos::SessionHost>)sessionHost
+                 microphoneSetup:(loopz::macos::MicrophoneSetup)microphoneSetup
+               installationProbe:(loopz::macos::InstallationProbe)installationProbe
+                 deviceInventory:(loopz::macos::DeviceInventory::Provider)inventoryProvider
+                    bufferWriter:(loopz::macos::DeviceInventory::BufferWriter)bufferWriter;
 - (void)shutdown:(dispatch_block_t)completion;
 - (NSDictionary*)editingContext;
 // Native-only fixture injection; set before driving the bridge.

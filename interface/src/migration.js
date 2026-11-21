@@ -79,6 +79,8 @@ const codeCopy = {
     "account-finish-required": "Finish the update for this account.",
     "identity-recovery-required":
         "An update was interrupted. Recover to continue.",
+    "identity-recovery-unreadable":
+        "LoopZ could not read what it saved for this update. Start over to try again.",
     "recovery-required": "An update was interrupted. Recover to continue.",
     "identity-recovered":
         "The update did not finish. LoopZ restored the previous version. Nothing was lost.",
@@ -164,6 +166,13 @@ export const consentReason = (row, last) =>
 // An interrupted update (any recorded phase other than the two "choose" phases)
 // that needs a consent answer is resumed with "recover": an ordinary "continue"
 // would start a new transaction over the interrupted one.
+// Native cancel ("Start over") is accepted only while the saved record is still
+// "prepared"; an interrupted, committed or account-pending update rejects it
+// with recovery-required (docs/editor-control.md). The same fact decides what
+// the recovery screen offers: a prepared record has nothing to recover (native
+// recover is refused for it) and can only be started over.
+export const cancelAvailable = (snapshot) =>
+    snapshot?.pendingPhase === "prepared";
 export const resumesRecovery = (snapshot) =>
     !!snapshot?.pendingPhase &&
     snapshot.pendingPhase !== "prepared" &&

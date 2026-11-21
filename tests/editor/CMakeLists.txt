@@ -346,4 +346,98 @@ if(LOOPZ_BUILD_MACOS_BACKEND)
     COMMAND "$<TARGET_FILE:loopz-webkit-identity-bridge-tests>" "${CMAKE_BINARY_DIR}/interface")
   set_tests_properties(loopz-webkit-identity-bridge PROPERTIES
     FIXTURES_REQUIRED loopz-webkit-identity-fixture TIMEOUT 60)
+
+  # Production-wired end-to-end migration smoke test. The real interface bundle
+  # in a real WKWebView drives the real LZBridge, identity_account.mm, login.mm
+  # adapter and consent decoder; ONLY system edges are faked and each fake aborts
+  # when something real is reached. No audio-maintenance client is linked, so a
+  # call to the real privileged helper cannot link. docs/validation.md lists
+  # what is real and what is faked. Names start with loopz-webkit-, so none of
+  # them matches the release workflow's launchd exclusion
+  # (-E '^loopz-(routing-service-process|session-process|editor-service-process)$').
+  add_executable(loopz-webkit-migration-smoke-tests webkit_migration_smoke_tests.mm
+    migration_smoke/denied_production.mm
+    migration_smoke/denied_system_edges.cpp
+    migration_smoke/real_microphone_setup.mm
+    migration_smoke/real_installation_setup.mm
+    ../../native/platform/macos/desktop/editing_actions.mm
+    ../../native/platform/macos/desktop/bridge.mm
+    ../../native/platform/macos/desktop/app_log_bridge.mm
+    ../../native/platform/macos/desktop/release_updates.mm
+    ../../native/platform/macos/desktop/resources.mm
+    ../../native/platform/macos/desktop/login.mm
+    ../../native/platform/macos/desktop/identity_account.mm)
+  loopz_macos_objc(loopz-webkit-migration-smoke-tests)
+  loopz_test_target(loopz-webkit-migration-smoke-tests)
+  target_compile_definitions(loopz-webkit-migration-smoke-tests PRIVATE
+    LOOPZ_SMOKE_DIRECTORY="${CMAKE_CURRENT_SOURCE_DIR}/migration_smoke"
+    LOOPZ_SMOKE_COPY="${PROJECT_SOURCE_DIR}/interface/src/locales/copy.json"
+    LOOPZ_IDENTITY_EDITOR_REPLIES="${PROJECT_SOURCE_DIR}/tests/editor/fixtures/identity-editor-helper-replies.json")
+  # NOT loopz_desktop_permissions / loopz_desktop_setup: their sources are compiled through
+  # migration_smoke/real_*.mm with the launching factories renamed, and the real
+  # session_host.mm / session_process.cpp are replaced by denied_production.mm, so the
+  # production launch paths do not exist in this binary (check_denied_imports.py verifies).
+  target_include_directories(loopz-webkit-migration-smoke-tests PRIVATE
+    "${PROJECT_SOURCE_DIR}/native/platform/macos/include")
+  target_link_libraries(loopz-webkit-migration-smoke-tests PRIVATE loopz_app_log loopz_editor_service
+    loopz_audio_maintenance "-framework WebKit"
+    "-framework Security" "-framework UniformTypeIdentifiers" "-framework ServiceManagement"
+    "-framework CoreServices")
+  add_dependencies(loopz-webkit-migration-smoke-tests loopz-interface)
+  add_test(NAME loopz-webkit-migration-smoke-build
+    COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}" --target loopz-webkit-migration-smoke-tests)
+  set_tests_properties(loopz-webkit-migration-smoke-build PROPERTIES
+    FIXTURES_SETUP loopz-webkit-migration-smoke-fixture RESOURCE_LOCK loopz-fixture-build TIMEOUT 900)
+  # Static proof that no launch / hardware-audio entry point can be reached from code linked
+  # into the smoke binary (the dynamic proof is a mutation run, see docs/validation.md).
+  add_test(NAME loopz-webkit-migration-smoke-denials
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/migration_smoke/check_denied_imports.py"
+      "$<TARGET_FILE:loopz-webkit-migration-smoke-tests>"
+      "${CMAKE_CURRENT_SOURCE_DIR}/migration_smoke/denied_system_edges.cpp")
+  set_tests_properties(loopz-webkit-migration-smoke-denials PROPERTIES
+    FIXTURES_REQUIRED loopz-webkit-migration-smoke-fixture TIMEOUT 60)
+  # name;scenario[:variant][;WxH window size]. Every scenario runs in en, ru and zh so
+  # the path/raw-detail and forward-control invariants hold in each language.
+  foreach(smoke IN ITEMS
+      "happy;happy"
+      "consent-failures;consent-failures"
+      "waiver;waiver"
+      "login-approval;login-approval"
+      "login-keep-off;login-keep-off"
+      "login-unavailable;login-unavailable"
+      "retirement-pending;retirement-pending"
+      "helper-approval;helper-approval"
+      "controls;controls"
+      "launch-read-failure;launch-read-failure"
+      "helper-timeout-recover;helper-timeout-recover"
+      "helper-timeout-relaunch;helper-timeout-relaunch"
+      "dormant-account;dormant-account"
+      "second-account;second-account"
+      "pending-older-prepared;pending-older-build:prepared"
+      "pending-older-requesting;pending-older-build:requesting"
+      "pending-older-invalid;pending-older-build:invalid"
+      "tour;tour"
+      # The first-run welcome card must not cover the update screens at the 1080x650
+      # minimum window or narrower: empty store, store with the tour pending, tour seen.
+      "tour-defer-fresh-1080x650;tour-defer:fresh;1080x650"
+      "tour-defer-pending-1080x650;tour-defer:pending;1080x650"
+      "tour-defer-seen-1080x650;tour-defer:seen;1080x650"
+      "tour-defer-fresh-680x860;tour-defer:fresh;680x860"
+      "tour-defer-pending-680x860;tour-defer:pending;680x860"
+      "tour-defer-seen-680x860;tour-defer:seen;680x860")
+    list(GET smoke 0 smoke_name)
+    list(GET smoke 1 smoke_scenario)
+    set(smoke_size "")
+    list(LENGTH smoke smoke_length)
+    if(smoke_length GREATER 2)
+      list(GET smoke 2 smoke_size)
+    endif()
+    foreach(smoke_language IN ITEMS en ru zh)
+      add_test(NAME loopz-webkit-migration-smoke-${smoke_name}-${smoke_language}
+        COMMAND loopz-webkit-migration-smoke-tests "${CMAKE_BINARY_DIR}/interface"
+          ${smoke_scenario} ${smoke_language} ${smoke_size})
+      set_tests_properties(loopz-webkit-migration-smoke-${smoke_name}-${smoke_language} PROPERTIES
+        FIXTURES_REQUIRED loopz-webkit-migration-smoke-fixture TIMEOUT 180)
+    endforeach()
+  endforeach()
 endif()

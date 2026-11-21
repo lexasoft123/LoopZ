@@ -13,6 +13,7 @@ const html_row = (html, kind) => {
     return html.slice(start, html.indexOf("</li>", start));
 };
 import {
+    cancelAvailable,
     labelText,
     loginUnknown,
     blocksMaintenance,
@@ -1403,6 +1404,210 @@ export function renderSetup(state) {
                 assert(html.includes(text("Show logs")), language);
             }
         }
+    });
+    test("Start over is offered exactly when native cancel is accepted: a prepared record", () => {
+        // Native accepts cancel only for a prepared record (identity_editor_tests.mm
+        // launchReadFailure pins this); every other durable phase rejects it.
+        assert.equal(cancelAvailable({ pendingPhase: "prepared" }), true);
+        for (const pendingPhase of [
+            "account-pending",
+            "requesting",
+            "committed",
+            "committed-pending-proof",
+            "rollback",
+        ])
+            assert.equal(
+                cancelAvailable({ pendingPhase }),
+                false,
+                pendingPhase,
+            );
+        assert.equal(cancelAvailable({}), false);
+        assert.equal(cancelAvailable(null), false);
+    });
+    test("every forward control carries its stable identity (data-act), in every language", () => {
+        // Tools identify a control by data-act, never by its translated label.
+        const label = (key, language) =>
+            language === "en" ? key : copy[key][language === "ru" ? 0 : 1];
+        // The enabled buttons that are not forward controls: openers and the logs link.
+        const OPENERS = [
+            "Show logs",
+            "Open settings",
+            "Open Login Items",
+            "Open Privacy settings",
+            "Open microphone privacy settings",
+            "Open app audio privacy settings",
+        ];
+        const enabled = (html) =>
+            [...html.matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/g)]
+                .filter((match) => !/\sdisabled(=|\s|>)/.test(match[1]))
+                .filter((match) => !/role="switch"/.test(match[1]));
+        const acts = (html) =>
+            enabled(html)
+                .map((match) => (match[1].match(/data-act="([^"]+)"/) ?? [])[1])
+                .filter(Boolean);
+        // Every other enabled button must be a known opener: an untagged one would be a control
+        // the smoke driver cannot tell from a non-forward one.
+        const untagged = (html, language) =>
+            enabled(html)
+                .filter((match) => !/data-act=/.test(match[1]))
+                .map((match) => match[2].replace(/<[^>]*>/g, "").trim())
+                .filter(
+                    (text) =>
+                        !OPENERS.some((key) => label(key, language) === text),
+                );
+        const screens = [
+            [
+                "sheet",
+                state(snapshot("idle"), "identity-migration-required"),
+                ["prepare"],
+            ],
+            [
+                "sheet-prepared",
+                state(
+                    snapshot("awaiting-choices", {
+                        requiredConsent: ["microphone"],
+                        consent: { microphone: "authorized" },
+                        pendingPhase: "prepared",
+                    }),
+                ),
+                ["update", "cancel"],
+            ],
+            [
+                "sheet-prepared (consent asked)",
+                state(
+                    snapshot("awaiting-choices", {
+                        requiredConsent: ["microphone"],
+                        consent: { microphone: "not-determined" },
+                        pendingPhase: "prepared",
+                    }),
+                ),
+                ["allow", "skip", "cancel"],
+            ],
+            [
+                "recovery (interrupted)",
+                state(
+                    snapshot("recovery-required", {
+                        pendingPhase: "requesting",
+                    }),
+                ),
+                ["recover"],
+            ],
+            [
+                "recovery (prepared)",
+                state(
+                    snapshot("recovery-required", { pendingPhase: "prepared" }),
+                ),
+                ["cancel"],
+            ],
+            [
+                "failed",
+                state(snapshot("failed", {}, { ok: false })),
+                ["try-again"],
+            ],
+            [
+                "account-finish",
+                state(snapshot("account-finish-required", {}, { ok: false })),
+                ["continue"],
+            ],
+            [
+                "login-approval",
+                state(
+                    snapshot("login-item-approval-required", {}, { ok: false }),
+                ),
+                ["continue", "keep-off"],
+            ],
+            [
+                "success",
+                state(snapshot("complete", {}, { ok: true })),
+                ["done"],
+            ],
+        ];
+        for (const language of ["en", "ru", "zh-CN"])
+            for (const [name, migration, expected] of screens) {
+                const { html } = render(migration, language);
+                assert.deepEqual(acts(html), expected, `${name} (${language})`);
+                assert.deepEqual(
+                    untagged(html, language.slice(0, 2)),
+                    [],
+                    `untagged enabled buttons on ${name} (${language})`,
+                );
+            }
+    });
+    test("the recovery screen offers the action native accepts for the saved phase", () => {
+        const page = (pendingPhase, language = "en") =>
+            render(
+                state(
+                    snapshot(
+                        "recovery-required",
+                        pendingPhase ? { pendingPhase } : {},
+                        { ok: false, code: "identity-account-pending-invalid" },
+                    ),
+                ),
+                language,
+            ).html;
+        const button = (html, label) =>
+            [...html.matchAll(/<button\b[^>]*>[^<]*<\/button>/g)]
+                .map((match) => match[0])
+                .find((markup) => markup.includes(`>${label}<`));
+        // A prepared record whose saved data could not be read: Start over works
+        // natively (cancel), Recover is refused, so only Start over is offered.
+        const prepared = page("prepared");
+        assert(
+            prepared.includes(
+                "LoopZ could not read what it saved for this update.",
+            ),
+        );
+        assert(button(prepared, "Start over"), "Start over is offered");
+        assert(!button(prepared, "Start over").includes("disabled"));
+        assert(
+            !button(prepared, "Recover"),
+            "Recover is refused for a prepared record",
+        );
+        assert(
+            !prepared.includes("unavailable while the update is interrupted"),
+        );
+        // Interrupted, committed and account-pending updates cannot be cancelled:
+        // Start over stays disabled with its visible reason, Recover is enabled.
+        for (const pendingPhase of [
+            "requesting",
+            "committed",
+            "account-pending",
+            undefined,
+        ]) {
+            const html = page(pendingPhase);
+            assert(
+                html.includes(
+                    "An update was interrupted. Recover to continue.",
+                ),
+            );
+            assert(
+                button(html, "Start over").includes("disabled"),
+                String(pendingPhase),
+            );
+            assert(
+                !button(html, "Recover").includes("disabled"),
+                String(pendingPhase),
+            );
+            assert(
+                html.includes(
+                    "Start over is unavailable while the update is interrupted.",
+                ),
+                String(pendingPhase),
+            );
+        }
+        // The prepared variant is translated.
+        for (const [index, language] of [
+            [0, "ru"],
+            [1, "zh-CN"],
+        ])
+            assert(
+                page("prepared", language).includes(
+                    copy[
+                        "LoopZ could not read what it saved for this update. Start over to try again."
+                    ][index],
+                ),
+                language,
+            );
     });
     test("an interrupted update resumes with recover, an ordinary one with continue", () => {
         assert.equal(resumesRecovery({ pendingPhase: "requesting" }), true);

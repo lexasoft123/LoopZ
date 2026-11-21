@@ -121,3 +121,103 @@ targets with symlinked parents, concurrent installer locks, manifest traversal,
 extra files, incompatible protocol, resource-level driver differences, changed
 defaults/service identity, and broker-stop failure during rollback. These tests
 use temporary destinations and do not mutate the installed system.
+
+## Identity migration smoke test
+
+`loopz-webkit-migration-smoke-*` (`tests/editor/webkit_migration_smoke_tests.mm`,
+scenario scripts in `tests/editor/migration_smoke/`) walks the whole migration the
+way a user does and clicks every control by its accessible name. It exists because
+earlier fixtures replaced the production adapters and missed real defects (an Ask
+now that did nothing, an app-audio kind spelling mismatch, a recovery dead end).
+
+Real: the built interface bundle in a real `WKWebView`; `LZBridge` (`bridge.mm`);
+`IdentityEditorMigration` (`identity_account.mm`); the `login.mm` adapter
+(`makeIdentityEditorOperations`, including its kind translation); the consent
+request and decoder (`makeMigrationConsentRequest`, `decodeMigrationConsent`); the
+real helper request boundary (`validateAudioMaintenanceRequest`); the AppLog and the
+Logs panel; the saved graph (`routes.json`), the pending record and the support
+directory, all on disk under a private temp root.
+
+Faked: `SMAppService` (a subclass), the privileged helper (helper-shaped replies from
+`tests/editor/fixtures/identity-editor-helper-replies.json`), the Engine signature check
+and launch plus TCC answers (the JSON the Engine prints), the Engine session (records,
+never runs launchctl), the Core Audio inventory (injected through `LZBridge`'s fixture
+initializer), System Settings and URL opens, the release-check network request, and
+the install probe's identity state (the real probe reports it only in a target-identity
+build).
+
+Enforced boundaries. Reaching any of these from code that is linked into the smoke
+binary ends the process with exit status 70 before the real action, and each has been
+shown by a mutation that bypasses the injection (artifacts, `mutation-d1` to `d4`):
+every real `SMAppService` factory; opening System Settings or any URL other than the two
+Privacy panes; the release check and release page; the `AVCaptureDevice` microphone
+prompt and status read; `requestAudioMaintenance` (the helper's XPC); the production
+factories `productionMigrationConsentRequest`, `productionMicrophoneSetup`,
+`productionInstallationProbe` and `productionSessionHost` (all overloads), `makeSessionHost`
+and `sessionCommand` (the real `session_host.mm` and `session_process.cpp` are not
+linked at all); `posix_spawn`/`posix_spawnp`; and the hardware Core Audio entry points
+(`AudioObject*`, `AudioDevice*`, `AudioHardware*`, `AudioComponent*`, `AudioUnit*`,
+`AudioOutputUnit*`). Their denials live in `tests/editor/migration_smoke/denied_*.{mm,cpp}`;
+`loopz-webkit-migration-smoke-denials` checks the built binary with `nm` and fails if it
+imports a launch or hardware-audio entry point that is not denied. The production
+consent and install-probe code under test is compiled unchanged through
+`real_microphone_setup.mm` and `real_installation_setup.mm`, with only the launching
+factories renamed.
+
+Not enforced, and therefore not claimed: calls that system frameworks make inside the
+process (WebKit, Foundation, AppKit) are not intercepted; file system access is not
+blocked (the home guard only DETECTS a change after the run, and only for LoopZ-owned
+app data in the real home: its support and log directories, the installed editor's cache,
+and preference, cache, saved-state and login-agent entries named for either LoopZ
+identity or for the test binary); the TCC database, launchd and the installed app are not
+observed; the helper's implementation is linked (for its request validator) but its entry
+points are never called. A clean run is evidence that no enforced boundary was reached,
+not proof that nothing real was touched.
+
+Scenarios: the legacy happy path; every consent outcome per kind; the waiver path;
+login-item approval, Keep it off and the login-unavailable banner; the retirement-pending
+banner and its retry on relaunch; the setup helper's approval sheet; helper timeout with
+recover and with relaunch (which must land on Recover); dormant and second accounts;
+records left by an earlier build; a prepared update whose saved mix can no longer be read at
+launch (Start over must be the working exit); a control sweep (login switch, privacy panes,
+Start over, the disabled Start over on recovery, the failure alert's Retry); and tour-defer, which
+proves the first-run welcome card never covers the update screens at 1080x650 and 680x860
+(empty store, store with the tour pending, tour seen) and comes back afterwards unless seen.
+Every scenario runs in en, ru and zh. Invariants checked in every state: no
+filesystem path, bundle or launchd identifier, or raw native code or detail anywhere
+on the page outside the Logs panel (sampled every 40 ms and at every settled screen; a
+sampling check, so a detail shown for less than the interval can be missed); every
+screen that takes over the workspace has at least one enabled forward or exit control,
+where the login switch, Show logs and the System Settings openers do not count, and a
+forward control is not just enabled markup: every click goes through the real bridge and
+native must ACCEPT the action it sends (a top-level `ok:false` reply such as
+`invalid-identity-transition` fails the click). A forward control declares itself in
+markup (`data-act`, never its translated label, so en, ru and zh are checked identically; the
+login switch, Show logs and the Settings openers carry none). A screen counts as proven (not a
+dead end) only when a control INSIDE the migration screen sent, since the click, exactly the
+ordered, completed and native-accepted identity requests that are expected for that (screen,
+`data-act`, kind, saved phase): Continue on the sheet prepares; Update continues, or
+recovers when the saved record is interrupted (its phase is read from the real pending file);
+an Allow or Skip asks or waives for exactly its own kind; Keep it off sends the login choice
+and then continue; Retry repeats the one request that failed (the interface re-sends only that
+request, never a whole batch), so a Retry whose last request did not fail fails. A control without
+`data-act` inside the screen may not send any identity request; the one exception is the login
+switch, which on a prepared update sends exactly one login choice and never proves a screen. A
+control is judged by what it was when it was clicked, because a click that changes screens unmounts
+or reuses the node. No request, a missing
+continuation, an extra or reordered request, another control's action, or a control missing from
+the table fails the click, and clicks that send nothing record nothing: closing the Logs panel,
+Show logs, a draft switch and a terminal Done never prove a screen. At the end of every run
+each settled blocking screen the scenario visited must be proven, so a screen whose only
+enabled control always fails, or does nothing, cannot pass. The driver's own rules are tested
+in a Node VM (`interface/tests/migration-smoke-driver.test.mjs`, in en, ru and zh). A busy
+screen may disable everything except Show logs but must offer Show logs and must leave
+the busy state; Cancel stays enabled while macOS is asking. An informational banner
+must not take over the workspace. Controls are found by accessible name, must be
+unique, enabled and hit-testable, and are clicked through the page; every enabled control
+of an update screen must be uncovered once scrolled into view. Not exercised: real
+SMAppService/BTM behaviour, the production Engine validate/launch lambdas, and installed,
+hardware and real-TCC acceptance.
+
+A tripwire ends the process with exit status 70 (a crash would make macOS write a report
+into ~/Library). Run with `LOOPZ_SMOKE_ARTIFACTS=<dir>` to write screenshots.

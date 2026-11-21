@@ -540,7 +540,10 @@ export default function App({
                                 )}
                             </Banner>
                         )}
-                        {showWelcome && !tourOpen && (
+                        {/* The welcome card is deferred, not dropped, while the update
+                            screen owns the workspace: it would otherwise sit on top of
+                            the update's own buttons (Start over, Show logs). */}
+                        {showWelcome && !tourOpen && !migrationPanel && (
                             <Banner
                                 heading={t("New to LoopZ?")}
                                 footer={
@@ -602,7 +605,7 @@ export default function App({
                                     state.background.detail &&
                                     !state.background.managed
                                         ? t("Audio couldn’t start")
-                                        : "Connecting to LoopZ"
+                                        : t("Connecting to LoopZ")
                                 }
                                 icon={<Icon name="replay" size={20} />}
                                 footer={
@@ -802,7 +805,7 @@ export default function App({
                             <h2>
                                 {state.connected
                                     ? t("Connect your sound.")
-                                    : "Your audio workspace"}
+                                    : t("Your audio workspace")}
                             </h2>
                             <p>
                                 {state.canEdit || state.canCreate

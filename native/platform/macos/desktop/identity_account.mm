@@ -683,7 +683,15 @@ NSDictionary* IdentityEditorMigration::launchRetry() {
                     save();
                     model_[@"requiredConsent"] = requiredConsent();
                     NSDictionary* finalState = pending_[@"lastResult"] ?: proof;
-                    publish(finalState[@"code"] ?: @"account-finish-required", finalState);
+                    NSString* code = finalState[@"code"];
+                    // The helper went quiet before the quit and finished the machine
+                    // meanwhile. That is an interrupted update: the user lands on
+                    // Recover, never on a generic failure.
+                    const bool uncertain = [@[
+                        @"maintenance-timeout", @"maintenance-interrupted", @"helper-unavailable"
+                    ] containsObject:code ?: NSNull.null];
+                    publish(uncertain ? @"recovery-required" : (code ?: @"account-finish-required"),
+                            finalState);
                 } else
                     publish(@"idle", proof);
             }

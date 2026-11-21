@@ -5,6 +5,7 @@ import { Switch } from "./components/Switch.jsx";
 import { t } from "./i18n.js";
 import { reportPageError } from "./page-errors.js";
 import {
+    cancelAvailable,
     consentLine,
     consentReason,
     resumesRecovery,
@@ -499,6 +500,7 @@ function Sheet({
                     <>
                         <Button
                             variant="primary"
+                            data-act="update"
                             data-mig-update=""
                             disabled={pending || view.busy || !ready}
                             onClick={() =>
@@ -512,6 +514,7 @@ function Sheet({
                             {t("Update LoopZ")}
                         </Button>
                         <Button
+                            data-act="cancel"
                             data-mig-cancel=""
                             disabled={
                                 (view.busy &&
@@ -532,6 +535,7 @@ function Sheet({
                 ) : (
                     <Button
                         variant="primary"
+                        data-act="prepare"
                         disabled={pending}
                         onClick={() =>
                             send(requests.prepare(loginOn, view.accountFinish))
@@ -550,9 +554,16 @@ function Final({ view, send, pending }) {
     const { id } = view;
     // The user's recorded choice, never a default: an explicit off stays off.
     const chosen = view.snapshot.loginChoice !== "off";
-    const act = (label, message, primary = false) => (
+    // Recovery offers what native will accept: a prepared record (its saved data
+    // could not be read at launch) can only be started over; an interrupted,
+    // committed or account-pending update can only be recovered.
+    const startOver = id === "recovery" && cancelAvailable(view.snapshot);
+    // `id` is the control's stable identity (data-act): tests and tools resolve a control by
+    // it, never by its translated label.
+    const act = (id, label, message, primary = false) => (
         <Button
             variant={primary ? "primary" : undefined}
+            data-act={id}
             disabled={pending}
             onClick={() => send(...message)}
         >
@@ -584,7 +595,9 @@ function Final({ view, send, pending }) {
         id === "final-notice"
             ? view.code
             : id === "recovery"
-              ? "identity-recovery-required"
+              ? startOver
+                  ? "identity-recovery-unreadable"
+                  : "identity-recovery-required"
               : id === "recovered"
                 ? "identity-recovered"
                 : id === "account-finish"
@@ -592,19 +605,34 @@ function Final({ view, send, pending }) {
                   : id;
     const actions = {
         "other-account-active": () =>
-            act("Try again", [requests.continue()], true),
+            act("try-again", "Try again", [requests.continue()], true),
         "consent-rolled-back": () =>
-            act("Try again", [requests.prepare(chosen)], true),
-        "account-finish": () => act("Continue", [requests.continue()], true),
-        recovery: () => (
-            <>
-                {act("Recover", [requests.recover()], true)}
-                {act("Start over", [requests.cancel()])}
-            </>
-        ),
-        recovered: () => act("Try again", [requests.prepare(chosen)]),
+            act("try-again", "Try again", [requests.prepare(chosen)], true),
+        "account-finish": () =>
+            act("continue", "Continue", [requests.continue()], true),
+        recovery: () =>
+            startOver ? (
+                act("cancel", "Start over", [requests.cancel()], true)
+            ) : (
+                <>
+                    {act("recover", "Recover", [requests.recover()], true)}
+                    {/* The editor contract refuses to cancel an interrupted update
+                        (recovery-required), so Start over is offered disabled with
+                        its reason instead of an enabled button that always fails. */}
+                    <Button
+                        data-act="cancel"
+                        disabled
+                        aria-describedby="lz-mig-start-over-reason"
+                    >
+                        {labelText(t("Start over"))}
+                    </Button>
+                </>
+            ),
+        recovered: () =>
+            act("try-again", "Try again", [requests.prepare(chosen)]),
         "activation-required": () =>
             act(
+                "reload",
                 "Reload audio",
                 [
                     view.snapshot.pendingPhase === "prepared"
@@ -614,8 +642,8 @@ function Final({ view, send, pending }) {
                 true,
             ),
         "committed-pending-proof": () =>
-            act("Continue", [requests.continue()], true),
-        failed: () => act("Try again", [requests.prepare(chosen)]),
+            act("continue", "Continue", [requests.continue()], true),
+        failed: () => act("try-again", "Try again", [requests.prepare(chosen)]),
     };
     return (
         <>
@@ -629,6 +657,13 @@ function Final({ view, send, pending }) {
             )}
             <Preserved paths={view.preserved} />
             <Steps steps={view.steps} />
+            {id === "recovery" && !startOver && (
+                <p className="lz-mig-hint" id="lz-mig-start-over-reason">
+                    {t(
+                        "Start over is unavailable while the update is interrupted.",
+                    )}
+                </p>
+            )}
             <div className="lz-mig-actions lz-mig-footer">
                 {actions[id]?.()}
             </div>
@@ -704,6 +739,7 @@ export function MigrationPanel({ state, transport, refresh, onShowLogs }) {
                     <p>{failedText()}</p>
                     <Button
                         size="sm"
+                        data-act="retry"
                         disabled={pending || view.busy}
                         onClick={retry}
                     >
@@ -776,7 +812,11 @@ export function MigrationBanners({ state, transport, refresh, onShowLogs }) {
                 heading={t("LoopZ is up to date.")}
                 footer={
                     <div className="lz-mig-actions">
-                        <Button size="sm" onClick={() => setDismissed(true)}>
+                        <Button
+                            size="sm"
+                            data-act="done"
+                            onClick={() => setDismissed(true)}
+                        >
                             {t("Done")}
                         </Button>
                         {logs}
@@ -808,6 +848,7 @@ export function MigrationBanners({ state, transport, refresh, onShowLogs }) {
                         <Button
                             size="sm"
                             variant="primary"
+                            data-act="continue"
                             disabled={pending}
                             onClick={() => send(requests.continue())}
                         >
@@ -815,6 +856,7 @@ export function MigrationBanners({ state, transport, refresh, onShowLogs }) {
                         </Button>
                         <Button
                             size="sm"
+                            data-act="keep-off"
                             disabled={pending}
                             onClick={() =>
                                 send(
@@ -839,6 +881,7 @@ export function MigrationBanners({ state, transport, refresh, onShowLogs }) {
                         <p>{failedText()}</p>
                         <Button
                             size="sm"
+                            data-act="retry"
                             disabled={pending || busySnapshot(view.snapshot)}
                             onClick={retry}
                         >
@@ -856,12 +899,13 @@ export function MigrationBanners({ state, transport, refresh, onShowLogs }) {
             : (view.notices[0] ?? "legacy-helper-retirement-pending");
     return (
         <Banner {...common} heading={copyFor(code)} footer={logs}>
-            <MigrationNotes view={view} />
+            <MigrationNotes view={view} skip={code} />
         </Banner>
     );
 }
 
-function MigrationNotes({ view }) {
+// `skip` is the notice already used as the banner heading: say it once.
+function MigrationNotes({ view, skip }) {
     return (
         <>
             {view.id === "success" &&
@@ -888,7 +932,10 @@ function MigrationNotes({ view }) {
                 </p>
             )}
             {view.notices
-                .filter((code) => code !== "login-item-unavailable")
+                .filter(
+                    (code) =>
+                        code !== "login-item-unavailable" && code !== skip,
+                )
                 .map((code) => (
                     <p key={code}>{copyFor(code)}</p>
                 ))}

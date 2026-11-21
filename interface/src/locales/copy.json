@@ -888,5 +888,27 @@
     "Open app audio privacy settings": [
         "Открыть настройки приватности звука приложений",
         "打开应用音频隐私设置"
+    ],
+    "Your audio workspace": ["Ваше звуковое пространство", "您的音频工作区"],
+    "Connecting to LoopZ": ["Подключение к LoopZ", "正在连接 LoopZ"],
+    "The background engine is still starting.": [
+        "Фоновый аудиодвижок ещё запускается.",
+        "后台音频引擎仍在启动。"
+    ],
+    "Another engine job occupies LoopZ’s session. Quit that session before starting this one.": [
+        "Сеанс LoopZ занят другой задачей движка. Завершите тот сеанс, прежде чем запускать этот.",
+        "另一个引擎任务占用了 LoopZ 的会话。请先退出该会话，再启动此会话。"
+    ],
+    "Routing is provided by a separate Engine session.": [
+        "Маршрутизацию обеспечивает отдельный сеанс Engine.",
+        "路由由单独的 Engine 会话提供。"
+    ],
+    "Start over is unavailable while the update is interrupted.": [
+        "Начать заново нельзя, пока обновление прервано.",
+        "更新中断期间无法重新开始。"
+    ],
+    "LoopZ could not read what it saved for this update. Start over to try again.": [
+        "LoopZ не удалось прочитать сохранённые данные этого обновления. Нажмите «Начать заново», чтобы повторить попытку.",
+        "LoopZ 无法读取为此次更新保存的数据。请选择“重新开始”重试。"
     ]
 }

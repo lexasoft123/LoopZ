@@ -978,21 +978,26 @@ apply. A production gate-OFF action returns `identity-migration-disabled`.
 | `waive`        | Required `kind`                                                                         | Explicitly waive that required kind only. Explain that its sources may remain silent until Engine access is allowed.                                                                                                                                                                                                                                                                                 |
 | `continue`     | Optional Boolean `allowActivation` (default false)                                      | Resume E3 if needed, require E4 evidence/waiver for every kind, then send exactly one `migrate` or `identity-account-finish`. After a recorded commit, only renew proof and retry registration cleanup.                                                                                                                                                                                              |
 | `recover`      | Optional Boolean `allowActivation` (default false)                                      | With no account record, explicitly request helper `repair` to recover a machine context; while prepared, refuse with `invalid-identity-transition` so it cannot bypass E4. After an uncertain E5, recompute required kinds, combine persisted helper requirements, enforce consent, and send one explicit recovery request. Account recovery uses `identity-account-finish`; machine recovery uses `repair`. |
-| `cancel`       | None                                                                                    | Before E5, E7 restores owned registration intent while preserving legacy registrations. During Ask now, cancel only that consent request and return to the prepared sheet; a later explicit Start over runs E7. An uncertain request, account pending on a committed machine, or a committed result awaiting proof rejects cancellation with `recovery-required`.                                                                                       |
+| `cancel`       | None                                                                                    | Before E5, E7 restores owned registration intent while preserving legacy registrations. During Ask now, cancel only that consent request and return to the prepared sheet; a later explicit Start over runs E7. An uncertain request, account pending on a committed machine, or a committed result awaiting proof rejects cancellation with `recovery-required`. The interface derives Start over from `pendingPhase`: it is offered only for a `prepared` record (for example a launch that cannot read the saved mix publishes `recovery-required` with `pendingPhase: prepared`; native recover is refused there, cancel is accepted, so Start over is then the only action), and is disabled with a one-line reason for every other phase.                                                                                       |
 
 With migration enabled, results are version-1 snapshots also present as
 `identityMigration` in desktop `state`. Native WebKit fixtures may explicitly
 inject this feature with `LZBridge.setIdentityMigration` even in gate-OFF builds;
 this is not selectable over IPC. The registered `loopz-webkit-identity-bridge`
 fixture uses this gate bypass and a fake `askConsent`; production consent host
-construction is separately covered by `loopz-microphone-setup-tests`. Mutating bridge actions emit
+construction is separately covered by `loopz-microphone-setup-tests`. The
+`loopz-webkit-migration-smoke-*` tests instead run the production login adapter and
+consent decoder end to end with only system edges faked (docs/validation.md). Mutating bridge actions emit
 `loopz-identity-migration` on `window` with their result in `event.detail`. Poll
 `status` for intermediate progress while an action promise is pending. A saved
 `prepared` record resumes the choice sheet on relaunch or another `prepare`;
 `pendingPhase` identifies the durable phase. A launch status check stays in the
 background on a healthy installation; a pending record or migration-required
-probe shows progress. Resume only observes Login Item status; an explicit user
-choice may register it. Concurrent mutations return structured `busy` errors.
+probe shows progress. A launch status check that finds an account record saved
+after an uncertain helper outcome (`maintenance-timeout`, `maintenance-interrupted`
+or `helper-unavailable`), with the machine since verified, publishes
+`recovery-required` so the user lands on Recover rather than a generic failure.
+Resume only observes Login Item status; an explicit user choice may register it. Concurrent mutations return structured `busy` errors.
 The page watchdog reports a missing reply after ten idle seconds; it suspends
 that idle timer while native reports work in progress, and shows a non-error
 working state at the 70-second Ask or 170-second Continue/Recover outer cap.
