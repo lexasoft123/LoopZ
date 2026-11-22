@@ -726,7 +726,7 @@ void refreshInstallation(std::shared_ptr<Worker> state, uint64_t now) {
                                                   ? @"x-apple.systempreferences:com.apple."
                                                     @"preference.security?Privacy_Microphone"
                                                   : @"x-apple.systempreferences:com.apple."
-                                                    @"preference.security?Privacy_ScreenCapture"];
+                                                    @"preference.security?Privacy_AudioCapture"];
             const bool opened = [NSWorkspace.sharedWorkspace openURL:url];
             reply(@{@"ok" : @(opened)},
                   opened ? nil : @"Open Privacy & Security in System Settings");

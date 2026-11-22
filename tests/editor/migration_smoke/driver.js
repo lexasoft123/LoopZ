@@ -205,6 +205,8 @@
         sheet: { prepare: only("prepare") },
         "sheet-prepared": {
             allow: ({ kind }) => [[`ask:${kind}`]],
+            // Check again on a denied row asks once, like Allow (macOS shows no prompt).
+            recheck: ({ kind }) => [[`ask:${kind}`]],
             skip: ({ kind }) => [[`waive:${kind}`]],
             update: ({ phase }) => [[resumes(phase) ? "recover" : "continue"]],
             cancel: only("cancel"),
@@ -251,7 +253,7 @@
             throw new Error(
                 `forward control "${act}" on ${screen} has no expectation: add it to FORWARD`,
             );
-        if ((act === "allow" || act === "skip") && !context.kind)
+        if (["allow", "recheck", "skip"].includes(act) && !context.kind)
             throw new Error(
                 `consent control "${act}" is not inside a data-kind group`,
             );
@@ -568,6 +570,42 @@
             throw new Error(
                 `${kind} should explain "${S.T(key)}" but reads: ${text}`,
             );
+    };
+    // Records the geometry of the given probes at every DOM mutation (and the screen shown
+    // at that moment) so a test can prove the layout never moved while a request ran. Tops
+    // are measured from the screen's heading, so scrolling the sheet is not a layout move.
+    S.watchLayout = (probes) => {
+        const samples = [];
+        const round = (value) => Math.round(value * 10) / 10;
+        const take = () => {
+            const origin =
+                document.getElementById("lz-mig-title")?.getBoundingClientRect()
+                    .top ?? 0;
+            samples.push({
+                screen: S.screen(),
+                boxes: probes.map((probe) => {
+                    const rect = probe()?.getBoundingClientRect();
+                    return rect
+                        ? `${round(rect.top - origin)}+${round(rect.height)}`
+                        : "gone";
+                }),
+            });
+        };
+        const observer = new MutationObserver(take);
+        observer.observe(document.body, {
+            subtree: true,
+            childList: true,
+            attributes: true,
+            characterData: true,
+        });
+        take();
+        return {
+            stop: () => {
+                observer.disconnect();
+                take();
+                return samples;
+            },
+        };
     };
     S.noReason = (kind) => {
         for (const key of [

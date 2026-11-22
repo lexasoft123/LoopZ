@@ -36,7 +36,7 @@ await S.waitFor(
     async () => (await S.native("facts")).privacyOpened.length === 1,
     "the Privacy settings to open",
 );
-await S.click(S.T("Allow app audio"));
+await S.click(S.T("Check app audio again"));
 await S.expectRow("application-capture", "Couldn't verify");
 S.reason("application-capture", "The request timed out before macOS answered.");
 await S.click(S.T("Skip app audio for now"));

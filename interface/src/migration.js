@@ -55,6 +55,9 @@ const kindText = {
         retryLabel: "Try microphone again",
         skipLabel: "Skip microphone for now",
         privacyLabel: "Open microphone privacy settings",
+        recheckLabel: "Check microphone again",
+        blocked:
+            "macOS has this blocked for LoopZ Engine. Allow it in System Settings → Privacy & Security → Microphone, or skip for now.",
         pane: "microphone",
     },
     "application-capture": {
@@ -67,6 +70,9 @@ const kindText = {
         retryLabel: "Try app audio again",
         skipLabel: "Skip app audio for now",
         privacyLabel: "Open app audio privacy settings",
+        recheckLabel: "Check app audio again",
+        blocked:
+            "macOS has this blocked for LoopZ Engine. Allow it in System Settings → Privacy & Security → System Audio Recording, or skip for now.",
         pane: "audio",
     },
 };
@@ -142,8 +148,19 @@ export function consentRows(snapshot, result) {
         return { kind, status, group, waived };
     });
 }
+// Decided on the macOS answer, not the group: a kind the user skipped is still
+// blocked, and asking again would only return the stored denial (and drop the skip).
+export const isBlocked = (row) =>
+    row.status === "denied" || row.status === "restricted";
 export const consentSatisfied = (rows) =>
     rows.every((row) => row.group === "allowed" || row.group === "waived");
+// A denied (or restricted) row never offers Allow: macOS keeps a stored denial and does not
+// prompt again, so a new ask would only return the same answer. Only a row that
+// was never asked, could not be verified or was skipped offers Allow / Try again.
+export const offersAllow = (row) => row.group !== "allowed" && !isBlocked(row);
+// The Logs-panel line that explains why a denied row offers no Allow.
+export const deniedLine = (kind) =>
+    `identity consent: kind=${kind} is denied by macOS, which keeps the stored answer and shows no prompt again; the update screen offers Open settings, Check again and Skip for now instead of Allow`;
 // The native adapter may spell a kind its own way ("applicationCapture"); the
 // page matches on the canonical kebab kind and tolerates both.
 export const canonicalKind = (kind) =>
@@ -426,8 +443,8 @@ export const copyFor = (key) =>
     codeCopy[key] ? t(codeCopy[key]) : t(failedCopy);
 export const failedText = () => t(failedCopy);
 
-// Requests sent over the identity-migration bridge operation. They are built
-// only by click handlers; nothing in the interface calls them on state change.
+// Requests sent over the identity-migration bridge operation. They are built by
+// click handlers, and by the one-shot re-check after returning from Settings.
 export const request = (message) => ({
     version: 1,
     operation: "identity-migration",

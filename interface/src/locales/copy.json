@@ -824,7 +824,20 @@
     "Retry": ["Повторить", "重试"],
     "Recover": ["Восстановить", "恢复"],
     "Try again": ["Повторить попытку", "重试"],
-    "Open Privacy settings": ["Настройки приватности", "隐私设置"],
+    "Check again": ["Проверить снова", "再次检查"],
+    "Check microphone again": ["Проверить микрофон снова", "再次检查麦克风"],
+    "Check app audio again": [
+        "Проверить звук приложений снова",
+        "再次检查应用音频"
+    ],
+    "macOS has this blocked for LoopZ Engine. Allow it in System Settings → Privacy & Security → Microphone, or skip for now.": [
+        "macOS запретила это для LoopZ Engine. Разрешите доступ в «Системных настройках» → «Конфиденциальность и безопасность» → «Микрофон» или пропустите пока.",
+        "macOS 已阻止 LoopZ Engine 使用此项。请在“系统设置”→“隐私与安全性”→“麦克风”中允许，或暂时跳过。"
+    ],
+    "macOS has this blocked for LoopZ Engine. Allow it in System Settings → Privacy & Security → System Audio Recording, or skip for now.": [
+        "macOS запретила это для LoopZ Engine. Разрешите доступ в «Системных настройках» → «Конфиденциальность и безопасность» → «Запись системного звука» или пропустите пока.",
+        "macOS 已阻止 LoopZ Engine 使用此项。请在“系统设置”→“隐私与安全性”→“系统音频录制”中允许，或暂时跳过。"
+    ],
     "Allow the LoopZ setup helper in System Settings, then continue.": [
         "Разрешите помощник настройки LoopZ в системных настройках, затем продолжите.",
         "请在“系统设置”中允许 LoopZ 设置助手，然后继续。"

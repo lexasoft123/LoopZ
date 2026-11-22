@@ -382,6 +382,14 @@ SessionCommandResult fakeEngineCommand(const std::vector<std::string>& arguments
             script.pop_front();
         w.consentCalls.push_back(kind + ":" + outcome);
     }
+    // "denied-slow" is a denial that macOS takes a while to report (long enough for the
+    // page to show its asking state); the wire outcome is plain "denied". A stored
+    // denial and a fresh prompt are told apart only by the script, as in production.
+    if (outcome == "denied-slow") {
+        outcome = "denied";
+        for (int waited = 0; waited < 80 && running.load(); ++waited)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
     if (outcome == "engine-unavailable")
         throw SessionCommandError(SessionCommandFailure::LaunchFailed,
                                   ("The Engine could not be started at " +
@@ -399,8 +407,9 @@ SessionCommandResult fakeEngineCommand(const std::vector<std::string>& arguments
     if (kind == "microphone") {
         const char* status = outcome == "authorized" ? "authorized"
                              : outcome == "denied"   ? "denied"
-                             : outcome == "timeout"  ? "not-determined"
-                                                     : "unknown";
+                             : outcome == "timeout" || outcome == "not-determined"
+                                 ? "not-determined"
+                                 : "unknown";
         const bool requested = outcome != "unverified";
         const bool completed = outcome != "timeout" && requested;
         char line[160];
@@ -417,8 +426,11 @@ SessionCommandResult fakeEngineCommand(const std::vector<std::string>& arguments
     const bool ok = outcome == "authorized";
     NSDictionary* object = @{
         @"version" : @1,
-        @"applicationCapture" : ok ? @"authorized"
-                                   : (outcome == "denied" ? @"denied" : @"unverified"),
+        @"applicationCapture" : ok
+            ? @"authorized"
+            : (outcome == "denied"
+                   ? @"denied"
+                   : (outcome == "not-determined" ? @"not-determined" : @"unverified")),
         @"tapStarted" : @(ok),
         @"sourceStarted" : @(ok),
         @"knownSignal" : @(ok),
@@ -498,8 +510,7 @@ void installEdgeTripwires() {
         const std::string value = str(url.absoluteString);
         const bool allowed =
             value == "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone" ||
-            value ==
-                "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
+            value == "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture";
         if (!allowed)
             tripwire("-[NSWorkspace openURL:] " + value);
         std::lock_guard lock(gWorld->mutex);

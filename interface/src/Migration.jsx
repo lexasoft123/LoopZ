@@ -8,10 +8,12 @@ import {
     cancelAvailable,
     consentLine,
     consentReason,
+    consentRows,
     resumesRecovery,
     bannerScreens,
     consentSatisfied,
     copyFor,
+    deniedLine,
     deviceWarning,
     failedText,
     kindCopy,
@@ -20,6 +22,8 @@ import {
     loginUnknown,
     requests,
     migrationView,
+    isBlocked,
+    offersAllow,
     recordMissingCode,
 } from "./migration.js";
 
@@ -92,8 +96,10 @@ async function withWatchdog(transport, message, isBusy) {
     }
 }
 
-// Sends exactly one bridge request per click. Nothing here reacts to a state
-// change by sending another request: every state needs a new user choice.
+// Sends one bridge request per click. Nothing here reacts to a state change by
+// sending another request: every state needs a new user choice. The one
+// exception is a single re-check on returning from System Settings (see Consent),
+// armed by the Open settings click and used up by its first run.
 function useMigrationActions(snapshot, transport, refresh, active) {
     const [pending, setPending] = useState(false);
     const [failed, setFailed] = useState(false);
@@ -116,6 +122,20 @@ function useMigrationActions(snapshot, transport, refresh, active) {
         if (line === logged.current) return;
         logged.current = line;
         note(transport, line);
+    }, [snapshot, transport, active]);
+    // Why a denied row offers no Allow, once per time a kind becomes denied.
+    const deniedLogged = useRef(new Set());
+    useEffect(() => {
+        if (!snapshot || !active) return;
+        const denied = new Set(
+            consentRows(snapshot, snapshot.result)
+                .filter(isBlocked)
+                .map((row) => row.kind),
+        );
+        for (const kind of denied)
+            if (!deniedLogged.current.has(kind))
+                note(transport, deniedLine(kind));
+        deniedLogged.current = denied;
     }, [snapshot, transport, active]);
     // A ref, not state: two clicks in one tick must still send one request.
     const inFlight = useRef(false);
@@ -283,6 +303,34 @@ function Consent({ view, send, pending, openPrivacy, onShowLogs }) {
         await new Promise((resolve) => setTimeout(resolve, 50));
         if (alive.current) place(kind, action, origin);
     };
+    // After "Open settings", coming back to LoopZ checks that kind once. Armed
+    // only by that click, it needs the window to have really lost focus first and
+    // disarms itself on use, so it can never loop: a still-denied answer waits
+    // for the next click.
+    const returning = useRef(null);
+    const sendRef = useRef(null);
+    sendRef.current = (kind) =>
+        act(kind, "recheck", requests.ask(kind), document.activeElement);
+    useEffect(() => {
+        const leave = () => {
+            if (returning.current) returning.current.left = true;
+        };
+        const back = () => {
+            const armed = returning.current;
+            if (!armed?.left) return;
+            returning.current = null;
+            const row = latest.current.consent.find(
+                (item) => item.kind === armed.kind,
+            );
+            if (row && isBlocked(row)) sendRef.current(armed.kind);
+        };
+        window.addEventListener("blur", leave);
+        window.addEventListener("focus", back);
+        return () => {
+            window.removeEventListener("blur", leave);
+            window.removeEventListener("focus", back);
+        };
+    }, []);
     if (!view.consent.length) return null;
     return (
         <ul className="lz-mig-consent" ref={root}>
@@ -338,11 +386,21 @@ function Consent({ view, send, pending, openPrivacy, onShowLogs }) {
                                     </LinkButton>
                                 </>
                             )}
-                            {!done && (
-                                <p className="lz-mig-hint">{t(copy.skip)}</p>
+                            {isBlocked(row) ? (
+                                // One stable line: the same element is there while
+                                // macOS is asked again, so the row never changes height.
+                                <p className="lz-mig-hint" data-mig-blocked="">
+                                    {t(copy.blocked)}
+                                </p>
+                            ) : (
+                                !done && (
+                                    <p className="lz-mig-hint">
+                                        {t(copy.skip)}
+                                    </p>
+                                )
                             )}
                             <div className="lz-mig-actions">
-                                {!done && (
+                                {offersAllow(row) && (
                                     <Button
                                         size="sm"
                                         variant="primary"
@@ -367,14 +425,39 @@ function Consent({ view, send, pending, openPrivacy, onShowLogs }) {
                                             : t("Allow")}
                                     </Button>
                                 )}
-                                {row.group === "denied" && (
-                                    <Button
-                                        size="sm"
-                                        aria-label={t(copy.privacyLabel)}
-                                        onClick={() => openPrivacy(copy.pane)}
-                                    >
-                                        {t("Open Privacy settings")}
-                                    </Button>
+                                {isBlocked(row) && (
+                                    <>
+                                        <Button
+                                            size="sm"
+                                            variant="primary"
+                                            aria-label={t(copy.privacyLabel)}
+                                            onClick={() => {
+                                                returning.current = {
+                                                    kind: row.kind,
+                                                    left: false,
+                                                };
+                                                openPrivacy(copy.pane);
+                                            }}
+                                        >
+                                            {t("Open settings")}
+                                        </Button>
+                                        <Button
+                                            size="sm"
+                                            disabled={pending}
+                                            data-act="recheck"
+                                            aria-label={t(copy.recheckLabel)}
+                                            onClick={(event) =>
+                                                act(
+                                                    row.kind,
+                                                    "recheck",
+                                                    requests.ask(row.kind),
+                                                    event.currentTarget,
+                                                )
+                                            }
+                                        >
+                                            {t("Check again")}
+                                        </Button>
+                                    </>
                                 )}
                                 {!done && !row.waived && (
                                     <LinkButton
@@ -685,6 +768,18 @@ export function MigrationPanel({ state, transport, refresh, onShowLogs }) {
     useEffect(() => {
         if (failed) errorRef.current?.scrollIntoView({ block: "nearest" });
     }, [failed]);
+    // A quick answer from macOS must not flash this notice above the rows and
+    // push them down: it appears only when native stays busy for a while.
+    const [slow, setSlow] = useState(false);
+    const waiting = !!view && pending && view.busy;
+    useEffect(() => {
+        if (!waiting) {
+            setSlow(false);
+            return undefined;
+        }
+        const timer = setTimeout(() => setSlow(true), 1500);
+        return () => clearTimeout(timer);
+    }, [waiting]);
     const screenId = view?.id;
     // Keyboard focus follows the screen: a click that replaces the screen would
     // otherwise leave focus on a removed button. When the panel closes, focus
@@ -701,6 +796,8 @@ export function MigrationPanel({ state, transport, refresh, onShowLogs }) {
     if (!view) return null;
     const openPrivacy = (pane) =>
         transport({ version: 1, operation: "privacy", pane }).catch(() => {});
+    // This intro belongs to the unprepared sheet. While the prepared sheet asks
+    // macOS or works, it stays out so the rows below do not jump down and back.
     const sheet = ["sheet", "sheet-prepared", "busy"].includes(view.id);
     return (
         <section
@@ -712,7 +809,14 @@ export function MigrationPanel({ state, transport, refresh, onShowLogs }) {
             <h2 id="lz-mig-title" ref={heading} tabIndex={-1}>
                 {t("Finish updating LoopZ")}
             </h2>
-            {view.id === "sheet" || view.id === "busy" ? (
+            {view.id === "sheet" ||
+            (view.id === "busy" &&
+                ![
+                    "asking-consent",
+                    "migrating",
+                    "retiring",
+                    "rolling-back",
+                ].includes(view.snapshot.state)) ? (
                 <p>
                     {t(
                         "Finish updating LoopZ. Your audio keeps playing with the previous version until you do.",
@@ -724,7 +828,7 @@ export function MigrationPanel({ state, transport, refresh, onShowLogs }) {
                     {copyFor(code)}
                 </p>
             ))}
-            {(stillWorking || (pending && view.busy)) && (
+            {(stillWorking || (waiting && slow)) && (
                 <div role="status">
                     <p>
                         {t("LoopZ is still working. You can check the logs.")}

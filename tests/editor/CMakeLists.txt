@@ -401,6 +401,8 @@ if(LOOPZ_BUILD_MACOS_BACKEND)
   foreach(smoke IN ITEMS
       "happy;happy"
       "consent-failures;consent-failures"
+      "denied-consent;denied-consent"
+      "denied-skip;denied-skip"
       "waiver;waiver"
       "login-approval;login-approval"
       "login-keep-off;login-keep-off"

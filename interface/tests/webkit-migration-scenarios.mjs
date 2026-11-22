@@ -299,7 +299,7 @@ check(text().includes("We could not read your previous setting."), "An unreadabl
 check(text().includes("Other accounts on this Mac need to open LoopZ once"), "Dormant accounts are noted");
 check(button("Update LoopZ").disabled, "Update is disabled while a required kind is neither allowed nor waived");
 check(text().includes("Couldn't verify") && !text().includes("Not allowed"), "Unverified is not presented as denied");
-check(button("Try again") && !text().includes("Open Privacy settings"), "Unverified offers Try again and no denial path");
+check(button("Try again") && !text().includes("Open settings"), "Unverified offers Try again and no denial path");
 await sleep(500);
 check((await migrationCommands()).length === 1, "A new state does not send another request by itself");
 button("Try again").click();

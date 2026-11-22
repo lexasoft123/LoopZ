@@ -104,7 +104,11 @@ const extras = [
     "Update LoopZ",
     "Recover",
     "Try again",
-    "Open Privacy settings",
+    "Check again",
+    "Check microphone again",
+    "Check app audio again",
+    "macOS has this blocked for LoopZ Engine. Allow it in System Settings → Privacy & Security → Microphone, or skip for now.",
+    "macOS has this blocked for LoopZ Engine. Allow it in System Settings → Privacy & Security → System Audio Recording, or skip for now.",
     "Allow the LoopZ setup helper in System Settings, then continue.",
     "LoopZ could not finish the update. Show logs for details.",
     "An unreadable update record was set aside. You can start the update again.",
@@ -484,12 +488,69 @@ export function renderSetup(state) {
         assert(unverified.includes(">Try again<"));
         assert(!unverified.includes(">Allow<"));
         assert(!unverified.includes("Not allowed"));
-        assert(!unverified.includes("Open Privacy settings"));
-        const denied = page("denied");
-        assert(denied.includes("Not allowed"));
-        assert(denied.includes(">Allow<"));
-        assert(denied.includes("Open Privacy settings"));
-        assert(!denied.includes("verify"));
+        assert(!unverified.includes("Open settings"));
+        const pending = page(undefined);
+        assert(pending.includes(">Allow<"));
+        assert(!pending.includes("Open settings"));
+        for (const status of ["denied", "restricted"]) {
+            const denied = page(status);
+            assert(denied.includes("Not allowed"));
+            // macOS never prompts again: no no-op Allow, an explanation instead.
+            assert(!denied.includes(">Allow<"), status);
+            assert(!denied.includes(">Try again<"), status);
+            assert(
+                denied.includes(
+                    "Allow it in System Settings → Privacy &amp; Security → Microphone, or skip for now.",
+                ),
+                status,
+            );
+            assert(denied.includes(">Open settings<"), status);
+            assert(denied.includes(">Check again<"), status);
+            assert(denied.includes("Skip for now"), status);
+            assert(!denied.includes("verify"));
+        }
+        // Open settings is the primary action. It is an opener, not a forward
+        // control, so it carries no data-act; Check again does.
+        assert.match(
+            page("denied"),
+            /<button[^>]*aria-label="Open microphone privacy settings"[^>]*>[^<]*Open settings/,
+        );
+        assert.match(page("denied"), /data-act="recheck"/);
+    });
+    test("a skipped kind that macOS still denies offers no no-op Allow", () => {
+        const html = render(
+            state(
+                snapshot("awaiting-choices", {
+                    requiredConsent: ["microphone"],
+                    consent: { microphone: "denied" },
+                    consentWaived: { microphone: true },
+                }),
+            ),
+        ).html;
+        assert(html.includes(">Skipped<"));
+        assert(!html.includes(">Allow<"));
+        assert(!html.includes("Skip for now"));
+        assert(html.includes(">Open settings<"));
+        assert(html.includes(">Check again<"));
+    });
+    test("asking macOS does not rewrite the prepared sheet's layout", () => {
+        const page = (code) =>
+            render(
+                state(
+                    snapshot(code, {
+                        requiredConsent: ["microphone"],
+                        consent: { microphone: "denied" },
+                    }),
+                ),
+            ).html;
+        const intro = "Your audio keeps playing with the previous version";
+        // The unprepared intro paragraph must not appear and vanish around an ask.
+        assert(!page("awaiting-choices").includes(intro));
+        assert(!page("asking-consent").includes(intro));
+        assert(page("preparing").includes(intro));
+        // The denied row keeps the same explanation while it is being asked again.
+        for (const code of ["awaiting-choices", "asking-consent"])
+            assert(page(code).includes("or skip for now."), code);
     });
     test("waivers are per kind, shown as helper text and a quiet Skip for now", () => {
         const html = render(
@@ -502,12 +563,17 @@ export function renderSetup(state) {
             ),
         ).html;
         // Helper text, not a button caption.
-        assert(html.includes("If you skip, microphone sources stay silent"));
         assert(html.includes("If you skip, app audio sources stay silent"));
+        // The denied microphone explains the block instead (which already offers Skip).
+        assert(!html.includes("If you skip, microphone sources stay silent"));
+        assert(html.includes("or skip for now."));
         assert(html.includes(">Skipped<"));
-        // Only the not-yet-skipped kind offers Skip for now; both offer Allow.
+        // Only the not-yet-skipped kind offers Skip for now. A denied kind
+        // offers Open settings and Check again instead of a no-op Allow; the
+        // skipped kind can still be allowed.
         assert.equal((html.match(/Skip for now/g) || []).length, 1);
-        assert.equal((html.match(/>Allow</g) || []).length, 2);
+        assert.equal((html.match(/>Allow</g) || []).length, 1);
+        assert(html.includes(">Open settings<"));
     });
     test("the sheet shows its warnings, the login switch and the device warning only on target", () => {
         const page = (extra = {}, probe = "identity-migration-required") =>
@@ -1433,7 +1499,6 @@ export function renderSetup(state) {
             "Show logs",
             "Open settings",
             "Open Login Items",
-            "Open Privacy settings",
             "Open microphone privacy settings",
             "Open app audio privacy settings",
         ];
@@ -1680,11 +1745,7 @@ export function renderSetup(state) {
             "identity-recovery-required",
         ];
         // Diagnostic or informational controls never make progress.
-        const passive = new Set([
-            "Show logs",
-            "Open Privacy settings",
-            "Open settings",
-        ]);
+        const passive = new Set(["Show logs", "Open settings"]);
         let shown = 0;
         for (const code of states)
             for (const pendingPhase of phases)
@@ -1789,7 +1850,7 @@ export function renderSetup(state) {
                 "Start LoopZ at login.",
                 "Skip for now",
                 "Update LoopZ",
-                "Open Privacy settings",
+                "Open settings",
             ])
                 assert(!html.includes(text), `${language}: ${text}`);
             assert(

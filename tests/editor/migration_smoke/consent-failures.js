@@ -76,10 +76,12 @@ await S.waitFor(
     "the Privacy settings to open",
 );
 const privacy = (await S.native("facts")).privacyOpened;
-if (!privacy[0].endsWith("Privacy_ScreenCapture"))
+if (!privacy[0].endsWith("Privacy_AudioCapture"))
     throw new Error("wrong Privacy pane: " + privacy);
 await S.shot("05-denied");
-await S.click(S.T("Allow app audio"));
+if (S.has(S.T("Allow app audio")))
+    throw new Error("a denied row must not offer a no-op Allow");
+await S.click(S.T("Check app audio again"));
 await S.expectRow("application-capture", "Couldn't verify");
 S.reason("application-capture", "The request timed out before macOS answered.");
 await S.click(S.T("Try app audio again"));

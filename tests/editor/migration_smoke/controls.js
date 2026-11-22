@@ -33,7 +33,7 @@ S.invariants("sheet-prepared");
 // A refused Ask (the app is reported as not installed) is retried with the failure alert's
 // Retry, which must repeat that very Ask. In zh, Retry and Try again read alike.
 await S.native("installed", { value: false });
-await S.click(S.T("Allow microphone"), document, { refuses: true });
+await S.click(S.T("Check microphone again"), document, { refuses: true });
 await S.waitFor(() => S.has(S.T("Retry")), "the failure alert with Retry");
 await S.native("installed", { value: true });
 await S.click(S.T("Retry"));
