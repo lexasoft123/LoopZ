@@ -46,6 +46,12 @@ struct AudioMaintenanceFixture {
     std::optional<uid_t> installedRootOwner;
     std::function<uid_t(const std::filesystem::path&, uid_t)> installedEntryOwner;
     std::function<void(const char*)> checkpoint;
+#if defined(LOOPZ_IDENTITY_FAULT_INJECTION)
+    // Fault injection inside the identity context writer: stage is
+    // "temporary-write" or "rename"; phase is the record being published.
+    // Only the test build of the maintenance library defines this member.
+    std::function<void(const char* stage, const std::string& phase)> identityContextWrite;
+#endif
     std::function<void()>
         identityOwnershipChange; // Observe only, after stat guards, before fchown.
 };

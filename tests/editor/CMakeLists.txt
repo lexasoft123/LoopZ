@@ -207,15 +207,34 @@ if(LOOPZ_BUILD_MACOS_BACKEND)
   add_test(NAME loopz-install-caveats-contract COMMAND "${Python3_EXECUTABLE}"
     "${PROJECT_SOURCE_DIR}/tests/install_caveats_contract_tests.py")
   set_tests_properties(loopz-audio-maintenance-client PROPERTIES TIMEOUT 15)
+  # A test-only build of the maintenance library with journal-write fault
+  # injection compiled in. The production library (linked into LoopZSetup) is
+  # built without LOOPZ_IDENTITY_FAULT_INJECTION and contains no such seam.
+  set(loopz_maintenance_dir "${PROJECT_SOURCE_DIR}/native/platform/macos/desktop")
+  add_library(loopz_audio_maintenance_faults STATIC
+    "${loopz_maintenance_dir}/audio_maintenance.mm"
+    "${loopz_maintenance_dir}/audio_maintenance_service.mm"
+    "${loopz_maintenance_dir}/catalog_channel.cpp"
+    "${loopz_maintenance_dir}/maintenance_files.mm"
+    "${loopz_maintenance_dir}/maintenance_host_policy.cpp")
+  loopz_macos_objc(loopz_audio_maintenance_faults)
+  target_compile_definitions(loopz_audio_maintenance_faults PUBLIC LOOPZ_IDENTITY_FAULT_INJECTION=1)
+  target_link_libraries(loopz_audio_maintenance_faults PUBLIC loopz_app_log loopz_desktop_session
+    loopz_route_store "-framework Foundation" "-framework Security" "-framework CoreAudio")
   add_executable(loopz-audio-maintenance-tests audio_maintenance_tests.mm
     ../../native/platform/macos/desktop/identity_account.mm)
   loopz_macos_objc(loopz-audio-maintenance-tests)
   loopz_test_target(loopz-audio-maintenance-tests)
-  target_link_libraries(loopz-audio-maintenance-tests PRIVATE loopz_audio_maintenance "-framework ServiceManagement")
+  target_link_libraries(loopz-audio-maintenance-tests PRIVATE loopz_audio_maintenance_faults "-framework ServiceManagement")
   add_test(NAME loopz-audio-maintenance COMMAND loopz-audio-maintenance-tests)
   add_test(NAME loopz-identity-migration COMMAND "${Python3_EXECUTABLE}"
     "${PROJECT_SOURCE_DIR}/tests/identity_migration_tests.py" "$<TARGET_FILE:loopz-audio-maintenance-tests>")
   set_tests_properties(loopz-identity-migration PROPERTIES ENVIRONMENT "LOOPZ_EXPECT_MIGRATION=${LOOPZ_MIGRATE_IDENTITY}")
+  # Hermetic replay of the 2026-11-22 MacBook migration failure: the real helper
+  # transaction against a private fake root with launchctl's exact replies,
+  # failure and crash injection at every step, and relaunch recovery.
+  add_test(NAME loopz-identity-macbook-replay COMMAND loopz-audio-maintenance-tests --macbook-replay)
+  set_tests_properties(loopz-identity-macbook-replay PROPERTIES TIMEOUT 600)
 endif()
 
 if(LOOPZ_BUILD_MACOS_BACKEND)

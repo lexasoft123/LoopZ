@@ -1,4 +1,8 @@
 #include "../../native/platform/macos/desktop/login_launch_testing.hpp"
+#include "../../native/platform/macos/desktop/identity_migration.hpp"
+#include <filesystem>
+#include <fstream>
+#include <unistd.h>
 #include "../../native/platform/macos/include/loopz/macos/identities.hpp"
 #import <Foundation/Foundation.h>
 #include <cassert>
@@ -59,6 +63,34 @@ int main() {
         assert(!validIdentityLoginReceipt(receipt));
         receipt.st_mode = S_IFREG | 0620;
         assert(!validIdentityLoginReceipt(receipt));
+        // The root-only identity journal: an unprivileged login item cannot
+        // tell an empty directory from a pending context (EACCES either way).
+        {
+            namespace fs = std::filesystem;
+            auto pattern = (fs::temp_directory_path() / "loopz-login-root-XXXXXX").string();
+            assert(mkdtemp(pattern.data()));
+            const fs::path directory = fs::path(pattern) / "identity-migration";
+            const auto context = directory / "context.plist";
+            assert(identityRootContext(context.c_str()) == IdentityRootContext::Absent);
+            fs::create_directory(directory);
+            assert(identityRootContext(context.c_str()) == IdentityRootContext::Absent);
+            std::ofstream(context) << "pending";
+            assert(identityRootContext(context.c_str()) == IdentityRootContext::Present);
+            if (geteuid() != 0) {
+                fs::permissions(directory, fs::perms::none);
+                assert(identityRootContext(context.c_str()) == IdentityRootContext::Unreadable);
+                fs::permissions(directory, fs::perms::owner_all);
+            }
+            fs::remove_all(pattern);
+            for (bool receipt : {false, true}) {
+                assert(identityLoginRootPending(IdentityRootContext::Present, receipt));
+                assert(!identityLoginRootPending(IdentityRootContext::Absent, receipt));
+                // After a verified machine commit the empty journal directory
+                // remains; the login item must still start the Engine.
+                assert(identityLoginRootPending(IdentityRootContext::Unreadable, receipt) ==
+                       !receipt);
+            }
+        }
         std::puts(
             "PASS: actual login entry policy, labels, receipt validation and gate-OFF behavior");
     }
