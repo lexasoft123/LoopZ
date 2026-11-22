@@ -294,6 +294,22 @@ NSDictionary* identityAccountPending(Session& session, NSString* code, bool lega
     result[@"otherAccountsLegacyActive"] = active;
     return result;
 }
+// Journal-write fault injection exists only in the test build of this
+// library (LOOPZ_IDENTITY_FAULT_INJECTION); production code has no such seam.
+#if defined(LOOPZ_IDENTITY_FAULT_INJECTION)
+void identityContextWrite(const char* stage, NSDictionary* record) {
+    if (fixture && fixture->identityContextWrite)
+        fixture->identityContextWrite(stage, [record[@"phase"] isKindOfClass:NSString.class]
+                                                 ? [record[@"phase"] UTF8String]
+                                                 : "");
+}
+#else
+#define identityContextWrite(stage, record) ((void)0)
+#endif
+// The context is published by renaming a fully written temporary. A failed
+// write, fsync or rename unlinks that temporary: the root-only folder must not
+// keep unpublished bytes that an unprivileged login item reads as a pending
+// transaction. A process death in this window is cleaned up by the next request.
 void saveIdentityRecord(const fs::path& directory, NSDictionary* record) {
     NSData* data = [NSPropertyListSerialization dataWithPropertyList:record
                                                               format:NSPropertyListBinaryFormat_v1_0
@@ -305,17 +321,107 @@ void saveIdentityRecord(const fs::path& directory, NSDictionary* record) {
     const int fd =
         open(temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     require(fd >= 0, "Identity recovery context could not be created.");
-    const auto count = write(fd, data.bytes, data.length);
-    const bool saved = count == static_cast<ssize_t>(data.length) && !fsync(fd);
-    close(fd);
-    require(saved, "Identity recovery context could not be saved.");
-    fs::rename(temporary, directory / "context.plist");
+    try {
+        bool saved = false;
+        try {
+            identityContextWrite("temporary-write", record);
+            const auto count = write(fd, data.bytes, data.length);
+            saved = count == static_cast<ssize_t>(data.length) && !fsync(fd);
+        } catch (...) {
+            close(fd);
+            throw;
+        }
+        close(fd);
+        require(saved, "Identity recovery context could not be saved.");
+        identityContextWrite("rename", record);
+        fs::rename(temporary, directory / "context.plist");
+    } catch (const AudioMaintenanceInterruption&) {
+        throw; // Models process death: the next request removes the temporary.
+    } catch (...) {
+        std::error_code error;
+        fs::remove(temporary, error);
+        throw;
+    }
     syncAudioTree(directory / "context.plist");
     const int parent = open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     const bool durable = parent >= 0 && !fsync(parent);
     if (parent >= 0)
         close(parent);
     require(durable, "Identity recovery context directory could not be saved.");
+}
+// End-of-request cleanup of the root-only journal folder: remove context
+// temporaries a dead writer left, then the folder itself if it is empty, so the
+// unprivileged login item never mistakes leftovers for a pending transaction.
+// Runs under the maintenance lock. The folder is pinned once without following
+// links and verified as an install-owner 0700 directory; every later operation
+// is relative to that descriptor, so a symlinked or replaced folder is refused,
+// never traversed. Nothing is done while a context is published. Only exact
+// ".context-<UUID>" regular files owned by the install owner are removed.
+void cleanIdentityJournalFolder() noexcept {
+    const auto refuse = [](const char* why) {
+        try {
+            AppLog::shared().warn("helper",
+                                  std::string("identity journal cleanup refused: ") + why);
+        } catch (...) {
+        }
+    };
+    try {
+        const int parent = open(support.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (parent < 0)
+            return;
+        struct Close {
+            int fd;
+            ~Close() {
+                if (fd >= 0)
+                    close(fd);
+            }
+        } parentLease{parent};
+        const int folder = openat(parent, "identity-migration",
+                                  O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); // pinned
+        if (folder < 0) {
+            if (errno != ENOENT)
+                refuse("the journal folder is not a directory");
+            return;
+        }
+        Close folderLease{folder};
+        struct stat info{};
+        if (fstat(folder, &info) || !S_ISDIR(info.st_mode) || info.st_uid != installOwner() ||
+            (info.st_mode & 0777) != 0700) {
+            refuse("the journal folder is not an install-owner 0700 directory");
+            return;
+        }
+        struct stat context{};
+        if (!fstatat(folder, "context.plist", &context, AT_SYMLINK_NOFOLLOW) || errno != ENOENT)
+            return; // A published (or uninspectable) context stays pending.
+        const int listing = dup(folder);
+        DIR* entries = listing >= 0 ? fdopendir(listing) : nullptr;
+        if (!entries) {
+            if (listing >= 0)
+                close(listing);
+            refuse("the journal folder could not be listed");
+            return;
+        }
+        std::vector<std::string> stale;
+        while (const auto* entry = readdir(entries)) {
+            NSString* leaf = @(entry->d_name);
+            struct stat item{};
+            if ([leaf hasPrefix:@".context-"] && leaf.length == 9 + 36 &&
+                [[NSUUID alloc] initWithUUIDString:[leaf substringFromIndex:9]] &&
+                !fstatat(folder, entry->d_name, &item, AT_SYMLINK_NOFOLLOW) &&
+                S_ISREG(item.st_mode) && item.st_uid == installOwner())
+                stale.emplace_back(entry->d_name);
+        }
+        closedir(entries);
+        for (const auto& name : stale)
+            unlinkat(folder, name.c_str(), 0);
+        // Remove the folder only if the name still refers to the pinned, now
+        // empty directory; unlinkat never removes a symlink or a non-empty folder.
+        struct stat named{};
+        if (!fstatat(parent, "identity-migration", &named, AT_SYMLINK_NOFOLLOW) &&
+            named.st_dev == info.st_dev && named.st_ino == info.st_ino)
+            unlinkat(parent, "identity-migration", AT_REMOVEDIR);
+    } catch (...) {
+    }
 }
 NSDictionary* identityDaemon(bool old, bool bridge = false) {
     return @{
@@ -386,8 +492,18 @@ bool legacyIdentityDaemon(NSDictionary* value, bool bridge) {
 }
 bool identityLoadedDefinition(const SessionCommandResult& status, const fs::path& path,
                               NSDictionary* definition, NSString* program = nil) {
-    if (!definition)
-        return false;
+    return loadedDefinitionMatches(status, path, definition, program);
+}
+// An SMAppService daemon is submitted by smd from inside its app bundle. launchd
+// prints it without a plist path or absolute program, for example:
+//   path = (submitted by smd.364)
+//   type = Submitted
+//   managed_by = com.apple.xpc.ServiceManagement
+//   program identifier = Contents/Library/Helpers/LoopZSetup (mode: 2)
+//   parent bundle identifier = com.lexasoft.loopz.editor
+//   arguments = { LoopZSetup --service }
+// Accept exactly that shape for the setup helper of a LoopZ editor bundle.
+bool identitySubmittedSetupJob(const SessionCommandResult& status) {
     NSString* output = [[NSString alloc] initWithBytes:status.output.data()
                                                 length:status.output.size()
                                               encoding:NSUTF8StringEncoding];
@@ -395,26 +511,43 @@ bool identityLoadedDefinition(const SessionCommandResult& status, const fs::path
     for (NSString* line in [output componentsSeparatedByString:@"\n"])
         [lines
             addObject:[line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]];
-    NSArray* args = definition[@"ProgramArguments"];
-    if (![args isKindOfClass:NSArray.class] || !args.count ||
-        ![lines containsObject:[@"path = " stringByAppendingString:text(path)]] ||
-        ![lines containsObject:[@"program = " stringByAppendingString:program ?: args[0]]])
-        return false;
-    const auto first = [lines indexOfObject:@"arguments = {"];
-    if (first == NSNotFound || first + args.count + 1 >= lines.count)
-        return false;
-    for (NSUInteger i = 0; i < args.count; ++i)
-        if (![lines[first + i + 1] isEqual:args[i]])
-            return false;
-    return [lines[first + args.count + 1] isEqual:@"}"];
+    bool submitted = false, program = false, parent = false, absoluteProgram = false;
+    for (NSString* line in lines) {
+        absoluteProgram = absoluteProgram || [line hasPrefix:@"program = "];
+        submitted =
+            submitted || ([line hasPrefix:@"path = (submitted by smd."] && [line hasSuffix:@")"]);
+        program =
+            program || [line isEqual:@"program identifier = Contents/Library/Helpers/LoopZSetup"] ||
+            [line hasPrefix:@"program identifier = Contents/Library/Helpers/LoopZSetup (mode: "];
+        parent = parent || [line isEqual:@"parent bundle identifier = " LOOPZ_ID_LEGACY_EDITOR] ||
+                 [line isEqual:@"parent bundle identifier = " LOOPZ_ID_TARGET_BUNDLES_EDITOR];
+    }
+    if (!status.exitCode && submitted && program && parent &&
+        [lines containsObject:@"managed_by = com.apple.xpc.ServiceManagement"] &&
+        !absoluteProgram && [lines indexOfObject:@"arguments = {"] != NSNotFound) {
+        const auto first = [lines indexOfObject:@"arguments = {"];
+        return first + 3 < lines.count && [lines[first + 1] isEqual:@"LoopZSetup"] &&
+               [lines[first + 2] isEqual:@"--service"] && [lines[first + 3] isEqual:@"}"];
+    }
+    return false;
 }
 bool identityJobPresent(const SessionCommandResult& status) {
-    if (!status.exitCode)
-        return true;
-    require((status.exitCode == 3 || status.exitCode == 113) &&
-                status.output.find("Could not find service") != std::string::npos,
-            "An identity migration job could not be inspected.");
-    return false;
+    return launchdServiceListed(status, "An identity migration job could not be inspected.");
+}
+void bootoutIdentityJob(const std::string& label) {
+    bootoutService(label, "An identity migration job could not be inspected.");
+}
+void identityBootstrapSession(Session& session, const std::string& label, NSDictionary* job) {
+    bootstrapService(
+        label,
+        [&] {
+            return session.userCommand(
+                {"/bin/launchctl", "bootstrap", session.domain, session.job.string()}, false);
+        },
+        [&](const SessionCommandResult& status) {
+            return identityLoadedDefinition(status, session.job, job);
+        },
+        "An identity migration job could not be inspected.");
 }
 bool identityLoaded(const std::string& label, const fs::path& path, NSDictionary* definition) {
     const auto status = command({"/bin/launchctl", "print", label}, false);
@@ -425,10 +558,8 @@ bool identityLoaded(const std::string& label, const fs::path& path, NSDictionary
     return true;
 }
 void stopIdentityJob(const std::string& label, const fs::path& path, NSDictionary* definition) {
-    if (identityLoaded(label, path, definition)) {
-        command({"/bin/launchctl", "bootout", label});
-        require(!identityLoaded(label, path, definition), "The old identity job did not stop.");
-    }
+    if (identityLoaded(label, path, definition))
+        bootoutIdentityJob(label); // Returns once launchd no longer lists the job.
 }
 void writeIdentityStage(const fs::path& path, id value, bool json = false) {
     NSData* data =
@@ -820,11 +951,10 @@ void retireIdentitySetupJob() {
     const auto definition = @{@"ProgramArguments" : @[ @"LoopZSetup", @"--service" ]};
     const auto path = app / "Contents/Library/LaunchDaemons/" LOOPZ_ID_LEGACY_SETUP_PLIST;
     const auto executable = app / "Contents/Library/Helpers/LoopZSetup";
-    require(identityLoadedDefinition(status, path, definition, text(executable)),
+    require(identityLoadedDefinition(status, path, definition, text(executable)) ||
+                identitySubmittedSetupJob(status),
             "The loaded legacy setup job changed.");
-    command({"/bin/launchctl", "bootout", label});
-    require(!identityJobPresent(command({"/bin/launchctl", "print", label}, false)),
-            "The legacy setup job did not stop.");
+    bootoutIdentityJob(label);
     checkpoint("identity-legacy-setup-stopped");
 }
 void cleanIdentityMachineRemnants() {
@@ -1039,7 +1169,7 @@ NSDictionary* finishIdentityAccountCommit(Session& session, const fs::path& snap
         const auto targetLabel =
             std::string("system/") + LOOPZ_ID_TARGET_LAUNCHD_LABELS_ROUTING_DAEMON;
         if (!identityLoaded(targetLabel, daemon, identityDaemon(false)))
-            command({"/bin/launchctl", "bootstrap", "system", daemon.string()});
+            bootstrapSystemService(targetLabel, daemon, identityDaemon(false));
         require(identityLoaded(targetLabel, daemon, identityDaemon(false)),
                 "The committed target broker did not load.");
         NSDictionary* job = record[@"job"];
@@ -1066,8 +1196,7 @@ NSDictionary* finishIdentityAccountCommit(Session& session, const fs::path& snap
             const auto label = session.domain + "/" LOOPZ_ID_TARGET_LAUNCHD_LABELS_USER_SESSION;
             if ([record[@"loaded"] isEqual:@YES]) {
                 if (!identityLoaded(label, session.job, job))
-                    session.userCommand(
-                        {"/bin/launchctl", "bootstrap", session.domain, session.job.string()});
+                    identityBootstrapSession(session, label, job);
                 require(identityLoaded(label, session.job, job),
                         "The committed target session did not load.");
             }
@@ -1603,7 +1732,7 @@ void restoreIdentityLocationBroker(bool permitRescue = true) {
         validateInstalledEntry(broker, false, 0);
         verify(broker, @LOOPZ_ID_LEGACY_ROUTING_BROKER, false, true);
         if (!identityLoaded(label, path, definition))
-            command({"/bin/launchctl", "bootstrap", "system", path.string()});
+            bootstrapSystemService(label, path, definition);
         require(identityLoaded(label, path, definition),
                 "The recovered legacy broker did not load.");
         return;
@@ -1671,7 +1800,7 @@ void restoreIdentityLocationBroker(bool permitRescue = true) {
             syncAudioTree(target);
         }
         if (!identityLoaded(label, path, definition))
-            command({"/bin/launchctl", "bootstrap", "system", path.string()});
+            bootstrapSystemService(label, path, definition);
         require(identityLoaded(label, path, definition),
                 "The fallback legacy broker did not load.");
     }
@@ -1778,15 +1907,13 @@ void recoverIdentityEngineLocation(Session& session, int jobDirectory, const fs:
                         identityLoadedDefinition(status, session.job, moved),
                     "The loaded Engine-location session changed.");
             sameUser();
-            command({"/bin/launchctl", "bootout", label});
-            require(!identityJobPresent(command({"/bin/launchctl", "print", label}, false)),
-                    "The Engine-location session did not stop.");
+            bootoutIdentityJob(label);
             checkpoint("identity-location-user-stopped");
         }
         if (brokerWasLoaded && ![pending[@"brokerStopCompleted"] isEqual:@YES]) {
             pending[@"brokerStopCompleted"] = @YES;
             saveSessionContext(pending); // Retry never stops a broker restored after a failure.
-            command({"/bin/launchctl", "bootout", brokerLabel});
+            bootoutIdentityJob(brokerLabel);
         }
         const auto journalPath = support / "maintenance.plist";
         if (fs::exists(journalPath)) {
@@ -2406,6 +2533,62 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
         stopIdentityJob(oldLabel, oldDaemon, oldBroker);
         stopIdentityJob(bridgeLabel, bridgeDaemon, oldBridge);
     };
+    // Rollback and recovery stop each job independently. A legacy job that
+    // cannot be confirmed stopped must not keep the others running, nor skip
+    // the restoration that follows; its failure is reported after restoration.
+    // A target job that cannot be confirmed stopped is different: it may still
+    // run from the promoted files and account graph, so it is reported apart.
+    struct RollbackStops {
+        std::exception_ptr failure, target;
+    };
+    const auto stopForRollback = [&]() -> RollbackStops {
+        RollbackStops stops;
+        const auto attempt = [&](const std::string& label, const fs::path& path,
+                                 NSDictionary* definition, bool target) {
+            try {
+                stopIdentityJob(label, path, definition);
+            } catch (const AudioMaintenanceInterruption&) {
+                throw;
+            } catch (...) {
+                if (!stops.failure)
+                    stops.failure = std::current_exception();
+                if (target && !stops.target)
+                    stops.target = std::current_exception();
+            }
+        };
+        if (oldJob) {
+            attempt(session.domain + "/" + LOOPZ_ID_LEGACY_SESSION_JOB_LABEL, session.job, oldJob,
+                    false);
+            attempt(session.domain + "/" + LOOPZ_ID_TARGET_LAUNCHD_LABELS_USER_SESSION, session.job,
+                    targetJob, true);
+            session.paused = session.loaded;
+            if (stops.target)
+                return stops; // Keep the live target Engine's broker; nothing is rolled back.
+        }
+        attempt(targetLabel, daemon, identityDaemon(false), true);
+        attempt(oldLabel, oldDaemon, oldBroker, false);
+        attempt(bridgeLabel, bridgeDaemon, oldBridge, false);
+        return stops;
+    };
+    // Rolling back files under a live target job, or starting the legacy
+    // session beside it, would run two Engines on one account graph and swap a
+    // running job's bytes. Keep the durable context instead: every later
+    // request stops the target first and only then rolls back.
+    const auto requireTargetStopped = [&](const RollbackStops& stops) {
+        if (!stops.target)
+            return;
+        std::string cause = "unknown";
+        try {
+            std::rethrow_exception(stops.target);
+        } catch (const std::exception& error) {
+            cause = error.what();
+        } catch (...) {
+        }
+        throw std::runtime_error(
+            "The new LoopZ audio service did not stop, so the previous version was not restored "
+            "yet. Your saved mix is unchanged. Try again to finish undoing the update.\n" +
+            cause);
+    };
     const auto restoreOldJobs = [&] {
         std::exception_ptr failure;
         const auto attempt = [&](const auto& restore) {
@@ -2425,14 +2608,14 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
                     "The legacy routing definition changed during recovery.");
             if ([record[@"brokerLoaded"] isEqual:@YES] &&
                 !identityLoaded(oldLabel, oldDaemon, oldBroker))
-                command({"/bin/launchctl", "bootstrap", "system", oldDaemon.string()});
+                bootstrapSystemService(oldLabel, oldDaemon, oldBroker);
         });
         attempt([&] {
             require(!oldBridge || [plist(bridgeDaemon) isEqual:oldBridge],
                     "The legacy bridge definition changed during recovery.");
             if ([record[@"bridgeLoaded"] isEqual:@YES] &&
                 !identityLoaded(bridgeLabel, bridgeDaemon, oldBridge))
-                command({"/bin/launchctl", "bootstrap", "system", bridgeDaemon.string()});
+                bootstrapSystemService(bridgeLabel, bridgeDaemon, oldBridge);
         });
         attempt([&] {
             require(!oldJob || [plist(session.job) isEqual:oldJob],
@@ -2450,7 +2633,7 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
                 require([plist(daemon) isEqual:identityDaemon(false)],
                         "The stale target definition changed during rollback.");
                 if (!identityLoaded(targetLabel, daemon, identityDaemon(false)))
-                    command({"/bin/launchctl", "bootstrap", "system", daemon.string()});
+                    bootstrapSystemService(targetLabel, daemon, identityDaemon(false));
             }
         });
         attempt([&] {
@@ -2546,7 +2729,7 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
             require([plist(daemon) isEqual:identityDaemon(false)],
                     "The committed broker definition changed.");
             if (!identityLoaded(targetLabel, daemon, identityDaemon(false)))
-                command({"/bin/launchctl", "bootstrap", "system", daemon.string()});
+                bootstrapSystemService(targetLabel, daemon, identityDaemon(false));
             require(identityLoaded(targetLabel, daemon, identityDaemon(false)),
                     "The committed target broker did not load.");
             if (oldJob && [record[@"loaded"] isEqual:@YES]) {
@@ -2567,8 +2750,9 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
                 if (!identityLoaded(session.domain + "/" +
                                         LOOPZ_ID_TARGET_LAUNCHD_LABELS_USER_SESSION,
                                     session.job, targetJob))
-                    session.userCommand(
-                        {"/bin/launchctl", "bootstrap", session.domain, session.job.string()});
+                    identityBootstrapSession(
+                        session, session.domain + "/" + LOOPZ_ID_TARGET_LAUNCHD_LABELS_USER_SESSION,
+                        targetJob);
                 require(identityLoaded(session.domain + "/" +
                                            LOOPZ_ID_TARGET_LAUNCHD_LABELS_USER_SESSION,
                                        session.job, targetJob),
@@ -2602,9 +2786,12 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
                                               allowActivation, userGroup, sameUser, deferral,
                                               request);
         }
-        stopSessions();
-        stopBrokers();
+        // A stop that cannot be confirmed must not strand the legacy services:
+        // still restore them, then report the failure with the context retained.
+        const auto stops = stopForRollback();
+        const auto stopFailure = stops.failure;
         step("identity-rolling-back");
+        requireTargetStopped(stops);
         std::exception_ptr recoveryFailure;
         try {
             transaction.recover();
@@ -2617,6 +2804,8 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
         restoreOldJobs();
         if (recoveryFailure)
             std::rethrow_exception(recoveryFailure);
+        if (stopFailure)
+            std::rethrow_exception(stopFailure);
         checkpoint("identity-legacy-restored");
         NSDictionary* accountResult = nil;
         try {
@@ -2707,7 +2896,7 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
             require(owned, "The account identity settings could not be published.");
         }
         step("identity-promoted");
-        command({"/bin/launchctl", "bootstrap", "system", daemon.string()});
+        bootstrapSystemService(targetLabel, daemon, identityDaemon(false));
         require(identityLoaded(targetLabel, daemon, identityDaemon(false)),
                 "The target broker did not load.");
         step("identity-broker-started");
@@ -2799,16 +2988,21 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
         if (!servicesTouched) {
             if (prepared)
                 transaction.rollback();
+            else if (fs::exists(directory / "maintenance.plist"))
+                transaction.recover(); // prepare() failed after its journal became durable.
             fs::remove(context);
             // Retain additive defaults and approved Login Item for retry.
             std::rethrow_exception(error);
         }
         // Every side effect follows a durable context, including registration.
         // Leave it in place if rollback itself fails so next launch retries it.
-        stopSessions();
-        stopBrokers();
+        // Stopping is best effort here: a stop that throws must never skip the
+        // restoration of the legacy services below.
+        const auto stops = stopForRollback();
+        const auto stopFailure = stops.failure;
         record[@"commitObserved"] = @NO;
         step("identity-rolling-back");
+        requireTargetStopped(stops);
         if (([record[@"activationOccurred"] isEqual:@YES] ||
              [record[@"driverPromoted"] isEqual:@YES]))
             recordPendingActivation(session.uid);
@@ -2823,6 +3017,8 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
         restoreOldJobs();
         if (rollbackFailure)
             std::rethrow_exception(rollbackFailure);
+        if (stopFailure)
+            std::rethrow_exception(stopFailure); // Context retained: the next request retries.
         checkpoint("identity-legacy-restored");
         NSDictionary* accountResult = nil;
         try {

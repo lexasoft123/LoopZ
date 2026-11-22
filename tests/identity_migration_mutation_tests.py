@@ -51,7 +51,7 @@ def mutations(source):
     begin = source.index('step("identity-promoted");')
     tail = source[begin:]
     match = re.search(
-        r'command\(\{"/bin/launchctl", "bootstrap", "system", daemon\.string\(\)\}\);'
+        r"bootstrapSystemService\(targetLabel, daemon, identityDaemon\(false\)\);"
         r'.*?step\("identity-broker-started"\);',
         tail,
         re.S,
@@ -104,6 +104,25 @@ def rereview_mutations(sources):
         flags=re.S,
     )
     assert count == 2
+    # The bootstrap helpers now authenticate the loaded definition themselves,
+    # so the mutant must also issue the plain unchecked bootstrap there.
+    checked, count = re.subn(
+        r"bootstrapSystemService\(targetLabel, daemon, identityDaemon\(false\)\);",
+        'command({"/bin/launchctl", "bootstrap", "system", daemon.string()}, false);',
+        checked,
+    )
+    assert count == 4
+    checked, count = re.subn(
+        r"identityBootstrapSession\(\s*session,[^;]*?\);",
+        'session.userCommand({"/bin/launchctl", "bootstrap", session.domain, '
+        "session.job.string()}, false);",
+        checked,
+        flags=re.S,
+    )
+    assert count == 2
+    checked += (
+        "\n[[maybe_unused]] static const auto keepBootstrapHelper = &identityBootstrapSession;\n"
+    )
     yield "committed_bootstrap_not_rechecked", "identity_maintenance.hpp", checked
     yield "prepared_journal_loses_approval", "identity_maintenance.hpp", replace_once(
         im,

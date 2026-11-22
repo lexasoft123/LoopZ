@@ -320,7 +320,10 @@ InstallationProbe makeProductionInstallationProbe(ProductionInstallationPaths pa
         auto result = makeInstallationProbe(components, code, daemon)();
         result.migrationPending = pendingMigration;
         if (paths.migrateIdentity && targetIdentityBuild) {
-            if (fs::exists(paths.support / "identity-migration/context.plist"))
+            // The journal directory is root-only. Unreadable is not evidence of
+            // recovery; the account signals below and the helper's reply decide.
+            if (identityRootContext((paths.support / "identity-migration/context.plist").c_str()) ==
+                IdentityRootContext::Present)
                 result.identityMigrationState = "identity-recovery-required";
             else {
                 const auto preferences =

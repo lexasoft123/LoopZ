@@ -221,3 +221,34 @@ hardware and real-TCC acceptance.
 
 A tripwire ends the process with exit status 70 (a crash would make macOS write a report
 into ~/Library). Run with `LOOPZ_SMOKE_ARTIFACTS=<dir>` to write screenshots.
+
+## Helper migration replay
+
+`loopz-identity-macbook-replay` (`loopz-audio-maintenance-tests --macbook-replay`, target
+build with migration on; other builds print a skip) is the helper-side counterpart. It runs
+the real privileged transaction (`maintainAudioComponents`, the identity journal, account
+defaults and rollback) against a private fake root laid out like a migrated-in-place 0.2.4
+machine: legacy-labelled user session job running the Engine from
+`/Library/Application Support/LoopZ`, legacy broker daemon running, legacy and new setup
+helpers registered through SMAppService, optionally the leftover legacy bridge daemon.
+
+Faked: launchctl only through the maintenance command seam (`FakeLaunchd` prints macOS 27
+text and exit codes: `113 Could not find service`, `Boot-out failed: 3: No such process`,
+`Bootstrap failed: 5: Input/output error`, SMAppService `Submitted` jobs, and the
+asynchronous teardown in which launchd still lists a booted-out job), code signing, Core
+Audio, and SMAppService login statuses. The user-context `asuser`/`sudo` prefix is not
+exercised. Journal-write fault injection is compiled only into the test library
+`loopz_audio_maintenance_faults` (`LOOPZ_IDENTITY_FAULT_INJECTION`); the production library
+linked into LoopZSetup has no such seam.
+
+It replays the 2026-11-22 hardware sequence (Continue without, then with, activation), each
+bootout site answering ESRCH, a real bootout failure at each legacy site and during rollback,
+a target job that refuses to stop (its files are never rolled back under it and no
+second session starts), a restoring bootstrap that finds another job on its label, login
+start-up after every no-work exit and after a failed or interrupted journal write, an injected failure and a crash at every checkpoint
+followed by relaunch, and both states the failed build could have left behind. The
+hardware log does not name the failing job, so these replay plausible causes; they do not
+prove which one occurred. After every failure it asserts that the services that
+were running run again from byte-identical files with the defaults restored, or that the
+committed migration finishes forward. It is not hardware evidence: real launchd timing,
+BTM retirement and installed-binary behaviour still need the owner's machine.

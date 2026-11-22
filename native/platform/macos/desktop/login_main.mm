@@ -35,15 +35,19 @@ int main(int argc, char**) {
     @autoreleasepool {
         using namespace loopz::macos;
         LoginLaunchOperations ops;
-        ops.rootPending = [] {
-            return std::filesystem::exists(
-                "/Library/Application Support/LoopZ/identity-migration/context.plist");
-        };
         ops.machineReceipt = [] {
             struct stat info{};
             return !lstat("/Library/Application Support/LoopZ/identity-machine-receipt.plist",
                           &info) &&
                    validIdentityLoginReceipt(info);
+        };
+        // The journal directory is root-only: fs::exists would throw EACCES and
+        // stop every login start once a migration has created that directory.
+        ops.rootPending = [receipt = ops.machineReceipt] {
+            return identityLoginRootPending(
+                identityRootContext(
+                    "/Library/Application Support/LoopZ/identity-migration/context.plist"),
+                receipt());
         };
         ops.legacyLabel = [] {
             return legacyIdentityLoginLabel(std::getenv("XPC_SERVICE_NAME"));

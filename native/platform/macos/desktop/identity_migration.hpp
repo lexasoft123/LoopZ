@@ -2,6 +2,8 @@
 
 #include "../include/loopz/macos/identity_recognition.hpp"
 #import <Foundation/Foundation.h>
+#include <sys/stat.h>
+#include <cerrno>
 #include <stdexcept>
 
 namespace loopz::macos {
@@ -24,6 +26,26 @@ inline bool identityHelperRetirementAllowed(NSDictionary* result) {
            [result[@"targetIdentityVerified"] isEqual:@YES] &&
            ![result[@"activationRequired"] isEqual:@YES] &&
            ![result[@"identityMigrationPending"] isEqual:@YES];
+}
+
+// The helper keeps its identity journal in a root-only (0700) directory. An
+// unprivileged editor or login item gets EACCES for any path inside it, whether
+// or not a context exists, so it cannot use fs::exists (which throws) and must
+// not guess from that error. The helper's own replies stay authoritative.
+enum class IdentityRootContext { Absent, Present, Unreadable };
+inline IdentityRootContext identityRootContext(const char* context) {
+    struct stat info{};
+    if (!lstat(context, &info))
+        return IdentityRootContext::Present;
+    return errno == ENOENT || errno == ENOTDIR ? IdentityRootContext::Absent
+                                               : IdentityRootContext::Unreadable;
+}
+// Login startup defers to an unfinished root transaction. When the context is
+// unreadable, a root-owned machine receipt shows that the machine commit has
+// been observed; without one the transaction may still be in progress.
+inline bool identityLoginRootPending(IdentityRootContext context, bool machineReceipt) {
+    return context == IdentityRootContext::Present ||
+           (context == IdentityRootContext::Unreadable && !machineReceipt);
 }
 
 // A preferences snapshot may outlive a failed attempt; it is not proof that

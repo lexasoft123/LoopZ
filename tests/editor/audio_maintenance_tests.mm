@@ -12,7 +12,9 @@
 #import <Foundation/Foundation.h>
 #include <cassert>
 #include <cstdio>
+#include <deque>
 #include <fstream>
+#include <map>
 #include <functional>
 #include <unistd.h>
 #include <fcntl.h>
@@ -498,8 +500,12 @@ struct MaintenanceFixture : Fixture {
         if (args[1] == "print") {
             if (!(session ? loaded : broker))
                 return {113, "Could not find service"};
-            if (!session)
-                return {0, "broker"};
+            if (!session) // launchd prints the plist path a daemon was loaded from.
+                return {
+                    0,
+                    "path = " +
+                        (root / "LaunchDaemons" / LOOPZ_ID_LAUNCHD_PLISTS_ROUTING_DAEMON).string() +
+                        "\nbroker\n"};
             NSDictionary* stored = readPlist(job);
             NSArray* arguments = stored[@"ProgramArguments"];
             std::string output = "path = " + job.string() +
@@ -2847,6 +2853,27 @@ void identityRereviewRegressions() {
             f.run(true);
         });
         assert(fs::exists(f.support / "identity-migration/context.plist"));
+        // A job that launchd lists after bootstrap is still checked against the
+        // committed definition: a foreign program at the target label is rejected.
+        f.adapters.command = [&](const auto& args, bool) {
+            auto result = f.executeIdentity(args);
+            if (args[0] == "/bin/launchctl" && args[1] == "bootstrap")
+                for (NSString* label in f.jobs.allKeys)
+                    if ([f.jobs[label][@"path"] isEqual:@(args[3].c_str())]) {
+                        NSMutableDictionary* definition =
+                            [f.jobs[label][@"definition"] mutableCopy];
+                        NSMutableArray* arguments = [definition[@"ProgramArguments"] mutableCopy];
+                        arguments[0] = @"/tmp/foreign-program";
+                        definition[@"ProgramArguments"] = arguments;
+                        f.jobs[label] =
+                            @{@"path" : f.jobs[label][@"path"], @"definition" : definition};
+                    }
+            return result;
+        };
+        rejects([&] {
+            f.run(true);
+        });
+        assert(fs::exists(f.support / "identity-migration/context.plist"));
     }
     {
         IdentityMaintenanceFixture f;
@@ -4756,6 +4783,796 @@ void mappedImageSafety() {
         (void)loopZMappedImage(inventory(fields), 123);
     });
 }
+
+// ---------------------------------------------------------------------------
+// Hermetic MacBook replay (2026-11-22 hardware failure).
+//
+// Drives the real helper transaction (maintainAudioComponents, the identity
+// journal, the account defaults code and its rollback) through every migrate
+// step against a private fake root laid out like the owner's MacBook:
+//   - legacy com.lexasoft.loopz.* install, Engine already moved to
+//     /Library/Application Support/LoopZ/LoopZ Engine.app, no Engine in
+//     /Applications, legacy-labelled user session job loaded in gui/<uid>;
+//   - legacy broker daemon com.lexasoft.loopz.routing loaded and running;
+//   - legacy setup helper com.lexasoft.loopz.setup and the new
+//     io.s-dev.loopz.setup both registered through SMAppService;
+//   - optionally the leftover cdhash-pinned com.lexasoft.loopz.bridge daemon.
+// Only OS edges are faked: launchctl (FakeLaunchd below, which prints the
+// exact text and exit codes of macOS 27 launchctl, including the asynchronous
+// teardown that made bootout report "Boot-out failed: 3: No such process"),
+// code signing, Core Audio and the SMAppService login item statuses.
+// ---------------------------------------------------------------------------
+struct FakeLaunchd {
+    enum class Bootout {
+        Normal,      // exit 0; launchd keeps listing the job for `teardown` prints
+        EsrchGone,   // exit 3 "No such process"; the job is already gone
+        VanishFirst, // the job exits on its own between print and bootout (exit 3)
+        HardFail,    // exit 5 "Input/output error"; the job stays loaded
+        Ignored      // exit 0, but launchd keeps the job loaded
+    };
+    struct Service {
+        std::string path;
+        NSDictionary* definition;
+        bool submitted{false};
+        std::string parent;
+        int pid{0};
+        int teardown{-1}; // >= 0 while launchd is still removing the job
+    };
+    uid_t uid{getuid()};
+    std::map<std::string, Service> services;
+    std::map<std::string, std::deque<Bootout>> bootoutFaults;
+    std::map<std::string, int> bootstrapFailures;
+    std::map<std::string, int> foreignOnBootstrap; // label -> bootstrap exit (5 or 112)
+    std::map<std::string, int> teardownPrints;     // per label; default below
+    int defaultTeardown{3};
+    int nextPid{54098};
+    std::vector<std::string> log;
+    std::string gui() const {
+        return "gui/" + std::to_string(uid);
+    }
+    bool listed(const std::string& label) const {
+        return services.count(label) != 0;
+    }
+    static std::string domainName(const std::string& target) {
+        const auto slash = target.rfind('/');
+        return target.substr(0, slash);
+    }
+    static std::string serviceName(const std::string& target) {
+        return target.substr(target.rfind('/') + 1);
+    }
+    SessionCommandResult notFound(const std::string& target) const {
+        const auto domain = domainName(target);
+        return {
+            113,
+            "Bad request.\nCould not find service \"" + serviceName(target) + "\" in domain for " +
+                (domain == "system" ? std::string("system") : "user gui: " + std::to_string(uid)) +
+                "\n"};
+    }
+    std::string render(const std::string& target, const Service& service) const {
+        NSArray* arguments = service.definition[@"ProgramArguments"];
+        std::string out =
+            target + " = {\n\tactive count = " + (service.teardown >= 0 ? "0" : "1") + "\n";
+        if (service.submitted) {
+            out += "\tpath = (submitted by smd.364)\n\ttype = Submitted\n"
+                   "\tmanaged_by = com.apple.xpc.ServiceManagement\n\tstate = not running\n\n"
+                   "\tprogram identifier = " +
+                   std::string([service.definition[@"BundleProgram"] UTF8String]) +
+                   " (mode: 2)\n\tparent bundle identifier = " + service.parent +
+                   "\n\tparent bundle version = 8\n"
+                   "\tBTM uuid = 01E26674-0AD5-42D3-9309-BFA4A7C1D1D8\n";
+        } else {
+            out += "\tpath = " + service.path + "\n\ttype = " +
+                   (domainName(target) == "system" ? "LaunchDaemon" : "LaunchAgent") +
+                   "\n\tstate = " + (service.teardown >= 0 ? "exiting" : "running") +
+                   "\n\n\tprogram = " + [arguments[0] UTF8String] + "\n";
+        }
+        out += "\targuments = {\n";
+        for (NSString* argument in arguments)
+            out += "\t\t" + std::string(argument.UTF8String) + "\n";
+        out += "\t}\n\n\tdefault environment = {\n\t\tPATH => /usr/bin:/bin:/usr/sbin:/sbin\n"
+               "\t}\n\n\tdomain = " +
+               domainName(target) + "\n\tminimum runtime = 3\n\texit timeout = 5\n\truns = 1\n";
+        if (!service.submitted)
+            out += "\tpid = " + std::to_string(service.pid) +
+                   "\n\timmediate reason = speculative\n\tlast exit code = (never exited)\n";
+        out += "\tproperties = keepalive | runatload | inferred program\n}\n";
+        return out;
+    }
+    SessionCommandResult print(const std::string& target) {
+        auto found = services.find(target);
+        if (found == services.end())
+            return notFound(target);
+        const auto output = render(target, found->second);
+        if (found->second.teardown >= 0 && found->second.teardown-- == 0)
+            services.erase(found);
+        return {0, output};
+    }
+    SessionCommandResult bootout(const std::string& target) {
+        log.push_back("bootout " + target);
+        auto fault = Bootout::Normal;
+        if (!bootoutFaults[target].empty()) {
+            fault = bootoutFaults[target].front();
+            if (bootoutFaults[target].size() > 1)
+                bootoutFaults[target].pop_front();
+        }
+        auto found = services.find(target);
+        if (fault == Bootout::VanishFirst && found != services.end()) {
+            services.erase(found);
+            found = services.end();
+        }
+        // A job that is absent, or that launchd is already tearing down,
+        // answers ESRCH exactly as macOS 27 launchctl does.
+        if (found == services.end() || found->second.teardown >= 0)
+            return {3, "Boot-out failed: 3: No such process\n"};
+        if (fault == Bootout::HardFail)
+            return {5, "Boot-out failed: 5: Input/output error\n"};
+        if (fault == Bootout::Ignored)
+            return {0, ""};
+        if (fault == Bootout::EsrchGone) {
+            services.erase(found);
+            return {3, "Boot-out failed: 3: No such process\n"};
+        }
+        const auto lag = teardownPrints.count(target) ? teardownPrints[target] : defaultTeardown;
+        if (lag <= 0)
+            services.erase(found);
+        else
+            found->second.teardown = lag - 1;
+        return {0, ""};
+    }
+    SessionCommandResult bootstrap(const std::string& domain, const fs::path& path) {
+        NSDictionary* definition = readPlist(path);
+        if (![definition[@"Label"] isKindOfClass:NSString.class])
+            return {5, "Bootstrap failed: 5: Input/output error\n"};
+        const auto target = domain + "/" + [definition[@"Label"] UTF8String];
+        log.push_back("bootstrap " + target);
+        if (bootstrapFailures[target] > 0) {
+            --bootstrapFailures[target];
+            return {5, "Bootstrap failed: 5: Input/output error\n"};
+        }
+        if (foreignOnBootstrap.count(target)) {
+            // Another registration takes the label first; our bootstrap fails.
+            NSMutableDictionary* foreign = [definition mutableCopy];
+            NSMutableArray* arguments = [foreign[@"ProgramArguments"] mutableCopy];
+            arguments[0] = @"/tmp/foreign-program";
+            foreign[@"ProgramArguments"] = arguments;
+            services[target] = {path.string(), foreign, false, {}, ++nextPid};
+            return {foreignOnBootstrap[target], foreignOnBootstrap[target] == 5
+                                                    ? "Bootstrap failed: 5: Input/output error\n"
+                                                    : "Bootstrap failed: 112: Could not find "
+                                                      "specified domain\n"};
+        }
+        if (listed(target))
+            return {5, "Bootstrap failed: 5: Input/output error\n"};
+        services[target] = {path.string(), definition, false, {}, ++nextPid};
+        return {0, ""};
+    }
+    void submit(const std::string& label, const std::string& parent) {
+        services["system/" + label] = {
+            {},
+            @{
+                @"Label" : @(label.c_str()),
+                @"BundleProgram" : @"Contents/Library/Helpers/LoopZSetup",
+                @"ProgramArguments" : @[ @"LoopZSetup", @"--service" ]
+            },
+            true,
+            parent
+        };
+    }
+};
+
+struct MacBookReplay : IdentityMaintenanceFixture {
+    FakeLaunchd launchd;
+    std::string sessionLabel, targetSessionLabel;
+    const std::string brokerLabel = "system/" LOOPZ_ID_LEGACY_ROUTING_DAEMON_LABEL;
+    const std::string targetBrokerLabel = "system/" LOOPZ_ID_TARGET_LAUNCHD_LABELS_ROUTING_DAEMON;
+    const std::string bridgeLabel = "system/" LOOPZ_ID_LEGACY_BRIDGE;
+    const std::string legacySetupLabel = "system/" LOOPZ_ID_LEGACY_SETUP;
+    NSDictionary* legacyJob{nil};
+    std::map<fs::path, std::string> baseline;
+    std::function<void(const char*)> onCheckpoint;
+    explicit MacBookReplay(bool bridge = false) {
+        sessionLabel = launchd.gui() + "/" LOOPZ_ID_LEGACY_SESSION_JOB_LABEL;
+        targetSessionLabel = launchd.gui() + "/" LOOPZ_ID_TARGET_LAUNCHD_LABELS_USER_SESSION;
+        // The MacBook's Engine was already moved by the 0.2.4 location update.
+        fs::remove_all(legacy);
+        fs::create_directories(preferred / "Contents/MacOS");
+        put(preferred / "Contents/MacOS/LoopZ Engine", "old-engine");
+        chmod((preferred / "Contents/MacOS/LoopZ Engine").c_str(), 0755);
+        NSMutableDictionary* job = [readPlist(this->job) mutableCopy];
+        NSMutableArray* arguments = [job[@"ProgramArguments"] mutableCopy];
+        arguments[0] = @((preferred / "Contents/MacOS/LoopZ Engine").c_str());
+        job[@"ProgramArguments"] = arguments;
+        writePlist(this->job, job);
+        legacyJob = job;
+        launchd.services[sessionLabel] = {this->job.string(), job, false, {}, 54137};
+        launchd.services[brokerLabel] = {
+            oldDaemon.string(), daemonDefinition(true), false, {}, 54098};
+        launchd.submit(LOOPZ_ID_LEGACY_SETUP, LOOPZ_ID_LEGACY_EDITOR);
+        launchd.submit(LOOPZ_ID_TARGET_LAUNCHD_LABELS_SETUP, LOOPZ_ID_TARGET_BUNDLES_EDITOR);
+        if (bridge) {
+            addLegacyBridge();
+            launchd.services[bridgeLabel] = {
+                (root / "LaunchDaemons/" LOOPZ_ID_LEGACY_BRIDGE_PLIST).string(),
+                readPlist(root / "LaunchDaemons/" LOOPZ_ID_LEGACY_BRIDGE_PLIST),
+                false,
+                {},
+                600};
+        }
+        jobs = [NSMutableDictionary dictionary]; // FakeLaunchd is the only launchd here.
+        adapters.command = [this](const auto& args, bool) {
+            return execute(args);
+        };
+        adapters.activate = [this] {
+            assert(launchd.listed(targetBrokerLabel) ||
+                   fs::exists(support / "identity-rollback-reload.plist"));
+            ++activations;
+            activeDriver = get(installedDriver / "binary");
+            currentDefault = @"macos-fallback-output"; // Core Audio picks another device.
+        };
+        adapters.checkpoint = [this](const char* phase) {
+            phases.emplace_back(phase);
+            if (onCheckpoint)
+                onCheckpoint(phase);
+        };
+        // The owner denied the microphone and continued without it (log lines 114-118).
+        adapters.request = migrationRequest(@"migrate", @{@"microphone" : @YES});
+        NSMutableDictionary* request = [adapters.request mutableCopy];
+        request[@"consent"] = @{@"microphone" : @"denied"};
+        adapters.request = request;
+        for (const auto& path : installedPaths())
+            baseline[path] = audioTreeDigest(path);
+    }
+    std::vector<fs::path> installedPaths() const {
+        return {support / "loopz-routing-broker",
+                support / "loopz-config",
+                support / "loopz-routing-install-check",
+                support / "routing-service.json",
+                oldDaemon,
+                preferred,
+                installedDriver,
+                job,
+                routes,
+                routes.string() + ".backup"};
+    }
+    SessionCommandResult execute(const std::vector<std::string>& args) {
+        if (args[0] != "/bin/launchctl")
+            return MaintenanceFixture::execute(args);
+        if (args[1] == "print")
+            return launchd.print(args[2]);
+        if (args[1] == "bootout") {
+            if (args[2].find("gui/") == 0)
+                ++stops;
+            return launchd.bootout(args[2]);
+        }
+        assert(args[1] == "bootstrap" && args.size() == 4);
+        const auto result = launchd.bootstrap(args[2], args[3]);
+        if (!result.exitCode && args[2].find("gui/") == 0)
+            ++bootstraps;
+        return result;
+    }
+    // Every legacy service that was running is running again, from unchanged
+    // legacy files, with no target job left behind and the defaults restored.
+    void assertLegacyRestored(bool bridge = false) const {
+        for (const auto& [path, digest] : baseline)
+            if (audioTreeDigest(path) != digest) {
+                std::fprintf(stderr, "legacy file changed: %s\n", path.c_str());
+                assert(false);
+            }
+        assert([readPlist(job) isEqual:legacyJob]);
+        assert(launchd.listed(sessionLabel) && launchd.listed(brokerLabel));
+        assert(launchd.services.at(sessionLabel).path == job.string());
+        assert(!bridge || launchd.listed(bridgeLabel));
+        assert(!launchd.listed(targetSessionLabel) && !launchd.listed(targetBrokerLabel));
+        assert([currentDefault isEqual:@"physical-out"]);
+        assert(!fs::exists(support / "identity-machine-receipt.plist"));
+    }
+    void assertMigrated() const {
+        assert(launchd.listed(targetSessionLabel) && launchd.listed(targetBrokerLabel));
+        assert(!launchd.listed(sessionLabel) && !launchd.listed(brokerLabel) &&
+               !launchd.listed(bridgeLabel));
+        assert(!launchd.listed(legacySetupLabel)); // Submitted helper retired by the helper.
+        assert([readPlist(job)[@"Label"] isEqual:@LOOPZ_ID_TARGET_LAUNCHD_LABELS_USER_SESSION]);
+        assert(!fs::exists(oldDaemon) && get(installedDriver / "binary") == "new-driver");
+        assert(fs::exists(support / "identity-machine-receipt.plist"));
+        assert(!fs::exists(support / "identity-migration/context.plist"));
+        assert([currentDefault isEqual:@"physical-out"]);
+    }
+    bool contextRetained() const {
+        return fs::exists(support / "identity-migration/context.plist");
+    }
+    // What the unprivileged login item concludes. The real journal folder is
+    // root-only, so it is made unreadable here exactly as the login item sees it.
+    bool loginDefers() const {
+        const auto folder = support / "identity-migration";
+        const bool present = fs::exists(folder);
+        if (present && geteuid() != 0)
+            fs::permissions(folder, fs::perms::none);
+        const auto context = identityRootContext((folder / "context.plist").c_str());
+        if (present && geteuid() != 0)
+            fs::permissions(folder, fs::perms::owner_all);
+        if (present && geteuid() != 0)
+            assert(context == IdentityRootContext::Unreadable);
+        return identityLoginRootPending(context,
+                                        fs::exists(support / "identity-machine-receipt.plist"));
+    }
+    NSDictionary* attempt(bool activate) {
+        try {
+            return run(activate);
+        } catch (const AudioMaintenanceInterruption&) {
+            throw;
+        } catch (const std::exception& error) {
+            return @{@"ok" : @NO, @"thrown" : @(error.what())};
+        }
+    }
+};
+bool replayMigrated(NSDictionary* result) {
+    return [result[@"ok"] isEqual:@YES] && [result[@"identityMigrated"] isEqual:@YES];
+}
+void identityMacBookReplayRegressions() {
+    if (!targetIdentityBuild || !kMigrateIdentity) {
+        std::puts("MacBook replay skipped: needs LOOPZ_IDENTITY_SET=target and migration on");
+        return;
+    }
+    size_t runs = 0;
+    // 1. The exact hardware sequence: Continue (activate=no), then Continue
+    //    with activation. Every bootout is answered as macOS does, including
+    //    the teardown in which a repeated bootout reports ESRCH.
+    for (bool bridge : {false, true}) {
+        MacBookReplay f(bridge);
+        auto first = f.attempt(false);
+        assert([first[@"code"] isEqual:@"activation-required"] && f.stops == 0);
+        assert(f.launchd.log.empty() && !f.contextRetained());
+        auto second = f.attempt(true);
+        if (!replayMigrated(second))
+            std::fprintf(stderr, "MacBook replay result: %s\n", json(second).c_str());
+        assert(replayMigrated(second));
+        assert(![second[@"notices"] containsObject:@"legacy-helper-retirement-pending"]);
+        f.assertMigrated();
+        runs += 2;
+    }
+    // 2. Each bootout site answering ESRCH: already gone, or vanished between
+    //    print and bootout. The stop is idempotent and the migration completes.
+    {
+        MacBookReplay probe(true);
+        const std::vector<std::string> sites{probe.sessionLabel, probe.brokerLabel,
+                                             probe.bridgeLabel, probe.legacySetupLabel};
+        for (const auto& site : sites)
+            for (auto fault :
+                 {FakeLaunchd::Bootout::EsrchGone, FakeLaunchd::Bootout::VanishFirst}) {
+                MacBookReplay f(true);
+                f.launchd.bootoutFaults[site] = {fault};
+                auto result = f.attempt(true);
+                if (!replayMigrated(result))
+                    std::fprintf(stderr, "ESRCH at %s: %s\n", site.c_str(), json(result).c_str());
+                assert(replayMigrated(result));
+                f.assertMigrated();
+                ++runs;
+            }
+    }
+    // 3. A real bootout failure at each legacy site fails the update, restores
+    //    everything that was running and keeps the journal; once launchd
+    //    recovers, the next request (activate=no) finishes the rollback and a
+    //    later Continue migrates.
+    {
+        MacBookReplay probe(true);
+        for (const auto& site : {probe.sessionLabel, probe.brokerLabel, probe.bridgeLabel})
+            for (auto fault : {FakeLaunchd::Bootout::HardFail, FakeLaunchd::Bootout::Ignored}) {
+                MacBookReplay f(true);
+                f.launchd.bootoutFaults[site] = {fault};
+                f.launchd.bootstrapFailures[f.sessionLabel] = 1; // launchd races the restart.
+                auto failed = f.attempt(true);
+                assert(![failed[@"ok"] isEqual:@YES]);
+                f.assertLegacyRestored(true);
+                if (f.launchd.services.count(f.sessionLabel) && site != f.sessionLabel)
+                    assert(f.launchd.services.at(f.sessionLabel).pid != 54137); // Restarted.
+                f.launchd.bootoutFaults.clear();
+                if (f.contextRetained()) {
+                    auto recovered = f.attempt(false);
+                    assert([recovered[@"code"] isEqual:@"identity-recovered"] ||
+                           [recovered[@"code"] isEqual:@"activation-required"]);
+                    assert(!f.contextRetained());
+                    f.assertLegacyRestored(true);
+                }
+                assert(replayMigrated(f.attempt(true)));
+                f.assertMigrated();
+                runs += 3;
+            }
+    }
+    // 4. A target job that refuses to stop during rollback. Its files are not
+    //    rolled back under it and no legacy session starts beside it, on the
+    //    failed request and on a recovery request while launchd still refuses.
+    //    Once it stops, recovery restores the legacy installation.
+    for (bool brokerStuck : {false, true}) {
+        MacBookReplay f;
+        const auto stuck = brokerStuck ? f.targetBrokerLabel : f.targetSessionLabel;
+        f.onCheckpoint = [&](const char* phase) {
+            if (std::string_view(phase) == "identity-user-started") {
+                f.launchd.bootoutFaults[stuck] = {FakeLaunchd::Bootout::HardFail};
+                throw std::runtime_error("injected target verification failure");
+            }
+        };
+        const auto coherent = [&] {
+            assert(f.contextRetained());
+            assert(f.launchd.listed(stuck));
+            assert(!(f.launchd.listed(f.sessionLabel) && f.launchd.listed(f.targetSessionLabel)));
+            assert(!f.launchd.listed(f.sessionLabel) && !f.launchd.listed(f.brokerLabel));
+            // Every live job still runs exactly the definition published on disk.
+            for (const auto& [label, service] : f.launchd.services)
+                if (!service.submitted)
+                    assert([readPlist(service.path) isEqual:service.definition]);
+            assert(
+                [readPlist(f.job)[@"Label"] isEqual:@LOOPZ_ID_TARGET_LAUNCHD_LABELS_USER_SESSION]);
+            assert(get(f.preferred / "Contents/MacOS/LoopZ Engine") == "new-engine");
+            assert(get(f.support / "loopz-routing-broker") == "new-component");
+        };
+        auto failed = f.attempt(true);
+        assert(![failed[@"ok"] isEqual:@YES]);
+        assert([failed[@"thrown"] rangeOfString:@"did not stop"].location != NSNotFound);
+        coherent();
+        if (!brokerStuck)
+            assert(f.launchd.listed(f.targetBrokerLabel)); // The live Engine keeps its broker.
+        f.onCheckpoint = {};
+        auto stillStuck = f.attempt(false); // Relaunch while launchd still refuses.
+        assert(![stillStuck[@"ok"] isEqual:@YES]);
+        coherent();
+        f.launchd.bootoutFaults.clear();
+        auto recovered = f.attempt(false);
+        assert(!f.contextRetained() && ![recovered[@"ok"] isEqual:@YES]);
+        assert(!f.launchd.listed(f.targetSessionLabel) && !f.launchd.listed(f.targetBrokerLabel));
+        f.assertLegacyRestored();
+        // The target driver was activated before the failure: the legacy
+        // driver reload needs the user's explicit activation before a retry.
+        assert([recovered[@"audioReloadRequired"] isEqual:@YES]);
+        assert([f.attempt(true)[@"legacyReloadCompleted"] isEqual:@YES]);
+        f.assertLegacyRestored();
+        assert(replayMigrated(f.attempt(true)));
+        f.assertMigrated();
+        runs += 5;
+    }
+    // 5. Injected failure, then crash, at every step of the hardware sequence.
+    std::vector<std::string> steps;
+    {
+        MacBookReplay f(true);
+        assert(replayMigrated(f.attempt(true)));
+        steps = f.phases;
+        ++runs;
+    }
+    assert(steps.size() > 40);
+    size_t rolledBack = 0, completedForward = 0;
+    for (size_t index = 0; index < steps.size(); ++index)
+        for (bool crash : {false, true}) {
+            MacBookReplay f(true);
+            size_t calls = 0;
+            f.onCheckpoint = [&](const char*) {
+                if (calls++ == index) {
+                    if (crash)
+                        throw AudioMaintenanceInterruption();
+                    throw std::runtime_error("injected step failure");
+                }
+            };
+            NSDictionary* failed = nil;
+            try {
+                failed = f.attempt(true);
+            } catch (const AudioMaintenanceInterruption&) {
+                failed = @{@"ok" : @NO, @"crashed" : @YES};
+            }
+            ++runs;
+            f.onCheckpoint = {};
+            const bool committed = fs::exists(f.support / "identity-machine-receipt.plist");
+            if (!committed && !f.contextRetained() && !replayMigrated(failed)) {
+                // A completed rollback: everything that ran before runs again.
+                f.assertLegacyRestored(true);
+                ++rolledBack;
+            }
+            // Relaunch: the editor sends the same request without activation.
+            NSDictionary* relaunched = f.attempt(false);
+            ++runs;
+            assert(!f.contextRetained());
+            if (replayMigrated(failed) || replayMigrated(relaunched) ||
+                fs::exists(f.support / "identity-machine-receipt.plist")) {
+                if (!replayMigrated(relaunched) && !replayMigrated(failed)) {
+                    relaunched = f.attempt(true);
+                    ++runs;
+                }
+                f.assertMigrated();
+                ++completedForward;
+                continue;
+            }
+            assert([relaunched[@"code"] isEqual:@"identity-recovered"] ||
+                   [relaunched[@"code"] isEqual:@"activation-required"]);
+            assert([f.currentDefault isEqual:@"physical-out"]);
+            if (fs::exists(f.support / "identity-rollback-reload.plist")) {
+                // The driver was promoted before rollback: the legacy reload
+                // needs the user's explicit activation, then migration retries.
+                assert([relaunched[@"code"] isEqual:@"activation-required"] ||
+                       [relaunched[@"activationRequired"] isEqual:@YES]);
+                auto reloaded = f.attempt(true);
+                ++runs;
+                assert([reloaded[@"legacyReloadCompleted"] isEqual:@YES]);
+            }
+            for (const auto& [path, digest] : f.baseline)
+                assert(audioTreeDigest(path) == digest);
+            assert(f.launchd.listed(f.sessionLabel) && f.launchd.listed(f.brokerLabel) &&
+                   f.launchd.listed(f.bridgeLabel));
+            assert(!f.launchd.listed(f.targetSessionLabel) &&
+                   !f.launchd.listed(f.targetBrokerLabel));
+            auto retried = f.attempt(true);
+            ++runs;
+            if (!replayMigrated(retried))
+                std::fprintf(stderr, "step %zu %s crash=%d failed=%s relaunched=%s retried=%s\n",
+                             index, steps[index].c_str(), crash, json(failed).c_str(),
+                             json(relaunched).c_str(), json(retried).c_str());
+            assert(replayMigrated(retried));
+            f.assertMigrated();
+        }
+    assert(rolledBack > 0 && completedForward > 0);
+    // 6. States the failed 0.2.4 build could have left on the MacBook: legacy
+    //    session booted out, legacy broker still running, prepared journal, and
+    //    the context at identity-user-stopping (the session stop failed) or
+    //    identity-user-stopped (a broker stop failed). The log does not say which
+    //    stop failed, so both are replayed. Relaunch (activate=no) restores them.
+    for (const auto& [crashAt, phase] : std::array<std::pair<const char*, const char*>, 2>{
+             {{"identity-user-booted-out", "identity-user-stopping"},
+              {"identity-user-stopped", "identity-user-stopped"}}}) {
+        MacBookReplay f;
+        f.onCheckpoint = [&](const char* step) {
+            if (std::string_view(step) == crashAt)
+                throw AudioMaintenanceInterruption();
+        };
+        rejects([&] {
+            try {
+                f.run(true);
+            } catch (const AudioMaintenanceInterruption&) {
+                throw std::runtime_error("stranded");
+            }
+        });
+        f.onCheckpoint = {};
+        assert(f.contextRetained() && !f.launchd.listed(f.sessionLabel) &&
+               f.launchd.services.at(f.brokerLabel).pid == 54098);
+        assert(
+            [readPlist(f.support / "identity-migration/context.plist")[@"phase"] isEqual:@(phase)]);
+        f.launchd.defaultTeardown = 5; // Every stop during recovery tears down slowly.
+        auto recovered = f.attempt(false);
+        assert([recovered[@"code"] isEqual:@"identity-recovered"]);
+        assert(!f.contextRetained());
+        f.assertLegacyRestored();
+        assert(replayMigrated(f.attempt(true)));
+        f.assertMigrated();
+        runs += 3;
+    }
+    // 7. The same stranded state, but the legacy broker refuses to stop during
+    //    recovery and the first session bootstrap races launchd: the session
+    //    is still restored, the journal is kept, and a later relaunch finishes.
+    {
+        MacBookReplay f;
+        f.onCheckpoint = [&](const char* phase) {
+            if (std::string_view(phase) == "identity-user-stopped")
+                throw AudioMaintenanceInterruption();
+        };
+        try {
+            f.run(true);
+            assert(false);
+        } catch (const AudioMaintenanceInterruption&) {
+        }
+        f.onCheckpoint = {};
+        f.launchd.bootoutFaults[f.brokerLabel] = {FakeLaunchd::Bootout::HardFail};
+        f.launchd.bootstrapFailures[f.sessionLabel] = 1;
+        auto failed = f.attempt(false);
+        assert(![failed[@"ok"] isEqual:@YES] && f.contextRetained());
+        assert(f.launchd.listed(f.sessionLabel) && f.launchd.listed(f.brokerLabel));
+        assert(f.launchd.services.at(f.brokerLabel).pid == 54098);
+        assert([readPlist(f.job) isEqual:f.legacyJob]);
+        f.launchd.bootoutFaults.clear();
+        auto recovered = f.attempt(false);
+        assert([recovered[@"code"] isEqual:@"identity-recovered"] && !f.contextRetained());
+        f.assertLegacyRestored();
+        assert(replayMigrated(f.attempt(true)));
+        f.assertMigrated();
+        runs += 4;
+    }
+    // 8. Login start-up after every no-work exit. The root-only journal folder
+    //    must not outlive its transaction, or the login item, which cannot read
+    //    it, would never start the Engine again before the machine commit.
+    {
+        MacBookReplay f;
+        assert(!f.loginDefers());
+        assert([f.attempt(false)[@"code"] isEqual:@"activation-required"]);
+        assert(!f.loginDefers()); // First Continue, before the user allows activation.
+        NSMutableDictionary* declined = [f.adapters.request mutableCopy];
+        declined[@"consentWaived"] = @{};
+        f.adapters.request = declined;
+        assert([f.attempt(true)[@"code"] isEqual:@"consent-reprompt-expected"]);
+        assert(!f.loginDefers()); // Declined consent.
+        f.adapters.request = migrationRequest(@"migrate", @{@"microphone" : @YES});
+        const auto account = f.adapters.identityAccount;
+        f.adapters.identityAccount = [&](NSString* action) -> NSDictionary* {
+            if ([action hasPrefix:@"prepare"])
+                return identityPending(@"login-item-approval-required");
+            return account(action);
+        };
+        assert(![f.attempt(true)[@"ok"] isEqual:@YES]);
+        assert(!f.loginDefers() && f.launchd.listed(f.sessionLabel)); // Rejected preparation.
+        f.adapters.identityAccount = account;
+        f.launchd.bootoutFaults[f.brokerLabel] = {FakeLaunchd::Bootout::HardFail};
+        assert(![f.attempt(true)[@"ok"] isEqual:@YES]);
+        assert(f.contextRetained() && f.loginDefers()); // A real transaction is pending.
+        f.launchd.bootoutFaults.clear();
+        assert([f.attempt(false)[@"code"] isEqual:@"identity-recovered"]);
+        f.assertLegacyRestored();
+        assert(!f.loginDefers()); // Completed rollback.
+        f.onCheckpoint = [&](const char* phase) {
+            if (std::string_view(phase) == "identity-activated")
+                throw AudioMaintenanceInterruption();
+        };
+        try {
+            f.run(true);
+            assert(false);
+        } catch (const AudioMaintenanceInterruption&) {
+        }
+        assert(f.loginDefers()); // Crashed mid-transaction: still deferred.
+        f.onCheckpoint = {};
+        f.attempt(false);
+        if (fs::exists(f.support / "identity-rollback-reload.plist"))
+            assert([f.attempt(true)[@"legacyReloadCompleted"] isEqual:@YES]);
+        assert(!f.loginDefers());
+        assert(replayMigrated(f.attempt(true)));
+        f.assertMigrated();
+        assert(!f.loginDefers());
+        runs += 9;
+    }
+    // 9. A restoring bootstrap that fails while another registration occupies
+    //    the label (exit 5 or 112) is not a restoration: the request fails and
+    //    keeps its journal, and recovery finishes once the label is free.
+    for (int exitCode : {5, 112})
+        for (bool brokerSite : {false, true}) {
+            MacBookReplay f(true);
+            // Stop the legacy session (or broker) and fail on the next stop.
+            f.launchd.bootoutFaults[brokerSite ? f.bridgeLabel : f.brokerLabel] = {
+                FakeLaunchd::Bootout::HardFail};
+            const auto occupied = brokerSite ? f.brokerLabel : f.sessionLabel;
+            f.launchd.foreignOnBootstrap[occupied] = exitCode;
+            auto failed = f.attempt(true);
+            assert(![failed[@"ok"] isEqual:@YES] && f.contextRetained());
+            assert([failed[@"thrown"] rangeOfString:@"occupied by a different job"].location !=
+                   NSNotFound);
+            f.launchd.bootoutFaults.clear();
+            f.launchd.foreignOnBootstrap.clear();
+            f.launchd.services.erase(occupied); // The other registration goes away.
+            auto recovered = f.attempt(false);
+            assert([recovered[@"code"] isEqual:@"identity-recovered"] && !f.contextRetained());
+            f.assertLegacyRestored(true);
+            assert([readPlist(f.launchd.services.at(occupied).path)
+                isEqual:f.launchd.services.at(occupied).definition]);
+            runs += 2;
+        }
+    // 10. A failed journal write never leaves an unpublished context temporary
+    //     that the login item, which cannot read the root-only folder, would
+    //     take for a pending transaction. A published unfinished context stays.
+    {
+        const auto folder = [](MacBookReplay& f) {
+            return f.support / "identity-migration";
+        };
+        const auto temporaries = [&](MacBookReplay& f) {
+            size_t count = 0;
+            if (fs::exists(folder(f)))
+                for (const auto& entry : fs::directory_iterator(folder(f)))
+                    count += entry.path().filename().string().rfind(".context-", 0) == 0;
+            return count;
+        };
+        const auto leftover = [&](MacBookReplay& f, const std::string& leaf) {
+            fs::create_directories(folder(f));
+            fs::permissions(folder(f), fs::perms::owner_all);
+            put(folder(f) / leaf, "unpublished");
+            chmod((folder(f) / leaf).c_str(), 0600);
+        };
+        // The first publication (identity-snapshot) fails at the write and at the rename.
+        for (const char* stage : {"temporary-write", "rename"}) {
+            MacBookReplay f;
+            bool failed = false;
+            f.adapters.identityContextWrite = [&](const char* at, const std::string&) {
+                if (!failed && std::string_view(at) == stage) {
+                    failed = true;
+                    throw std::runtime_error("injected journal write failure");
+                }
+            };
+            assert(![f.attempt(true)[@"ok"] isEqual:@YES] && failed);
+            assert(!f.contextRetained() && temporaries(f) == 0 && !fs::exists(folder(f)));
+            assert(!f.loginDefers());
+            f.assertLegacyRestored();
+            f.adapters.identityContextWrite = {};
+            assert(replayMigrated(f.attempt(true)));
+            f.assertMigrated();
+            runs += 2;
+        }
+        // A later update fails while its published context must be kept: the
+        // failing write's temporary is still unlinked, the context stays pending.
+        for (const char* stage : {"temporary-write", "rename"}) {
+            MacBookReplay f;
+            f.launchd.bootoutFaults[f.brokerLabel] = {FakeLaunchd::Bootout::HardFail};
+            f.adapters.identityContextWrite = [&](const char* at, const std::string& phase) {
+                if (phase == "identity-rolling-back" && std::string_view(at) == stage)
+                    throw std::runtime_error("injected journal write failure");
+            };
+            assert(![f.attempt(true)[@"ok"] isEqual:@YES]);
+            assert(f.contextRetained() && temporaries(f) == 0 && f.loginDefers());
+            f.adapters.identityContextWrite = {};
+            f.launchd.bootoutFaults.clear();
+            assert([f.attempt(false)[@"code"] isEqual:@"identity-recovered"]);
+            assert(!fs::exists(folder(f)) && !f.loginDefers());
+            f.assertLegacyRestored();
+            runs += 2;
+        }
+        // A writer died before publishing (no context): the next deferred
+        // request removes its temporary and the empty folder. Unrecognised
+        // entries are never deleted and keep login start-up conservative.
+        {
+            MacBookReplay f;
+            leftover(f, ".context-" + std::string(NSUUID.UUID.UUIDString.UTF8String));
+            assert(f.loginDefers());
+            assert([f.attempt(false)[@"code"] isEqual:@"activation-required"]);
+            assert(temporaries(f) == 0 && !fs::exists(folder(f)) && !f.loginDefers());
+            leftover(f, ".context-not-a-uuid");
+            assert([f.attempt(false)[@"code"] isEqual:@"activation-required"]);
+            assert(fs::exists(folder(f) / ".context-not-a-uuid") && f.loginDefers());
+            fs::remove(folder(f) / ".context-not-a-uuid");
+            runs += 2;
+        }
+        // A symlinked journal folder is refused and never traversed: validly
+        // named install-owner temporaries in the directory it points to stay.
+        {
+            MacBookReplay f;
+            const auto outside = f.root / "unrelated-root-owned-journal";
+            fs::create_directory(outside);
+            fs::permissions(outside, fs::perms::owner_all);
+            const auto victim =
+                outside / (".context-" + std::string(NSUUID.UUID.UUIDString.UTF8String));
+            put(victim, "unrelated context temporary");
+            chmod(victim.c_str(), 0600);
+            fs::create_directory_symlink(outside, folder(f));
+            auto refused = f.attempt(false);
+            assert(![refused[@"ok"] isEqual:@YES]);
+            assert(fs::exists(victim) && get(victim) == "unrelated context temporary");
+            assert(fs::is_symlink(fs::symlink_status(folder(f))));
+            assert(f.launchd.listed(f.sessionLabel) && f.launchd.listed(f.brokerLabel));
+            fs::remove(folder(f));
+            runs += 1;
+        }
+        // A temporary-named link inside the real folder is neither followed
+        // nor removed; the unrecognised entry keeps login start-up cautious.
+        {
+            MacBookReplay f;
+            const auto target = f.root / "unrelated-context-file";
+            put(target, "unrelated");
+            fs::create_directories(folder(f));
+            fs::permissions(folder(f), fs::perms::owner_all);
+            const auto link =
+                folder(f) / (".context-" + std::string(NSUUID.UUID.UUIDString.UTF8String));
+            fs::create_symlink(target, link);
+            assert([f.attempt(false)[@"code"] isEqual:@"activation-required"]);
+            assert(get(target) == "unrelated" && fs::is_symlink(fs::symlink_status(link)));
+            assert(f.loginDefers());
+            fs::remove(link);
+            assert([f.attempt(false)[@"code"] isEqual:@"activation-required"]);
+            assert(!fs::exists(folder(f)) && !f.loginDefers());
+            runs += 2;
+        }
+        // A completed rollback with a temporary left by a dead writer.
+        {
+            MacBookReplay f;
+            f.launchd.bootoutFaults[f.brokerLabel] = {FakeLaunchd::Bootout::HardFail};
+            assert(![f.attempt(true)[@"ok"] isEqual:@YES] && f.contextRetained());
+            leftover(f, ".context-" + std::string(NSUUID.UUID.UUIDString.UTF8String));
+            f.launchd.bootoutFaults.clear();
+            assert([f.attempt(false)[@"code"] isEqual:@"identity-recovered"]);
+            assert(!fs::exists(folder(f)) && !f.loginDefers());
+            f.assertLegacyRestored();
+            runs += 2;
+        }
+    }
+    std::printf("MacBook replay: %zu helper runs over %zu steps (%zu rolled back, %zu completed "
+                "forward) passed\n",
+                runs, steps.size(), rolledBack, completedForward);
+}
 } // namespace
 int main(int argc, const char* argv[]) {
     @autoreleasepool {
@@ -4778,6 +5595,10 @@ int main(int argc, const char* argv[]) {
             identityLocationRollbackRegressions();
             identityCleanupRecoveryRegressions();
             identityRecoveryReviewRegressions();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--macbook-replay") {
+            identityMacBookReplayRegressions();
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--identity-editor-replies") {

@@ -207,6 +207,15 @@ void productionRecoveryStates() {
         assert(probe().identityMigrationState == "identity-recovery-required");
         assert([installationJSON(probe())[@"consentRepromptExpected"] isEqual:@YES]);
     }
+    // The real journal directory is root-only (0700): the editor gets EACCES
+    // for any path in it. The probe must neither throw nor claim recovery.
+    if (geteuid() != 0) {
+        fs::permissions(identityContext.parent_path(), fs::perms::none);
+        const auto unreadable = probe();
+        assert(unreadable.identityMigrationState != "identity-recovery-required");
+        assert(unreadable.maintenanceAvailable);
+        fs::permissions(identityContext.parent_path(), fs::perms::owner_all);
+    }
     fs::remove_all(identityContext.parent_path());
     const auto bridge = paths.components.daemon.parent_path() / LOOPZ_ID_LEGACY_BRIDGE_PLIST;
     std::ofstream(bridge) << "legacy bridge";

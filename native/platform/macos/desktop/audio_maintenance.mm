@@ -18,6 +18,7 @@
 #include <libproc.h>
 #include <sys/proc_info.h>
 #include <sys/file.h>
+#include <dirent.h>
 #include <sys/stat.h>
 #include <pwd.h>
 #include <fcntl.h>
@@ -265,6 +266,126 @@ SessionCommandResult command(std::vector<std::string> args, bool checked = true,
             "Audio maintenance: " + fs::path(args.front()).filename().string() + " failed (" +
             std::to_string(result.exitCode) + "): " + result.output.substr(0, 512));
     return result;
+}
+// launchd reports a service that is not in its domain as ESRCH. `print` exits
+// 113 (3 on older releases) with "Could not find service"; `bootout` exits 3
+// with "Boot-out failed: 3: No such process". Any other result is not proof of
+// absence and stays a failure.
+bool launchdServiceListed(const SessionCommandResult& status, const char* uninspectable) {
+    if (!status.exitCode)
+        return true;
+    require((status.exitCode == 3 || status.exitCode == 113) &&
+                status.output.find("Could not find service") != std::string::npos,
+            uninspectable);
+    return false;
+}
+bool launchdBootoutFoundNoService(const SessionCommandResult& result) {
+    return (result.exitCode == 3 && result.output.find("No such process") != std::string::npos) ||
+           ((result.exitCode == 3 || result.exitCode == 113) &&
+            result.output.find("Could not find service") != std::string::npos);
+}
+// Stop one launchd service and return only after launchd no longer lists it.
+// bootout can return while a KeepAlive job is still being torn down (its
+// ExitTimeOut is 5 s), and a bootout issued during that teardown, or for a job
+// that has already gone, reports ESRCH. Both mean the service is stopping or
+// stopped, so this is idempotent. Any other bootout error, or a service still
+// listed after the teardown deadline, is a real failure for the caller to roll back.
+void bootoutService(const std::string& target,
+                    const char* uninspectable = "A LoopZ background job could not be inspected.") {
+    const auto listed = [&] {
+        return launchdServiceListed(command({"/bin/launchctl", "print", target}, false),
+                                    uninspectable);
+    };
+    const auto result = command({"/bin/launchctl", "bootout", target}, false);
+    const bool notFound = launchdBootoutFoundNoService(result);
+    if (result.exitCode && !notFound)
+        throw std::runtime_error("Audio maintenance: launchctl bootout " + target + " failed (" +
+                                 std::to_string(result.exitCode) +
+                                 "): " + result.output.substr(0, 512));
+    const auto deadline = std::chrono::steady_clock::now() + (fixture ? 250ms : 12s);
+    while (listed()) {
+        if (std::chrono::steady_clock::now() >= deadline)
+            throw std::runtime_error("Audio maintenance: " + target +
+                                     " is still loaded after launchctl bootout (" +
+                                     std::to_string(result.exitCode) + ").");
+        std::this_thread::sleep_for(fixture ? 1ms : 50ms);
+    }
+    if (notFound)
+        AppLog::shared().info("helper", "launchctl bootout " + target +
+                                            ": the service was already stopped (" +
+                                            std::to_string(result.exitCode) + ")");
+}
+// True when launchd's print of a loaded job shows exactly this plist path and
+// argv (and program, when given). launchctl has no structured format, so whole
+// trimmed lines are compared and anything unexpected fails closed.
+bool loadedDefinitionMatches(const SessionCommandResult& status, const fs::path& path,
+                             NSDictionary* definition, NSString* program = nil) {
+    if (!definition || status.exitCode)
+        return false;
+    NSString* output = [[NSString alloc] initWithBytes:status.output.data()
+                                                length:status.output.size()
+                                              encoding:NSUTF8StringEncoding];
+    NSMutableArray* lines = [NSMutableArray array];
+    for (NSString* line in [output componentsSeparatedByString:@"\n"])
+        [lines
+            addObject:[line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]];
+    NSArray* args = definition[@"ProgramArguments"];
+    if (![args isKindOfClass:NSArray.class] || !args.count ||
+        ![lines containsObject:[@"path = " stringByAppendingString:text(path)]] ||
+        ![lines containsObject:[@"program = " stringByAppendingString:program ?: args[0]]])
+        return false;
+    const auto first = [lines indexOfObject:@"arguments = {"];
+    if (first == NSNotFound || first + args.count + 1 >= lines.count)
+        return false;
+    for (NSUInteger i = 0; i < args.count; ++i)
+        if (![lines[first + i + 1] isEqual:args[i]])
+            return false;
+    return [lines[first + args.count + 1] isEqual:@"}"];
+}
+// Bootstrap one launchd service and return only once launchd lists the
+// expected job. A bootstrap that races a teardown can fail transiently (EIO or
+// EALREADY); retry a bounded number of times. A listed job counts as loaded
+// only when `expected` authenticates its definition: a different job that
+// occupies the label is a failure, never a restoration.
+void bootstrapService(
+    const std::string& target, const std::function<SessionCommandResult()>& bootstrap,
+    const std::function<bool(const SessionCommandResult&)>& expected,
+    const char* uninspectable = "A LoopZ background job could not be inspected.") {
+    SessionCommandResult last;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (attempt)
+            std::this_thread::sleep_for(fixture ? 0ms : 500ms);
+        last = bootstrap();
+        const auto deadline =
+            std::chrono::steady_clock::now() + (fixture ? 5ms : (last.exitCode ? 1s : 5s));
+        while (true) {
+            const auto status = command({"/bin/launchctl", "print", target}, false);
+            if (launchdServiceListed(status, uninspectable)) {
+                if (expected(status))
+                    return;
+                throw std::runtime_error("Audio maintenance: " + target +
+                                         " is occupied by a different job after launchctl "
+                                         "bootstrap (" +
+                                         std::to_string(last.exitCode) + ").");
+            }
+            if (std::chrono::steady_clock::now() >= deadline)
+                break;
+            std::this_thread::sleep_for(fixture ? 1ms : 50ms);
+        }
+    }
+    throw std::runtime_error("Audio maintenance: launchctl bootstrap " + target + " failed (" +
+                             std::to_string(last.exitCode) + "): " + last.output.substr(0, 512));
+}
+void bootstrapSystemService(const std::string& target, const fs::path& plist,
+                            NSDictionary* definition) {
+    bootstrapService(
+        target,
+        [&] {
+            return command({"/bin/launchctl", "bootstrap", "system", plist.string()}, false);
+        },
+        [&](const SessionCommandResult& status) {
+            return loadedDefinitionMatches(status, plist, definition);
+        });
 }
 struct Process {
     pid_t pid{};
@@ -541,13 +662,8 @@ struct Session {
         }
     }
     bool isLoaded() {
-        auto result = command({"/bin/launchctl", "print", label}, false);
-        if (!result.exitCode)
-            return true;
-        require((result.exitCode == 3 || result.exitCode == 113) &&
-                    result.output.find("Could not find service") != std::string::npos,
-                "LoopZ's background session could not be inspected.");
-        return false;
+        return launchdServiceListed(command({"/bin/launchctl", "print", label}, false),
+                                    "LoopZ's background session could not be inspected.");
     }
     void inspect() {
         savedRoutes = audioTreeDigest(home / "Library/Application Support/LoopZ/routes.json");
@@ -667,13 +783,7 @@ struct Session {
         }
         loaded = true;
         paused = true; // Once bootout is issued, restoration is required even on timeout/error.
-        command({"/bin/launchctl", "bootout", label});
-        const auto end = std::chrono::steady_clock::now() + (fixture ? 10ms : 8s);
-        while (isLoaded()) {
-            require(std::chrono::steady_clock::now() < end, "The LoopZ Engine did not stop.");
-            std::this_thread::sleep_for(50ms);
-        }
-        paused = true;
+        bootoutService(label, "LoopZ's background session could not be inspected.");
     }
     void restore(bool verifyState = true) {
         require(audioTreeDigest(home / "Library/Application Support/LoopZ/routes.json") ==
@@ -685,7 +795,16 @@ struct Session {
         require([plist(job) isEqual:expectedJob],
                 "The saved background session changed during audio maintenance.");
         if (!isLoaded())
-            userCommand({"/bin/launchctl", "bootstrap", domain, job.string()});
+            bootstrapService(
+                label,
+                [&] {
+                    return userCommand({"/bin/launchctl", "bootstrap", domain, job.string()},
+                                       false);
+                },
+                [&](const SessionCommandResult& status) {
+                    return loadedDefinitionMatches(status, job, expectedJob);
+                },
+                "LoopZ's background session could not be inspected.");
         loaded = true;
         if (!verifyState || !expected) {
             paused = false;
@@ -754,17 +873,33 @@ void requireIdle(NSDictionary* catalog, NSSet* savedDevices = nil) {
                 "Quit apps currently using LoopZ, then try again.");
 }
 void brokerStop() {
-    const auto status = command({"/bin/launchctl", "print", brokerLabel}, false);
-    if (!status.exitCode)
-        command({"/bin/launchctl", "bootout", brokerLabel});
-    else
-        require(status.exitCode == 3 || status.exitCode == 113,
-                "The LoopZ audio service could not be checked.");
+    // Only launchd's "Could not find service" means absent; an inspection
+    // failure (EIO, missing domain) is never mistaken for a stopped broker.
+    if (launchdServiceListed(command({"/bin/launchctl", "print", brokerLabel}, false),
+                             "The LoopZ audio service could not be checked."))
+        bootoutService(brokerLabel, "The LoopZ audio service could not be checked.");
 }
 void brokerStart() {
-    const auto result = command({"/bin/launchctl", "print", brokerLabel}, false);
-    if (result.exitCode)
-        command({"/bin/launchctl", "bootstrap", "system", daemon.string()});
+    if (!launchdServiceListed(command({"/bin/launchctl", "print", brokerLabel}, false),
+                              "The LoopZ audio service could not be checked."))
+        bootstrapService(
+            brokerLabel,
+            [&] {
+                return command({"/bin/launchctl", "bootstrap", "system", daemon.string()}, false);
+            },
+            [&](const SessionCommandResult& status) {
+                // The fixed root-owned plist must be the one launchd loaded.
+                NSString* output = [[NSString alloc] initWithBytes:status.output.data()
+                                                            length:status.output.size()
+                                                          encoding:NSUTF8StringEncoding];
+                for (NSString* line in [output componentsSeparatedByString:@"\n"])
+                    if ([[line
+                            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]
+                            isEqual:[@"path = " stringByAppendingString:text(daemon)]])
+                        return true;
+                return false;
+            },
+            "The LoopZ audio service could not be checked.");
 }
 class AudioCatalog {
   public:
@@ -1244,6 +1379,15 @@ static NSDictionary* maintainAudioComponentsImpl(const fs::path& app, bool allow
                              @"identity-recovery build before repairing audio.";
         return pending;
     }
+    // The identity journal folder is root-only, so an unprivileged login item
+    // cannot tell an empty folder from a pending context. Never leave it
+    // behind empty: it exists only while a transaction may be in progress.
+    // rmdir removes nothing but an empty folder, under the maintenance lock.
+    struct IdentityFolder {
+        ~IdentityFolder() {
+            cleanIdentityJournalFolder();
+        }
+    } identityFolder;
     if (targetIdentityBuild && (fixture ? fixture->migrateIdentity : kMigrateIdentity)) {
         NSDictionary* result = maintainIdentityComponents(
             session, jobDirectory.fd, payload, snapshot, allowAudioActivation, consoleGroup,
