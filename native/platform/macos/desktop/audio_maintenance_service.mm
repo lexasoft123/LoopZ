@@ -130,6 +130,8 @@ NSDictionary* audioMaintenanceRequestFromXPC(xpc_object_t message) {
     return valid ? request : nil;
 }
 NSDictionary* audioMaintenanceFailureResult(const std::exception& error) {
+    if (const auto* notReady = dynamic_cast<const AudioNotReady*>(&error))
+        return notReady->result();
     if (const auto* rolledBack = dynamic_cast<const AudioMaintenanceRolledBack*>(&error))
         return rolledBack->result();
     if (const auto* consent = dynamic_cast<const EngineConsentLost*>(&error);

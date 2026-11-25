@@ -13,6 +13,11 @@
 .lz-main > .lz-migration {
     height: 100%;
 }
+.lz-mig-progress {
+    display: grid;
+    gap: 20px;
+    width: 100%;
+}
 .lz-migration p {
     max-width: 60ch;
     line-height: 1.6;

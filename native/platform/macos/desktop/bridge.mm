@@ -74,6 +74,16 @@ void logIdentityReply(NSDictionary* request, NSDictionary* result,
                 " code=" + identityLogField(detail[@"code"]) +
                 " field=" + identityLogField(detail[@"field"]) +
                 " reason=" + identityLogField(detail[@"detail"]);
+    if ([result[@"legacyRetirement"] isKindOfClass:NSDictionary.class]) {
+        NSData* bytes = [NSJSONSerialization dataWithJSONObject:result[@"legacyRetirement"]
+                                                        options:0
+                                                          error:nil];
+        if (bytes && bytes.length <= 8192) {
+            NSString* diagnostic = [[NSString alloc] initWithData:bytes
+                                                         encoding:NSUTF8StringEncoding];
+            line += " legacyRetirement=" + std::string(diagnostic.UTF8String ?: "unavailable");
+        }
+    }
     loopz::AppLog::shared().log(failed ? loopz::LogLevel::Warn : loopz::LogLevel::Info, "identity",
                                 line);
 }
@@ -470,7 +480,7 @@ void refreshInstallation(std::shared_ptr<Worker> state, uint64_t now) {
                     return failure(@"identity-bridge-failed", error.reason ?: @"Native exception.");
                 }
             };
-            if ([request[@"action"] isEqual:@"status"]) {
+            if ([request[@"action"] isEqual:@"status"] && ![request[@"checkHelper"] isEqual:@YES]) {
                 identityReply(performIdentity(@{@"action" : @"status"}));
                 return;
             }

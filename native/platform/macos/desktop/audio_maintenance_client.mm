@@ -1,5 +1,6 @@
 #include "../include/loopz/macos/identities.hpp"
 #include "audio_maintenance_service.hpp"
+#include "audio_maintenance.hpp"
 #include "identity_migration.hpp"
 #include "audio_maintenance_client_testing.hpp"
 #include <atomic>
@@ -14,6 +15,12 @@
 #include <unistd.h>
 
 namespace loopz::macos {
+namespace {
+std::atomic<uint64_t> mutationSequence{0};
+}
+uint64_t audioMaintenanceMutationSequence() {
+    return mutationSequence.load();
+}
 // Optional in isolated transport tests; the installed editor supplies this.
 void observeIdentityMaintenanceResult(NSDictionary*) __attribute__((weak_import));
 namespace {
@@ -351,8 +358,14 @@ NSDictionary* exchangeAudioMaintenance(NSString* action, double startTimeout,
         result->failed = true;
         dispatch_semaphore_signal(done);
     });
-    const bool mutating = ![action isEqual:@"status"];
+    // identity-status is a read-only proof request. Only a request that can change the
+    // machine is an "uncertain mutation" when it gets no answer; a read-only check that
+    // never reaches a helper means the helper could not start.
+    const bool identityStatus = [action isEqual:@"identity-status"];
+    const bool mutating = ![action isEqual:@"status"] && !identityStatus;
     const auto exchangeStart = CFAbsoluteTimeGetCurrent();
+    if (![action isEqual:@"status"] && ![action isEqual:@"identity-status"])
+        mutationSequence.fetch_add(1);
     transport.send(action, [result, done](NSDictionary* reply) {
         std::lock_guard lock(result->mutex);
         result->received = true;
@@ -368,12 +381,14 @@ NSDictionary* exchangeAudioMaintenance(NSString* action, double startTimeout,
             dispatch_semaphore_signal(done);
         });
     }
+    auto waitSeconds = startTimeout;
     auto deadline =
         dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(startTimeout * NSEC_PER_SEC));
     bool inFlight = false;
     NSDictionary* value = nil;
     for (;;) {
-        const bool timeout = dispatch_semaphore_wait(done, deadline) != 0;
+        const bool timeout = transport.wait ? transport.wait(done, waitSeconds)
+                                            : dispatch_semaphore_wait(done, deadline) != 0;
         std::lock_guard lock(result->mutex);
         if (result->received) {
             value = result->value ?: (mutating ? uncertainMaintenance() : helperUnavailable());
@@ -382,19 +397,25 @@ NSDictionary* exchangeAudioMaintenance(NSString* action, double startTimeout,
         if (result->failed || timeout) {
             // Sending a mutation already makes its outcome uncertain. A lost
             // start acknowledgement does not prove that privileged work stopped.
-            value = mutating ? uncertainMaintenance(timeout && inFlight) : helperUnavailable();
+            // A helper that answered the start probe is alive, only slow, so a read-only
+            // check that then stalls is not "the helper could not start".
+            value = mutating                       ? uncertainMaintenance(timeout && inFlight)
+                    : (identityStatus && inFlight) ? uncertainMaintenance(timeout)
+                                                   : helperUnavailable();
             break;
         }
         if (result->progressed && !inFlight) {
             inFlight = true;
             started();
+            waitSeconds = operationTimeout;
             deadline = dispatch_time(DISPATCH_TIME_NOW,
                                      static_cast<int64_t>(operationTimeout * NSEC_PER_SEC));
         }
     }
     transport.cancel();
-    if (mutating || [value[@"code"] length]) {
-        // Status probes are logged here only when they fail; mutating requests always.
+    if (mutating || identityStatus || [value[@"code"] length]) {
+        // Status probes are logged here only when they fail; mutating requests and the
+        // identity proof check always.
         const bool ok = [value[@"ok"] isEqual:@YES] || (!mutating && !value[@"code"]);
         clientLog(ok ? LogLevel::Info : LogLevel::Warn,
                   "XPC " + std::string(action.UTF8String) + " exchange finished in " +
@@ -414,11 +435,22 @@ NSDictionary* requestAudioMaintenance(NSString* action, AudioMaintenanceClientOp
     if ([action isEqual:@"status"]) {
         const auto status = ops.service().status;
         observeApproval(*ops.state, status);
-        return @{
+        NSMutableDictionary* result = [@{
             @"ok" : @YES,
             @"registrationStatus" : @(status),
             @"maintenancePhase" : maintaining.load() ? @"maintaining" : @"checking"
-        };
+        } mutableCopy];
+        if (status == SMAppServiceStatusEnabled && (maintaining.load() || ops.busy())) {
+            NSDictionary* helper = ops.exchange(@"status", 1.0, 0, [] {});
+            if ([helper[@"maintenancePhase"] isEqual:@"audio-restarting"])
+                for (NSString* key in @[
+                         @"maintenancePhase", @"audioRestartElapsedMs", @"audioRestartStartedMs",
+                         @"audioRestartDeadlineMs", @"audioRestartBudgetMs"
+                     ])
+                    if (helper[key])
+                        result[key] = helper[key];
+        }
+        return result;
     }
     if ([action isEqual:@"identity-status"])
         return ops.service().status == SMAppServiceStatusEnabled
@@ -482,9 +514,10 @@ NSDictionary* requestAudioMaintenance(NSString* action, AudioMaintenanceClientOp
                       (health && !health[@"code"] ? "helper replied"
                                                   : describeMaintenanceResult(health)));
         if (health && !health[@"code"]) {
-            const auto reply = ops.exchange(action, launchDeadline, 150.0, [] {
-                maintaining.store(true);
-            });
+            const auto reply =
+                ops.exchange(action, launchDeadline, audioMaintenanceOperationTimeout, [] {
+                    maintaining.store(true);
+                });
             clientLog([reply[@"ok"] isEqual:@YES] ? LogLevel::Info : LogLevel::Error,
                       "request " + std::string(action.UTF8String) + " completed after " +
                           millis(requestStart) + ": " + describeMaintenanceResult(reply));

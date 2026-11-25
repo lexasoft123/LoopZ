@@ -1,5 +1,5 @@
-// The old setup helper cannot be removed: an informational banner says LoopZ will
-// retry, and it does on the next launch, without asking the user anything.
+// An unexpected legacy-removal error is a genuine setup failure, distinct from
+// the recognized legacy-only note. It retains E2 and retries on the next launch.
 //=== phase 1: the banner
 await S.native("login", { setupFailsRemove: true });
 await S.toPrepared();
@@ -7,15 +7,11 @@ await S.allow("microphone");
 await S.allow("application-capture");
 await S.click(S.T("Update LoopZ"));
 await S.expectScreen("retirement-pending");
-S.expectNotice(
-    "An old LoopZ background item is still registered. LoopZ will retry.",
-);
+S.expectNotice("LoopZ could not finish setup. Try again or show the logs.");
 // The banner says it once: its heading, not heading plus a repeated body.
 const said =
     S.regionText().split(
-        S.T(
-            "An old LoopZ background item is still registered. LoopZ will retry.",
-        ),
+        S.T("LoopZ could not finish setup. Try again or show the logs."),
     ).length - 1;
 if (said !== 1)
     throw new Error(

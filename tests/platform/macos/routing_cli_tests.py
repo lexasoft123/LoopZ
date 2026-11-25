@@ -1,15 +1,52 @@
 """Capture-free validation-mode argument and telemetry checks."""
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 
+
+def state_records(output):
+    rows = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
+    assert rows and rows[0].get("phase") == "core-audio-ready"
+    assert isinstance(rows[0].get("elapsedMs"), int) and rows[0]["elapsedMs"] >= 0
+    assert sum(row.get("phase") == "core-audio-ready" for row in rows) == 1
+    return rows[1:]
+
+
 engine = Path(sys.argv[1]).resolve()
 with tempfile.TemporaryDirectory(prefix="loopz-routing-cli-") as temporary:
     path = Path(temporary) / "routes.json"
     path.write_text('{"version":2,"devices":[]}')
+    parent_input, parent_output = os.pipe()
+    os.close(parent_output)
+    try:
+        orphan = subprocess.run(
+            [
+                str(engine),
+                "--routing-document",
+                str(path),
+                "--installation-validation",
+                "true",
+                "--validation-parent-watch",
+                "true",
+                "--seconds",
+                "1",
+            ],
+            stdin=parent_input,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    finally:
+        os.close(parent_input)
+    assert orphan.returncode == 125 and "core-audio-ready" not in orphan.stdout, (
+        orphan.returncode,
+        orphan.stdout,
+        orphan.stderr,
+    )
     result = subprocess.run(
         [
             str(engine),
@@ -25,7 +62,7 @@ with tempfile.TemporaryDirectory(prefix="loopz-routing-cli-") as temporary:
         timeout=10,
     )
     assert result.returncode == 0, (result.stdout, result.stderr)
-    states = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+    states = state_records(result.stdout)
     assert states and all(
         state["mode"] == "routingDocument"
         and state["installationValidation"] is True
@@ -59,7 +96,7 @@ with tempfile.TemporaryDirectory(prefix="loopz-routing-cli-") as temporary:
         timeout=10,
     )
     assert detailed.returncode == 0, (detailed.stdout, detailed.stderr)
-    levels = [json.loads(line) for line in detailed.stdout.splitlines() if line.startswith("{")]
+    levels = state_records(detailed.stdout)
     assert levels and all(
         "audioStatusError" not in state
         and state["audio"]["devices"] == []
@@ -89,9 +126,7 @@ with tempfile.TemporaryDirectory(prefix="loopz-routing-cli-") as temporary:
         timeout=10,
     )
     assert minimum_phase.returncode == 0, (minimum_phase.stdout, minimum_phase.stderr)
-    selections = [
-        json.loads(line) for line in minimum_phase.stdout.splitlines() if line.startswith("{")
-    ]
+    selections = state_records(minimum_phase.stdout)
     assert selections and all(
         state["inputResamplingFilter"] == "minimum-phase"
         and state["installationValidation"] is True
@@ -105,9 +140,7 @@ with tempfile.TemporaryDirectory(prefix="loopz-routing-cli-") as temporary:
     )
     scoped = subprocess.run(scoped_arguments, capture_output=True, text=True, timeout=10)
     assert scoped.returncode == 0, (scoped.stdout, scoped.stderr)
-    scoped_states = [
-        json.loads(line) for line in scoped.stdout.splitlines() if line.startswith("{")
-    ]
+    scoped_states = state_records(scoped.stdout)
     assert scoped_states and all(
         state["physicalInputDelayFrames"] == 192
         and state["fallbackSourceDelayFrames"] == 1024
@@ -121,9 +154,7 @@ with tempfile.TemporaryDirectory(prefix="loopz-routing-cli-") as temporary:
     del automatic_arguments[index : index + 2]
     automatic = subprocess.run(automatic_arguments, capture_output=True, text=True, timeout=10)
     assert automatic.returncode == 0, (automatic.stdout, automatic.stderr)
-    automatic_states = [
-        json.loads(line) for line in automatic.stdout.splitlines() if line.startswith("{")
-    ]
+    automatic_states = state_records(automatic.stdout)
     assert automatic_states and all(
         state["inputResamplingFilter"] == "minimum-phase"
         and state["inputTimingPolicy"] == "automatic"
@@ -159,7 +190,7 @@ with tempfile.TemporaryDirectory(prefix="loopz-routing-cli-") as temporary:
         timeout=10,
     )
     assert adaptive.returncode == 0, (adaptive.stdout, adaptive.stderr)
-    app_states = [json.loads(line) for line in adaptive.stdout.splitlines() if line.startswith("{")]
+    app_states = state_records(adaptive.stdout)
     assert app_states and all(
         s["automaticApplicationTiming"] and s["sources"] == [] for s in app_states
     )
@@ -170,9 +201,7 @@ with tempfile.TemporaryDirectory(prefix="loopz-routing-cli-") as temporary:
         timeout=10,
     )
     assert disabled.returncode == 0, (disabled.stdout, disabled.stderr)
-    disabled_states = [
-        json.loads(line) for line in disabled.stdout.splitlines() if line.startswith("{")
-    ]
+    disabled_states = state_records(disabled.stdout)
     assert disabled_states and all(
         not s["automaticApplicationTiming"] and s["sources"] == [] for s in disabled_states
     )

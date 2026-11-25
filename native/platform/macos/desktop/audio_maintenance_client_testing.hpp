@@ -32,6 +32,8 @@ struct AudioMaintenanceTransport {
     std::function<void(const std::function<void()>&)> activate;
     std::function<void(NSString*, const std::function<void(NSDictionary*)>&)> send;
     std::function<void()> cancel;
+    // Optional private fake-clock seam; production uses dispatch deadlines.
+    std::function<bool(dispatch_semaphore_t, double)> wait;
 };
 NSDictionary* exchangeAudioMaintenance(NSString* action, double startTimeout,
                                        double operationTimeout,

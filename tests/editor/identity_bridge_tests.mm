@@ -8,7 +8,31 @@
 #include <chrono>
 #include <thread>
 #include <unistd.h>
+#include <sys/stat.h>
 using namespace loopz::macos;
+namespace loopz::macos {
+struct IdentityEditorTestAccess {
+    static NSDictionary* record(IdentityEditorMigration& migration) {
+        return migration.pending_ ?: @{};
+    }
+    static NSDictionary* seed(IdentityEditorMigration& migration, NSString* overrideState = nil) {
+        migration.loadPending();
+        migration.refreshRestartStop();
+        migration.model_[@"requiredConsent"] = migration.requiredConsent();
+        NSDictionary* record = migration.pending_;
+        migration.model_[@"consent"] = record[@"consent"] ?: @{};
+        migration.model_[@"consentWaived"] = record[@"consentWaived"] ?: @{};
+        NSDictionary* result = record[@"lastResult"] ?: @{};
+        NSString* phase = record[@"phase"];
+        NSString* state = [record[@"restoreCheckRequired"] isEqual:@YES] ? @"restore-check-required" : [phase isEqual:@"committed"] ? @"committed-pending-proof"
+            : [phase isEqual:@"account-pending"] ? @"account-finish-required"
+            : result[@"code"] ?: ([phase isEqual:@"requesting"] ? @"recovery-required"
+                : record[@"failedAttempt"] ? @"update-rolled-back" : @"awaiting-choices");
+        migration.publish(overrideState ?: state, result);
+        return migration.snapshot();
+    }
+};
+} // namespace loopz::macos
 @interface IdentityFrameFixture : NSObject
 @property BOOL isMainFrame;
 @property NSURLRequest* request;
@@ -148,16 +172,18 @@ int uiDispatchFixture() {
                     ("loopz-bridge-" + std::string(NSUUID.UUID.UUIDString.UTF8String));
     fs::create_directory(root);
     IdentityEditorOperations ops;
+    NSMutableDictionary* matrix = [@{@"enabled" : @NO, @"calls" : @0} mutableCopy];
     ops.pending = root / "pending.plist";
     ops.installed = [] {
         return true;
     };
-    ops.registerHelper = [] {
-        std::this_thread::sleep_for(std::chrono::seconds(2));
+    ops.registerHelper = [matrix] {
+        if (![matrix[@"enabled"] boolValue])
+            std::this_thread::sleep_for(std::chrono::seconds(2));
         return @{@"ok" : @YES};
     };
-    ops.loginStatus = [](bool) {
-        return 1;
+    ops.loginStatus = [matrix](bool legacy) {
+        return legacy && [matrix[@"enabled"] boolValue] ? 0 : 1;
     };
     ops.loginChange = [](bool, bool) {};
     ops.registerApp = [] {
@@ -165,7 +191,24 @@ int uiDispatchFixture() {
     };
     ops.retireHelper = [] {};
     auto helperMode = std::make_shared<std::atomic<int>>(0);
-    ops.helper = [helperMode](NSDictionary* request) -> NSDictionary* {
+    ops.bootSession = [matrix] {
+        return matrix[@"boot"] ?: @"fixture-boot";
+    };
+    ops.helper = [helperMode, matrix](NSDictionary* request) -> NSDictionary* {
+        if ([matrix[@"enabled"] boolValue]) {
+            matrix[@"calls"] = @([matrix[@"calls"] intValue] + 1);
+            [matrix[@"messages"] addObject:request];
+            if ([request[@"action"] isEqual:@"identity-status"])
+                return [matrix[@"statusReply"] count] ? matrix[@"statusReply"] : @{
+                    @"ok" : @YES,
+                    @"identityMachineMigrated" : matrix[@"verified"],
+                    @"targetIdentityVerified" : matrix[@"verified"]
+                };
+            NSDictionary* result = matrix[@"reply"];
+            if (identityEditorMachineVerified(result))
+                matrix[@"verified"] = @YES;
+            return result;
+        }
         if ([request[@"action"] isEqual:@"identity-status"]) {
             if (helperMode->load() == 4)
                 std::this_thread::sleep_for(std::chrono::seconds(2));
@@ -195,6 +238,8 @@ int uiDispatchFixture() {
                 @"fixtureConsent" : request[@"consent"] ?: @{},
                 @"fixtureWaived" : request[@"consentWaived"] ?: @{}
             };
+        if (helperMode->load() == 5)
+            return @{@"ok" : @YES, @"legacyReloadCompleted" : @YES};
         return @{@"ok" : @NO, @"code" : @"fixture-helper"};
     };
     // 0: the saved mix needs the microphone; 1: it needs no consent (yet).
@@ -237,6 +282,57 @@ int uiDispatchFixture() {
     while (std::getline(std::cin, line)) {
         NSData* data = [NSData dataWithBytes:line.data() length:line.size()];
         message.body = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if ([message.body[@"fixture"] isEqual:@"matrix-seed"]) {
+            fs::remove_all(root);
+            fs::create_directory(root);
+            matrix[@"enabled"] = @YES;
+            matrix[@"calls"] = @0;
+            matrix[@"messages"] = [NSMutableArray array];
+            matrix[@"statusReply"] = message.body[@"statusReply"] ?: @{};
+            matrix[@"verified"] = message.body[@"verified"] ?: @NO;
+            matrix[@"reply"] = message.body[@"reply"];
+            matrix[@"boot"] = message.body[@"boot"];
+            requiredMode->store([message.body[@"needsConsent"] boolValue] ? 0 : 1);
+            NSMutableDictionary* record = [message.body[@"record"] mutableCopy];
+            record[@"uid"] = @(getuid());
+            assert([record writeToFile:@(ops.pending.c_str()) atomically:YES]);
+            assert(!chmod(ops.pending.c_str(), 0600));
+            IdentityEditorOperations matrixOps = ops;
+            matrixOps.retireLegacy = [](bool, bool) {
+                return @{
+                    @"before" : @0,
+                    @"after" : @0,
+                    @"attempted" : @NO,
+                    @"ok" : @YES,
+                    @"legacyItemsRemain" : @NO,
+                    @"outcome" : @"absent"
+                };
+            };
+            migration = std::make_shared<IdentityEditorMigration>(matrixOps);
+            NSDictionary* value =
+                [message.body[@"relaunched"] boolValue]
+                    ? migration->launchRetry()
+                    : IdentityEditorTestAccess::seed(*migration, message.body[@"state"]);
+            [bridge setIdentityMigration:migration];
+            NSData* bytes = [NSJSONSerialization dataWithJSONObject:value options:0 error:nil];
+            std::fwrite(bytes.bytes, 1, bytes.length, stdout);
+            std::putchar('\n');
+            std::fflush(stdout);
+            continue;
+        }
+        if ([message.body[@"fixture"] isEqual:@"matrix-facts"]) {
+            NSDictionary* facts = @{
+                @"calls" : matrix[@"calls"],
+                @"messages" : matrix[@"messages"],
+                @"pending" : @(fs::exists(ops.pending)),
+                @"record" : IdentityEditorTestAccess::record(*migration)
+            };
+            NSData* bytes = [NSJSONSerialization dataWithJSONObject:facts options:0 error:nil];
+            std::fwrite(bytes.bytes, 1, bytes.length, stdout);
+            std::putchar('\n');
+            std::fflush(stdout);
+            continue;
+        }
         if ([message.body[@"fixture"] isEqual:@"relaunch"]) {
             migration = std::make_shared<IdentityEditorMigration>(ops);
             NSDictionary* state = migration->launchRetry();
@@ -291,9 +387,14 @@ int uiDispatchFixture() {
                              error = failure;
                          }];
         NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:10];
+        // The dedicated fixture holds registration for two seconds to test a
+        // concurrent status read. Matrix registration is immediate, so observing
+        // its transient preparing state is inherently scheduler-dependent.
+        const bool checkPreparingStatus = ![matrix[@"enabled"] boolValue];
         bool sawPreparing = false;
         while (!result && !error && deadline.timeIntervalSinceNow > 0) {
-            if (!sawPreparing && [message.body[@"request"][@"action"] isEqual:@"prepare"] &&
+            if (checkPreparingStatus && !sawPreparing &&
+                [message.body[@"request"][@"action"] isEqual:@"prepare"] &&
                 [migration->snapshot()[@"state"] isEqual:@"preparing"]) {
                 auto* status = [IdentityMessageFixture new];
                 status.frameInfo = frame;
@@ -312,13 +413,17 @@ int uiDispatchFixture() {
                 assert([statusReply[@"state"] isEqual:@"preparing"]);
                 sawPreparing = true;
             }
-            [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+            [NSRunLoop.currentRunLoop
+                runUntilDate:[NSDate dateWithTimeIntervalSinceNow:[matrix[@"enabled"] boolValue]
+                                                                      ? 0.0001
+                                                                      : 0.01]];
         }
         assert(result && !error);
-        if ([message.body[@"request"][@"action"] isEqual:@"prepare"] && !hadPending &&
-            ![result[@"code"] isEqual:@"busy"])
+        if (checkPreparingStatus && [message.body[@"request"][@"action"] isEqual:@"prepare"] &&
+            !hadPending && ![result[@"code"] isEqual:@"busy"])
             assert(sawPreparing);
-        if ([result[@"code"] isEqual:@"invalid-identity-transition"]) {
+        if (![matrix[@"enabled"] boolValue] &&
+            [result[@"code"] isEqual:@"invalid-identity-transition"]) {
             bool logged = false;
             for (const auto& entry : loopz::AppLog::shared().entries())
                 if (entry.level == loopz::LogLevel::Warn &&
@@ -327,6 +432,17 @@ int uiDispatchFixture() {
                     entry.message.find("reason=") != std::string::npos)
                     logged = true;
             assert(logged);
+        }
+        if ([result[@"result"][@"ok"] isEqual:@YES] && !result[@"result"][@"code"] &&
+            [message.body[@"request"][@"action"] isEqual:@"recover"]) {
+            assert(![result[@"state"] isEqual:@"failed"]);
+            bool loggedSuccess = false;
+            for (const auto& entry : loopz::AppLog::shared().entries())
+                if (entry.level == loopz::LogLevel::Info &&
+                    entry.message.find("identity reply: action=recover kind=- ok=true") !=
+                        std::string::npos)
+                    loggedSuccess = true;
+            assert(loggedSuccess);
         }
         NSData* bytes = [NSJSONSerialization dataWithJSONObject:result options:0 error:nil];
         std::fwrite(bytes.bytes, 1, bytes.length, stdout);

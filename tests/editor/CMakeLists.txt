@@ -210,6 +210,20 @@ if(LOOPZ_BUILD_MACOS_BACKEND)
   # A test-only build of the maintenance library with journal-write fault
   # injection compiled in. The production library (linked into LoopZSetup) is
   # built without LOOPZ_IDENTITY_FAULT_INJECTION and contains no such seam.
+  set(loopz_diagnostic_provenance_args)
+  if(LOOPZ_IDENTITY_DIAGNOSTIC_DRIVER)
+    list(APPEND loopz_diagnostic_provenance_args --diagnostic)
+  endif()
+  add_test(NAME loopz-identity-binary-provenance COMMAND "${Python3_EXECUTABLE}"
+    "${PROJECT_SOURCE_DIR}/scripts/identity_binary_provenance.py"
+    "$<TARGET_FILE:loopz-desktop>" "$<TARGET_FILE:loopz-audio-setup>"
+    ${loopz_diagnostic_provenance_args})
+  add_test(NAME loopz-identity-diagnostic-collector COMMAND "${Python3_EXECUTABLE}"
+    "${PROJECT_SOURCE_DIR}/tests/test_diagnose_identity_migration.py")
+  if(LOOPZ_IDENTITY_DIAGNOSTIC_DRIVER)
+    add_test(NAME loopz-identity-diagnostic-safety COMMAND "${Python3_EXECUTABLE}"
+      "${PROJECT_SOURCE_DIR}/tests/test_diagnose_identity_migration.py" "$<TARGET_FILE:loopz-desktop>")
+  endif()
   set(loopz_maintenance_dir "${PROJECT_SOURCE_DIR}/native/platform/macos/desktop")
   add_library(loopz_audio_maintenance_faults STATIC
     "${loopz_maintenance_dir}/audio_maintenance.mm"
@@ -235,6 +249,10 @@ if(LOOPZ_BUILD_MACOS_BACKEND)
   # failure and crash injection at every step, and relaunch recovery.
   add_test(NAME loopz-identity-macbook-replay COMMAND loopz-audio-maintenance-tests --macbook-replay)
   set_tests_properties(loopz-identity-macbook-replay PROPERTIES TIMEOUT 600)
+  add_test(NAME loopz-identity-validation-discovery COMMAND loopz-audio-maintenance-tests --identity-validation-replay)
+  set_tests_properties(loopz-identity-validation-discovery PROPERTIES TIMEOUT 30)
+  add_test(NAME loopz-identity-catalog-reload COMMAND loopz-audio-maintenance-tests --identity-catalog-replay)
+  set_tests_properties(loopz-identity-catalog-reload PROPERTIES TIMEOUT 30)
 endif()
 
 if(LOOPZ_BUILD_MACOS_BACKEND)
@@ -254,6 +272,9 @@ if(LOOPZ_BUILD_MACOS_BACKEND)
     ../../native/platform/macos/desktop/identity_account.mm)
   loopz_macos_objc(loopz-identity-editor-tests)
   loopz_test_target(loopz-identity-editor-tests)
+  if(LOOPZ_IDENTITY_DIAGNOSTIC_DRIVER)
+    target_compile_definitions(loopz-identity-editor-tests PRIVATE LOOPZ_IDENTITY_DIAGNOSTIC_DRIVER=1)
+  endif()
   target_link_libraries(loopz-identity-editor-tests PRIVATE "-framework Foundation" "-framework ServiceManagement")
   add_test(NAME loopz-identity-editor COMMAND loopz-identity-editor-tests)
   set_tests_properties(loopz-identity-editor PROPERTIES TIMEOUT 20)
@@ -275,6 +296,13 @@ if(LOOPZ_BUILD_MACOS_BACKEND)
       WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/interface")
     set_tests_properties(loopz-migration-ui-bridge PROPERTIES
       FIXTURES_REQUIRED loopz-identity-editor-fixture TIMEOUT 180)
+    add_test(NAME loopz-migration-actions
+      COMMAND "${CMAKE_COMMAND}" -E env LOOPZ_REQUIRE_BRIDGE_FIXTURE=1
+        "LOOPZ_IDENTITY_BRIDGE_TESTS=$<TARGET_FILE:loopz-identity-bridge-tests>"
+        "${LOOPZ_NODE_EXECUTABLE}" --test "${PROJECT_SOURCE_DIR}/interface/tests/migration-invariant.test.mjs"
+      WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/interface")
+    set_tests_properties(loopz-migration-actions PROPERTIES
+      FIXTURES_REQUIRED loopz-identity-editor-fixture TIMEOUT 60)
 
     # The migration screens run in the real WKWebView harness
     # (interface/scripts/test-webkit.mjs builds the interface bundle and the
@@ -323,7 +351,7 @@ if(LOOPZ_BUILD_MACOS_BACKEND)
   loopz_test_target(loopz-login-adapter-tests)
   target_include_directories(loopz-login-adapter-tests PRIVATE "${PROJECT_SOURCE_DIR}/native/platform/macos/include")
   target_link_libraries(loopz-login-adapter-tests PRIVATE loopz_app_log "-framework Foundation"
-    "-framework ServiceManagement" "-framework CoreServices")
+    "-framework ServiceManagement" "-framework CoreServices" "-framework AppKit")
   add_test(NAME loopz-login-adapter COMMAND loopz-login-adapter-tests)
   add_executable(loopz-identity-bridge-tests identity_bridge_tests.mm
     ../../native/platform/macos/desktop/editing_actions.mm
@@ -418,6 +446,23 @@ if(LOOPZ_BUILD_MACOS_BACKEND)
   # name;scenario[:variant][;WxH window size]. Every scenario runs in en, ru and zh so
   # the path/raw-detail and forward-control invariants hold in each language.
   foreach(smoke IN ITEMS
+      "p11-wait;p11-wait"
+      "p11-interrupted;p11-interrupted"
+      "p10-outcomes;p10-outcomes"
+      "p10-after-boot;p10-after-boot"
+      "p10-shared-note;p10-shared-note"
+      "p10-shared-account;p10-shared-account"
+      "p9-unknown-boot;p9-unknown-boot"
+      "p8-audio-restart;p8-audio-restart"
+      "p8-audio-slow;p8-audio-slow"
+      "p8-audio-restore;p8-audio-restore"
+      "p7-legacy-remain;p7-legacy-remain"
+      "p7-legacy-absent;p7-legacy-absent"
+      "p7-legacy-race;p7-legacy-race"
+      "p6-leftover;p6-leftover"
+      "p6-activation;p6-activation"
+      "p6-rollback;p6-rollback"
+      "p6-relaunch-waiver;p6-relaunch-waiver"
       "happy;happy"
       "consent-failures;consent-failures"
       "denied-consent;denied-consent"

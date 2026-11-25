@@ -19,6 +19,10 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <thread>
+#include <csignal>
+#include <iostream>
+#import <Security/Security.h>
 
 // An in-memory defaults adapter: fixtures never read or write this user's
 // actual legacy/target preference domains or ServiceManagement registrations.
@@ -49,6 +53,7 @@
 namespace {
 namespace fs = std::filesystem;
 using namespace loopz::macos;
+fs::path testExecutable;
 void put(const fs::path& path, const std::string& data) {
     std::ofstream file(path);
     file << data;
@@ -311,7 +316,13 @@ struct MaintenanceFixture : Fixture {
     int defaultsRestored{}, statusQueries{};
     int stops{}, bootstraps{}, activations{}, permissionQueries{}, capabilityQueries{};
     bool applications;
+    int64_t settledRequestSeconds{0};
     MaintenanceFixture(bool appCapture = false, bool fresh = false) : applications(appCapture) {
+        // Generic replay retries represent settled user actions. Timing tests
+        // override audioNow explicitly to exercise immediate/cooldown requests.
+        adapters.audioNow = [this] {
+            return std::chrono::steady_clock::now() + std::chrono::seconds(settledRequestSeconds);
+        };
         fs::create_directories(payload);
         fs::create_directories(support);
         fs::create_directories(installedDriver);
@@ -536,6 +547,7 @@ struct MaintenanceFixture : Fixture {
         return {0, ""};
     }
     NSDictionary* run(bool activate = false) {
+        settledRequestSeconds += 301;
         ++maintenanceInvocations;
         return maintainAudioComponents(app, activate, getuid(), adapters);
     }
@@ -902,7 +914,9 @@ void identityRequestRegressions() {
         };
         f.adapters.command = [&](const auto& args, bool) {
             auto result = f.executeIdentity(args);
-            if (targetStarted && args.back() == "--routing-status" && ++queries == 2) {
+            // Restore now finishes before identity-user-started. The first
+            // later query is the explicit final live-session consent re-check.
+            if (targetStarted && args.back() == "--routing-status" && ++queries == 1) {
                 NSMutableDictionary* state = [NSJSONSerialization
                     JSONObjectWithData:[@(result.output.c_str())
                                            dataUsingEncoding:NSUTF8StringEncoding]
@@ -914,6 +928,7 @@ void identityRequestRegressions() {
             return result;
         };
         assert([f.run(true)[@"code"] isEqual:@"consent-reprompt-expected"]);
+        assert(queries == 1);
         assert(!fs::exists(f.support / "identity-machine-receipt.plist"));
     }
     // A restored graph is not an application-capture permission receipt. WP5
@@ -2558,10 +2573,10 @@ void identityReviewRegressions() {
                 [f.defaults
                     setPersistentDomain:live
                                 forName:@LOOPZ_ID_TARGET_DEFAULTS_SUITES_EDITOR_STANDARD_DOMAIN];
+                // Validation now precedes the live target session. Fail here
+                // so the rollback still has a real concurrent edit to preserve.
+                throw std::runtime_error("rollback after target preference edit");
             }
-        };
-        f.adapters.validateGraph = [] {
-            throw std::runtime_error("rollback after target preference edit");
         };
         assert([f.run(true)[@"activationRequired"] isEqual:@YES]);
         f.assertLegacy();
@@ -4970,6 +4985,11 @@ struct MacBookReplay : IdentityMaintenanceFixture {
     NSDictionary* legacyJob{nil};
     std::map<fs::path, std::string> baseline;
     std::function<void(const char*)> onCheckpoint;
+    std::vector<bool> validationTargetRunning;
+    int driverLoads{0}, discoveryFailures{0};
+    bool driverMissing{false};
+    std::optional<std::chrono::milliseconds> discoveryTimeout;
+    std::vector<std::chrono::milliseconds> discoveryBudgets;
     explicit MacBookReplay(bool bridge = false) {
         sessionLabel = launchd.gui() + "/" LOOPZ_ID_LEGACY_SESSION_JOB_LABEL;
         targetSessionLabel = launchd.gui() + "/" LOOPZ_ID_TARGET_LAUNCHD_LABELS_USER_SESSION;
@@ -5014,6 +5034,26 @@ struct MacBookReplay : IdentityMaintenanceFixture {
             if (onCheckpoint)
                 onCheckpoint(phase);
         };
+        adapters.validateGraph = [this] {
+            validationTargetRunning.push_back(launchd.listed(targetSessionLabel));
+            // The real broker rejects a second Engine's exclusive helper role.
+            // Fail rather than letting the old no-op fixture hide that overlap.
+            assert(!validationTargetRunning.back() && !launchd.listed(sessionLabel));
+        };
+        adapters.driverDiscovered = [this] {
+            if (discoveryFailures > 0) {
+                --discoveryFailures;
+                return false;
+            }
+            return !driverMissing;
+        };
+        adapters.loadDriver = [this] {
+            ++driverLoads;
+        };
+        adapters.discoveryBudget = [this](std::chrono::milliseconds requested) {
+            discoveryBudgets.push_back(requested);
+            return discoveryTimeout.value_or(requested);
+        };
         // The owner denied the microphone and continued without it (log lines 114-118).
         adapters.request = migrationRequest(@"migrate", @{@"microphone" : @YES});
         NSMutableDictionary* request = [adapters.request mutableCopy];
@@ -5052,7 +5092,7 @@ struct MacBookReplay : IdentityMaintenanceFixture {
     }
     // Every legacy service that was running is running again, from unchanged
     // legacy files, with no target job left behind and the defaults restored.
-    void assertLegacyRestored(bool bridge = false) const {
+    void assertLegacyRestored(bool bridge = false, bool defaultsRestored = true) const {
         for (const auto& [path, digest] : baseline)
             if (audioTreeDigest(path) != digest) {
                 std::fprintf(stderr, "legacy file changed: %s\n", path.c_str());
@@ -5063,7 +5103,8 @@ struct MacBookReplay : IdentityMaintenanceFixture {
         assert(launchd.services.at(sessionLabel).path == job.string());
         assert(!bridge || launchd.listed(bridgeLabel));
         assert(!launchd.listed(targetSessionLabel) && !launchd.listed(targetBrokerLabel));
-        assert([currentDefault isEqual:@"physical-out"]);
+        if (defaultsRestored)
+            assert([currentDefault isEqual:@"physical-out"]);
         assert(!fs::exists(support / "identity-machine-receipt.plist"));
     }
     void assertMigrated() const {
@@ -5101,19 +5142,2200 @@ struct MacBookReplay : IdentityMaintenanceFixture {
         } catch (const AudioMaintenanceInterruption&) {
             throw;
         } catch (const std::exception& error) {
-            return @{@"ok" : @NO, @"thrown" : @(error.what())};
+            NSMutableDictionary* result = [audioMaintenanceFailureResult(error) mutableCopy];
+            result[@"thrown"] = @(error.what());
+            return result;
         }
     }
 };
 bool replayMigrated(NSDictionary* result) {
     return [result[@"ok"] isEqual:@YES] && [result[@"identityMigrated"] isEqual:@YES];
 }
+size_t restartBoundRegressions() {
+    using namespace std::chrono_literals;
+    size_t runs = 0;
+    const auto ordinary = [](MaintenanceFixture& f) -> NSDictionary* {
+        try {
+            return f.run(true);
+        } catch (const std::exception& e) {
+            return audioMaintenanceFailureResult(e);
+        }
+    };
+    assert(audioMachMilliseconds(1000000, 1, 1) == 1);
+    assert(audioMachMilliseconds(3000000, 125, 3) == 125);
+    assert(audioMachMilliseconds(999999, 1, 1) == 0);
+    mach_timebase_info_data_t scale{};
+    assert(!mach_timebase_info(&scale));
+    const auto before = audioMachMilliseconds(mach_continuous_time(), scale.numer, scale.denom);
+    const auto actual = audioProductionDeferralNow();
+    const auto after = audioMachMilliseconds(mach_continuous_time(), scale.numer, scale.denom);
+    assert(before <= actual && actual <= after && after - before < 1000);
+    for (bool mixed : {false, true}) {
+        MaintenanceFixture f;
+        f.registered = true;
+        int64_t seconds = 0;
+        int iteration = 0, signals = 0;
+        bool present = true;
+        f.adapters.audioNow = [&] {
+            return std::chrono::steady_clock::time_point{} + std::chrono::seconds(seconds);
+        };
+        f.adapters.catalogAwaitReady = [&](auto) {
+            if (mixed && iteration == 1)
+                seconds += 500;
+        };
+        f.adapters.activationOperation = [&](const char* step) {
+            if (std::string_view(step) == "verify" && !(mixed && iteration == 1))
+                seconds += 461;
+        };
+        f.adapters.airPlayProcess = [&]() -> std::optional<AirPlayRestartProcess> {
+            return present ? std::optional(AirPlayRestartProcess{
+                                 800, 0, 10, 0, "/usr/libexec/AirPlayXPCHelper", true, true})
+                           : std::nullopt;
+        };
+        f.adapters.airPlaySignal = [&](const auto&, int) {
+            NSDictionary* saved = readPlist(f.support / "audio-restart-deferrals.plist");
+            assert([saved[@"airPlayResetAt"] unsignedLongLongValue] ==
+                   static_cast<uint64_t>(seconds * 1000));
+            assert([saved[@"resets"] integerValue] == signals + 1); // Durable BEFORE the OS edge.
+            ++signals;
+            present = false;
+            return true;
+        };
+        for (iteration = 0; iteration < 3; ++iteration) {
+            if (iteration)
+                seconds += 300;
+            present = true;
+            const auto r = ordinary(f);
+            ++runs;
+            assert([r[@"code"] isEqual:@"audio-not-ready"]);
+            assert([r[@"restartRequired"] isEqual:@YES] == (iteration == 2));
+            if (iteration == 2) {
+                assert([r[@"cause"] containsString:@"time limit three times"]);
+                assert([r[@"legacyServicesRestored"] isEqual:@YES] &&
+                       [r[@"savedGraphPreserved"] isEqual:@YES] &&
+                       [r[@"audioDefaultsPreserved"] isEqual:@YES]);
+            }
+        }
+        assert(signals == 2 && f.activations == 0 &&
+               [readPlist(f.support / "audio-restart-deferrals.plist")[@"refusals"] integerValue] ==
+                   3);
+        assert([ordinary(f)[@"restartRequired"] isEqual:@YES] && signals == 2);
+        ++runs;
+    }
+    for (int kind : {0, 1, 2, 3})
+        for (bool nextBoot : {false, true}) {
+            MaintenanceFixture f;
+            const auto path = f.support / "audio-restart-deferrals.plist",
+                       other = f.root / "other-guidance";
+            writePlist(
+                path, @{
+                    @"bootSession" : @"fixture-boot-A",
+                    @"count" : @2,
+                    @"airPlayResetAt" : @0,
+                    @"deferredAt" : @0
+                });
+            const auto original = get(path);
+            struct stat originalInfo{};
+            assert(!lstat(path.c_str(), &originalInfo));
+            if (kind == 0)
+                fs::create_hard_link(path, other);
+            if (kind == 1) {
+                fs::rename(path, other);
+                fs::create_symlink(other, path);
+            }
+            if (kind == 2)
+                chmod(path.c_str(), 0666);
+            if (kind == 3)
+                f.adapters.installedEntryOwner = [&](const fs::path& p, uid_t owner) {
+                    return p == path ? owner + 1 : owner;
+                };
+            if (nextBoot)
+                f.adapters.bootSession = [] {
+                    return std::string("next-boot");
+                };
+            const auto result = ordinary(f);
+            ++runs;
+            assert(![result[@"restartRequired"] isEqual:@YES] && f.activations == 0);
+            assert(!fs::exists(fs::symlink_status(path)));
+            if (kind < 2) {
+                assert(get(other) == original);
+                struct stat info{};
+                assert(!lstat(other.c_str(), &info) && info.st_nlink == 1);
+                assert(info.st_uid == originalInfo.st_uid && info.st_gid == originalInfo.st_gid &&
+                       (info.st_mode & 0777) == (originalInfo.st_mode & 0777));
+            }
+        }
+    {
+        MaintenanceFixture f;
+        const auto path = f.support / "audio-restart-deferrals.plist";
+        writePlist(
+            path, @{
+                @"bootSession" : @"fixture-boot-A",
+                @"count" : @2,
+                @"airPlayResetAt" : @0,
+                @"deferredAt" : @0
+            });
+        fs::create_hard_link(path, f.root / "shared-guidance");
+        f.adapters.deferralUnlink = [] {
+            throw std::runtime_error("injected unlink failure");
+        };
+        assert([ordinary(f)[@"restartRequired"] isEqual:@YES]);
+        ++runs;
+        f.adapters.bootSession = [] {
+            return std::string("next-boot");
+        };
+        assert(![ordinary(f)[@"restartRequired"] isEqual:@YES]);
+        ++runs;
+        assert(fs::exists(path)); // Logically retired; failed unlink never changes the other name.
+    }
+    {
+        MaintenanceFixture f;
+        f.registered = true;
+        int64_t seconds = 0;
+        bool charged = false;
+        const auto snapshot = f.root / "perform-wait.json", spawns = f.root / "perform-wait.log";
+        put(snapshot, json(f.adapters.catalog()));
+        f.adapters.audioNow = [&] {
+            return std::chrono::steady_clock::time_point{} + std::chrono::seconds(seconds);
+        };
+        f.adapters.catalogArguments = {testExecutable.string(), "--catalog-review-child",
+                                       snapshot.string(), spawns.string(), "ordinary"};
+        f.adapters.catalogExchangeTimeout = [&](auto wait) {
+            if (!charged) {
+                seconds += 500;
+                charged = true;
+            }
+            put(snapshot, json(f.adapters.catalog()));
+            return wait;
+        };
+        const auto r = ordinary(f);
+        ++runs;
+        assert([r[@"cause"] containsString:@"pre-reload Core Audio wait"] &&
+               [readPlist(f.support / "audio-restart-deferrals.plist")[@"count"] integerValue] ==
+                   1);
+    }
+    {
+        MaintenanceFixture f;
+        writePlist(
+            f.support / "audio-restart-deferrals.plist", @{
+                @"bootSession" : @"fixture-boot-A",
+                @"count" : @1,
+                @"airPlayResetAt" : @0,
+                @"deferredAt" : @0
+            });
+        f.adapters.audioNow = [] {
+            return std::chrono::steady_clock::time_point{} + 241s;
+        };
+        assert([ordinary(f)[@"cause"] containsString:@"about 1 minute."]);
+        ++runs;
+    }
+    std::printf("Restart bounds: %zu helper runs passed\n", runs);
+    return runs;
+}
+size_t restartSettlingRegressions() {
+    using namespace std::chrono_literals;
+    size_t runs = restartBoundRegressions();
+    const auto ordinary = [](MaintenanceFixture& f) -> NSDictionary* {
+        try {
+            return f.run(true);
+        } catch (const std::exception& e) {
+            return audioMaintenanceFailureResult(e);
+        }
+    };
+    {
+        MaintenanceFixture f;
+        f.registered = true;
+        int64_t seconds = 0;
+        int reads = 0, signals = 0;
+        bool present = true;
+        f.adapters.audioNow = [&] {
+            return std::chrono::steady_clock::time_point{} + std::chrono::seconds(seconds);
+        };
+        f.adapters.catalogAwaitReady = [&](auto) {
+            ++reads;
+            seconds += 590;
+        };
+        f.adapters.airPlayProcess = [&]() -> std::optional<AirPlayRestartProcess> {
+            return present ? std::optional(AirPlayRestartProcess{
+                                 800, 0, 10, 0, "/usr/libexec/AirPlayXPCHelper", true, true})
+                           : std::nullopt;
+        };
+        f.adapters.airPlaySignal = [&](const auto&, int) {
+            ++signals;
+            present = false;
+            return true;
+        };
+        const auto first = ordinary(f);
+        ++runs;
+        const auto counter = f.support / "audio-restart-deferrals.plist";
+        assert([first[@"cause"] containsString:@"5 minutes"] && signals == 1);
+        const auto reset = [readPlist(counter)[@"airPlayResetAt"] unsignedLongLongValue];
+        seconds += 60;
+        present = true;
+        const auto settling = ordinary(f);
+        ++runs;
+        assert([settling[@"cause"] containsString:@"about 4 minutes"] &&
+               ![settling[@"restartRequired"] isEqual:@YES]);
+        assert(signals == 1 && reads == 1 && [readPlist(counter)[@"count"] integerValue] == 1 &&
+               [readPlist(counter)[@"airPlayResetAt"] unsignedLongLongValue] == reset);
+        seconds += 240;
+        const auto second = ordinary(f);
+        ++runs;
+        assert([second[@"restartRequired"] isEqual:@YES] && signals == 2 && reads == 2 &&
+               [readPlist(counter)[@"count"] integerValue] == 2);
+        seconds += 300; // Terminal guidance also suppresses resets after cooldown expires.
+        const auto terminal = ordinary(f);
+        ++runs;
+        assert([terminal[@"restartRequired"] isEqual:@YES] && signals == 2 && reads == 2);
+        assert(f.activations == 0 && !fs::exists(f.support / "audio-restart-failed.plist"));
+    }
+    {
+        MaintenanceFixture f;
+        f.registered = true;
+        int64_t seconds = 0;
+        f.adapters.audioNow = [&] {
+            return std::chrono::steady_clock::time_point{} + std::chrono::seconds(seconds);
+        };
+        f.adapters.catalogAwaitReady = [&](auto) {
+            seconds += 590;
+        };
+        ordinary(f);
+        ++runs;
+        seconds += 3600;
+        const auto again = ordinary(f);
+        ++runs;
+        assert(![again[@"restartRequired"] isEqual:@YES] &&
+               [readPlist(f.support / "audio-restart-deferrals.plist")[@"count"] integerValue] ==
+                   1);
+    }
+    for (const int elapsed : {460, 461}) {
+        MaintenanceFixture f;
+        f.registered = true;
+        int64_t seconds = 0;
+        f.adapters.audioNow = [&] {
+            return std::chrono::steady_clock::time_point{} + std::chrono::seconds(seconds);
+        };
+        f.adapters.catalogAwaitReady = [&](auto) {
+            seconds += elapsed;
+        };
+        const auto r = ordinary(f);
+        ++runs;
+        assert(f.activations == (elapsed == 460 ? 1 : 0));
+        if (elapsed == 461)
+            assert([r[@"code"] isEqual:@"audio-not-ready"]);
+    }
+    for (bool corrupt : {false, true}) {
+        MaintenanceFixture f;
+        int signals = 0;
+        if (corrupt)
+            put(f.support / "audio-restart-deferrals.plist", "not a plist");
+        else
+            writePlist(
+                f.support / "audio-restart-deferrals.plist", @{
+                    @"bootSession" : @"fixture-boot-A",
+                    @"count" : @3,
+                    @"airPlayResetAt" : @0,
+                    @"deferredAt" : @0
+                });
+        f.adapters.activationOperation = [&](const char*) {
+            ++signals;
+        };
+        const auto r = ordinary(f);
+        ++runs;
+        assert([r[@"code"] isEqual:@"audio-not-ready"] && [r[@"restartRequired"] isEqual:@YES] &&
+               signals == 0 && f.activations == 0);
+        assert([readPlist(f.support / "audio-restart-deferrals.plist")[@"bootSession"]
+            isEqual:@"fixture-boot-A"]);
+        // A known previous boot is retired even if its count cannot be decoded.
+        f.adapters.bootSession = [] {
+            return std::string("next-boot");
+        };
+        f.adapters.bootTime = [] {
+            return int64_t(2000000000);
+        };
+        if (corrupt)
+            put(f.support / "audio-restart-deferrals.plist", "corrupt previous-boot guidance");
+        const auto stamp = corrupt ? 100 : 2100000000;
+        timespec time[2]{{stamp, 0}, {stamp, 0}};
+        assert(
+            !utimensat(AT_FDCWD, (f.support / "audio-restart-deferrals.plist").c_str(), time, 0));
+        assert(![ordinary(f)[@"restartRequired"] isEqual:@YES]);
+        ++runs;
+    }
+    {
+        MaintenanceFixture f;
+        f.registered = true;
+        writePlist(
+            f.support / "audio-restart-deferrals.plist", @{
+                @"bootSession" : @"fixture-boot-A",
+                @"count" : @1,
+                @"airPlayResetAt" : @0,
+                @"deferredAt" : @0
+            });
+        f.adapters.audioNow = [] {
+            return std::chrono::steady_clock::time_point{} + 1000s;
+        };
+        f.adapters.deferralClear = [] {
+            throw std::runtime_error("injected post-signal cleanup failure");
+        };
+        assert([ordinary(f)[@"ok"] isEqual:@YES] && f.activations == 1);
+        ++runs;
+    }
+    {
+        MaintenanceFixture f;
+        f.registered = true;
+        int64_t seconds = 0;
+        f.adapters.audioNow = [&] {
+            return std::chrono::steady_clock::time_point{} + std::chrono::seconds(seconds);
+        };
+        f.adapters.activationOperation = [&](const char* step) {
+            if (std::string_view(step) == "verify")
+                seconds += 461;
+        };
+        const auto r = ordinary(f);
+        ++runs;
+        assert(![r[@"restartRequired"] isEqual:@YES] &&
+               [r[@"cause"] containsString:@"Other maintenance work"]);
+        assert([readPlist(f.support / "audio-restart-deferrals.plist")[@"count"] integerValue] ==
+                   0 &&
+               f.activations == 0);
+    }
+    if (targetIdentityBuild && kMigrateIdentity) {
+        for (bool rollbackChange : {false, true}) {
+            MacBookReplay f;
+            uint64_t generation = 1;
+            int64_t seconds = 0;
+            f.adapters.audioNow = [&] {
+                return std::chrono::steady_clock::time_point{} + std::chrono::seconds(seconds);
+            };
+            f.adapters.coreAudioGeneration = [&] {
+                return generation;
+            };
+            f.adapters.catalogAwaitReady = [&](auto) {
+                seconds += 590;
+            };
+            if (rollbackChange) {
+                f.adapters.checkpoint = [&](const char* phase) {
+                    if (std::string_view(phase) == "identity-rolling-back")
+                        generation = 2;
+                };
+            } else {
+                f.adapters.airPlayProcess = [] {
+                    return std::optional(AirPlayRestartProcess{
+                        800, 0, 10, 0, "/usr/libexec/AirPlayXPCHelper", true, true});
+                };
+                f.adapters.airPlaySignal = [&](const auto&, int) {
+                    generation = 2;
+                    return true;
+                };
+                f.adapters.airPlayBeforeSignal = [] {
+                }; // The change occurs after the Core recheck/gate.
+                f.adapters.checkpoint = [&](const char* phase) {
+                    if (std::string_view(phase) == "identity-rolling-back")
+                        assert(![readPlist(
+                            f.support / "identity-migration/context.plist")[@"activationDeferred"]
+                            isEqual:@YES]);
+                };
+            }
+            const auto r = f.attempt(true);
+            ++runs;
+            assert([r[@"audioReloadRequired"] isEqual:@YES] &&
+                   fs::exists(f.support / "identity-rollback-reload.plist") && f.activations == 0);
+        }
+        {
+            MacBookReplay f;
+            int64_t seconds = 0;
+            f.adapters.audioNow = [&] {
+                return std::chrono::steady_clock::time_point{} + std::chrono::seconds(seconds);
+            };
+            f.adapters.catalogAwaitReady = [&](auto) {
+                seconds += 300;
+            };
+            f.adapters.activationOperation = [&](const char* phase) {
+                if (std::string_view(phase) == "recheck")
+                    seconds += 161;
+            };
+            const auto first = f.attempt(true);
+            ++runs;
+            assert([first[@"code"] isEqual:@"audio-not-ready"] &&
+                   ![first[@"restartRequired"] isEqual:@YES]);
+            seconds += 300;
+            const auto second = f.attempt(true);
+            ++runs;
+            assert([second[@"restartRequired"] isEqual:@YES] && f.activations == 0);
+        }
+    }
+    std::printf("Restart settling: %zu helper runs passed\n", runs);
+    return runs;
+}
+size_t restartAdmissionRegressions() {
+    using namespace std::chrono_literals;
+    size_t runs = restartSettlingRegressions();
+    const auto ordinary = [](MaintenanceFixture& f) -> NSDictionary* {
+        try {
+            return f.run(true);
+        } catch (const std::exception& e) {
+            return audioMaintenanceFailureResult(e);
+        }
+    };
+    for (int ready : {20, 120, 200, 300, 340, 590}) {
+        MaintenanceFixture f;
+        f.registered = true;
+        int64_t seconds = 0;
+        bool present = true;
+        int airSignals = 0;
+        f.adapters.audioNow = [&] {
+            return std::chrono::steady_clock::time_point{} + std::chrono::seconds(seconds);
+        };
+        f.adapters.catalogAwaitReady = [&](auto) {
+            seconds += ready;
+        };
+        f.adapters.airPlayProcess = [&]() -> std::optional<AirPlayRestartProcess> {
+            return present ? std::optional(AirPlayRestartProcess{
+                                 800, 0, 10, 0, "/usr/libexec/AirPlayXPCHelper", true, true})
+                           : std::nullopt;
+        };
+        f.adapters.airPlaySignal = [&](const auto&, int signal) {
+            assert(signal == SIGTERM);
+            ++airSignals;
+            present = false;
+            return true;
+        };
+        const auto r = ordinary(f);
+        ++runs;
+        assert(airSignals == 1 && !fs::exists(f.support / "audio-restart-failed.plist"));
+        const auto counter = f.support / "audio-restart-deferrals.plist";
+        if (ready <= 340) {
+            assert([r[@"ok"] isEqual:@YES] && f.activations == 1 && !fs::exists(counter));
+        } else {
+            assert(f.activations == 0 && [r[@"code"] isEqual:@"audio-not-ready"] &&
+                   ![r[@"restartRequired"] isEqual:@YES]);
+            assert([r[@"cause"] containsString:@"AirPlay reset"] &&
+                   [readPlist(counter)[@"count"] integerValue] == 1);
+            assert([r[@"audioDefaultsPreserved"] isEqual:@YES]);
+            present = true;
+            seconds += 300; // A new refusal is meaningful only after the cure settles.
+            const auto again = ordinary(f);
+            ++runs;
+            assert([again[@"restartRequired"] isEqual:@YES] &&
+                   [again[@"legacyServicesRestored"] isEqual:@YES] &&
+                   [again[@"savedGraphPreserved"] isEqual:@YES] &&
+                   [again[@"audioDefaultsPreserved"] isEqual:@YES]);
+            assert(f.activations == 0 && airSignals == 2 &&
+                   [readPlist(counter)[@"count"] integerValue] == 2);
+            assert(!fs::exists(f.support / "audio-restart-failed.plist"));
+            f.adapters.bootSession = [] {
+                return std::string("boot-B");
+            };
+            present = true;
+            assert(![ordinary(f)[@"restartRequired"] isEqual:@YES]);
+            ++runs;
+            assert([readPlist(counter)[@"count"] integerValue] == 1 && airSignals == 3);
+            ready = 20;
+            seconds += 300;
+            present = true;
+            assert([ordinary(f)[@"ok"] isEqual:@YES] && f.activations == 1 && !fs::exists(counter));
+            ++runs;
+        }
+    }
+    {
+        MaintenanceFixture f;
+        f.registered = true;
+        int64_t seconds = 0;
+        bool advanced = false;
+        int children = 0;
+        const auto snapshot = f.root / "post-ready.json", spawns = f.root / "post-ready.log";
+        put(snapshot, json(f.adapters.catalog()));
+        f.adapters.audioNow = [&] {
+            return std::chrono::steady_clock::time_point{} + std::chrono::seconds(seconds);
+        };
+        f.adapters.catalogNow = f.adapters.audioNow;
+        f.adapters.catalogArguments = {testExecutable.string(), "--catalog-review-child",
+                                       snapshot.string(), spawns.string(), "post-ready"};
+        f.adapters.catalogExchangeTimeout = [&](auto timeout) {
+            if (!f.activations)
+                seconds = 300;
+            else if (!advanced) {
+                seconds += 120;
+                advanced = true;
+            }
+            put(snapshot, json(f.adapters.catalog()));
+            return timeout;
+        };
+        const auto activate = f.adapters.activate;
+        f.adapters.activate = [&] {
+            activate();
+            put(snapshot.string() + ".reload", "yes");
+        };
+        f.adapters.validationCommand = [&](const auto&, auto budget) -> SessionCommandResult {
+            ++children;
+            assert(budget == 225s);
+            throw AudioNotReady("end post-reset startup budget probe");
+        };
+        ordinary(f);
+        ++runs;
+        assert(f.activations == 1 && children == 1);
+    }
+    // Exercise the actual mtime/boottime path, including future-dated old records.
+    for (bool oldBoot : {false, true}) {
+        MaintenanceFixture f;
+        const auto path = f.support / "audio-restart-failed.plist";
+        writePlist(
+            path, @{
+                @"pid" : @1,
+                @"seconds" : @1,
+                @"microseconds" : @0,
+                @"cause" : @"old restart failure"
+            });
+        timespec time[2]{{oldBoot ? 50 : 500, 0}, {oldBoot ? 50 : 500, 0}};
+        assert(!utimensat(AT_FDCWD, path.c_str(), time, 0));
+        std::string boot = "boot-A";
+        f.adapters.bootSession = [&] {
+            return boot;
+        };
+        f.adapters.bootTime = [] {
+            return int64_t(100);
+        };
+        const auto result = ordinary(f);
+        ++runs;
+        if (oldBoot)
+            assert(![result[@"restartRequired"] isEqual:@YES]);
+        else {
+            assert([result[@"restartRequired"] isEqual:@YES] &&
+                   [readPlist(path)[@"bootSession"] isEqual:@"boot-A"]);
+            boot = "boot-B";
+            assert(![ordinary(f)[@"restartRequired"] isEqual:@YES]);
+            ++runs;
+        }
+        assert(!fs::exists(path));
+    }
+    if (targetIdentityBuild && kMigrateIdentity) {
+        const auto debt = [](MacBookReplay& f) {
+            NSData* bytes = [NSJSONSerialization dataWithJSONObject:f.adapters.catalog()
+                                                            options:0
+                                                              error:nil];
+            writePlist(
+                f.support / "identity-rollback-reload.plist", @{
+                    @"uid" : @(getuid()),
+                    @"catalog" : bytes,
+                    @"created" : NSDate.date,
+                    @"driver" : @(audioTreeDigest(f.installedDriver).c_str()),
+                    @"broker" : @(audioTreeDigest(f.support / "loopz-routing-broker").c_str()),
+                    @"bridgeBroker" : @NO
+                });
+            writePlist(f.support / "activation-required.plist", @{@"version" : @1});
+            f.adapters.activate = [&f] {
+                ++f.activations;
+                f.activeDriver = "old-driver";
+            };
+        };
+        {
+            MacBookReplay f;
+            debt(f);
+            int64_t seconds = 0;
+            f.adapters.audioNow = [&] {
+                return std::chrono::steady_clock::time_point{} + std::chrono::seconds(seconds);
+            };
+            f.adapters.checkpoint = [](const char* phase) {
+                if (std::string_view(phase) == "identity-legacy-reload-attempted")
+                    throw AudioMaintenanceInterruption();
+            };
+            try {
+                f.attempt(true);
+                assert(false);
+            } catch (const AudioMaintenanceInterruption&) {
+            }
+            ++runs;
+            f.adapters.identityNow = [] {
+                return [NSDate.date dateByAddingTimeInterval:4];
+            };
+            f.adapters.checkpoint = [&](const char* phase) {
+                if (std::string_view(phase) == "identity-legacy-reload-attempted")
+                    seconds += 461;
+            };
+            const auto r = f.attempt(true);
+            ++runs;
+            const auto path = f.support / "identity-rollback-reload.plist";
+            assert([r[@"code"] isEqual:@"audio-not-ready"] &&
+                   ![r[@"restartRequired"] isEqual:@YES] && f.activations == 0);
+            assert([readPlist(path)[@"reloadAttempts"] integerValue] == 1);
+            f.adapters.checkpoint = nullptr;
+            seconds += 300;
+            assert([f.attempt(true)[@"legacyReloadCompleted"] isEqual:@YES] && f.activations == 1);
+            ++runs;
+        }
+        {
+            MacBookReplay f;
+            uint64_t generation = 1;
+            int64_t seconds = 0;
+            f.adapters.audioNow = [&] {
+                return std::chrono::steady_clock::time_point{} + std::chrono::seconds(seconds);
+            };
+            f.adapters.coreAudioGeneration = [&] {
+                return generation;
+            };
+            f.adapters.checkpoint = [&](const char* phase) {
+                if (std::string_view(phase) == "identity-promoted") {
+                    generation = 2;
+                    seconds = 590;
+                }
+            };
+            const auto r = f.attempt(true);
+            ++runs;
+            assert(f.activations == 0 && [r[@"audioReloadRequired"] isEqual:@YES] &&
+                   [r[@"activationRequired"] isEqual:@YES]);
+            assert(fs::exists(f.support / "identity-rollback-reload.plist") &&
+                   fs::exists(f.support / "activation-required.plist"));
+        }
+        {
+            MacBookReplay f;
+            int64_t seconds = 0;
+            int airSignals = 0;
+            bool present = true;
+            f.adapters.audioNow = [&] {
+                return std::chrono::steady_clock::time_point{} + std::chrono::seconds(seconds);
+            };
+            f.adapters.catalogAwaitReady = [&](auto) {
+                seconds += 590;
+            };
+            f.adapters.airPlayProcess = [&]() -> std::optional<AirPlayRestartProcess> {
+                return present ? std::optional(AirPlayRestartProcess{
+                                     800, 0, 10, 0, "/usr/libexec/AirPlayXPCHelper", true, true})
+                               : std::nullopt;
+            };
+            f.adapters.airPlaySignal = [&](const auto&, int) {
+                ++airSignals;
+                present = false;
+                return true;
+            };
+            const auto first = f.attempt(true);
+            ++runs;
+            assert([first[@"code"] isEqual:@"audio-not-ready"] &&
+                   [first[@"audioDefaultsPreserved"] isEqual:@YES] && f.activations == 0 &&
+                   airSignals == 1);
+            present = true;
+            seconds += 300;
+            const auto second = f.attempt(true);
+            ++runs;
+            assert([second[@"restartRequired"] isEqual:@YES] &&
+                   [second[@"legacyServicesRestored"] isEqual:@YES] &&
+                   [second[@"audioDefaultsPreserved"] isEqual:@YES] && airSignals == 2);
+        }
+    }
+    std::printf("Restart admission: %zu helper runs passed\n", runs);
+    return runs;
+}
+size_t restartFinalReviewRegressions() {
+    using namespace std::chrono_literals;
+    size_t runs = restartAdmissionRegressions();
+    const auto ordinary = [](MaintenanceFixture& f, bool activate) -> NSDictionary* {
+        try {
+            return f.run(activate);
+        } catch (const std::exception& e) {
+            return audioMaintenanceFailureResult(e);
+        }
+    };
+    for (const auto [ready, expected] :
+         std::vector<std::pair<int, int>>{{20, 95}, {120, 225}, {300, 495}, {590, 660}}) {
+        assert(audioChildBudget(std::chrono::seconds(ready), 840s, 25s) ==
+               std::chrono::seconds(expected));
+        assert(audioChildBudget(std::chrono::seconds(ready), 40s, 25s) == 40s);
+    }
+    assert(audioMinimumAfterSignal(20s) == 380s);
+    for (bool activate : {false, true}) {
+        MaintenanceFixture f;
+        f.registered = true;
+        int64_t seconds = 0;
+        f.adapters.audioNow = [&] {
+            return std::chrono::steady_clock::time_point{} + std::chrono::seconds(seconds);
+        };
+        const auto snapshot = f.root / "pre-slow.json", spawns = f.root / "pre-slow.log";
+        put(snapshot, json(f.adapters.catalog()));
+        f.adapters.catalogArguments = {testExecutable.string(), "--catalog-review-child",
+                                       snapshot.string(), spawns.string(), "ready-590000"};
+        f.adapters.catalogExchangeTimeout = [&](auto timeout) {
+            seconds = 590;
+            put(snapshot, json(f.adapters.catalog()));
+            return timeout;
+        };
+        const auto r = ordinary(f, activate);
+        if (activate) {
+
+            assert([r[@"code"] isEqual:@"audio-not-ready"] &&
+                   ![r[@"restartRequired"] isEqual:@YES]);
+            assert(f.activations == 0 && !fs::exists(f.support / "audio-restart-failed.plist"));
+            assert([r[@"legacyServicesRestored"] isEqual:@YES] &&
+                   [r[@"savedGraphPreserved"] isEqual:@YES]);
+        }
+        f.adapters.catalogArguments.clear();
+        f.adapters.catalogExchangeTimeout = nullptr;
+        seconds = 1000;
+        assert(![ordinary(f, false)[@"restartRequired"] isEqual:@YES]);
+        runs += 2;
+    }
+    {
+        MaintenanceFixture f;
+        f.registered = true;
+        int64_t seconds = 0;
+        bool present = true;
+        f.adapters.audioNow = [&] {
+            return std::chrono::steady_clock::time_point{} + std::chrono::seconds(seconds);
+        };
+        f.adapters.activationOperation = [&](const char* step) {
+            if (std::string_view(step) == "verify")
+                seconds = 459;
+        };
+        f.adapters.airPlayProcess = [&]() -> std::optional<AirPlayRestartProcess> {
+            return present ? std::optional(AirPlayRestartProcess{
+                                 800, 0, 10, 0, "/usr/libexec/AirPlayXPCHelper", true, true})
+                           : std::nullopt;
+        };
+        f.adapters.airPlaySignal = [&](const auto&, int) {
+            seconds += 2;
+            present = false;
+            return true;
+        };
+        const auto r = ordinary(f, true);
+        assert([r[@"code"] isEqual:@"audio-not-ready"] && f.activations == 0 &&
+               !fs::exists(f.support / "audio-restart-failed.plist"));
+        ++runs;
+    }
+    {
+        MaintenanceFixture f;
+        f.registered = true;
+        f.registered = false;
+        const auto snapshot = f.root / "ready-observed.json",
+                   spawns = f.root / "ready-observed.log";
+        put(snapshot, json(f.adapters.catalog()));
+        f.adapters.catalogArguments = {testExecutable.string(), "--catalog-review-child",
+                                       snapshot.string(), spawns.string(), "ready-120000"};
+        f.adapters.audioNow = [] {
+            return std::chrono::steady_clock::time_point{};
+        };
+        f.adapters.validationCommand = [](const auto&, auto budget) -> SessionCommandResult {
+            assert(budget == 95s);
+            throw AudioNotReady("terminate observed-ready budget test");
+        };
+        ordinary(f, false);
+        ++runs;
+    }
+    {
+        MaintenanceFixture f;
+        f.registered = true;
+        int64_t seconds = 0;
+        f.adapters.audioNow = [&] {
+            return std::chrono::steady_clock::time_point{} + std::chrono::seconds(seconds);
+        };
+        f.adapters.validationCommand = [](const auto&, auto) -> SessionCommandResult {
+            throw AudioNotReady("force rollback before restore");
+        };
+        f.adapters.restoreBootstrapped = [&] {
+            seconds = 841;
+            throw AudioNotReady("restore observation reached ceiling");
+        };
+        const auto r = ordinary(f, true);
+        assert([r[@"legacyServicesRestored"] isEqual:@YES] &&
+               [r[@"savedGraphPreserved"] isEqual:@YES]);
+        assert([r[@"restartRequired"] isEqual:@YES] && f.activations == 1 && f.loaded && f.broker);
+        ++runs;
+    }
+    for (bool unavailable : {false, true}) {
+        MaintenanceFixture f;
+        f.registered = true;
+        std::string boot = "A";
+        bool missing = false;
+        f.adapters.bootSession = [&] {
+            return boot;
+        };
+        f.adapters.coreAudioGeneration = [&]() -> uint64_t {
+            if (missing)
+                throw AudioNotReady("unavailable");
+            return 1 + f.activations;
+        };
+        f.adapters.validationCommand = [](const auto&, auto) -> SessionCommandResult {
+            throw AudioNotReady("validation failure");
+        };
+        f.adapters.rollbackObservation = [&] {
+            missing = unavailable;
+            throw AudioNotReady("rollback observation");
+        };
+        assert([ordinary(f, true)[@"restartRequired"] isEqual:@YES]);
+        const auto marker = f.support / "audio-restart-failed.plist";
+        assert([readPlist(marker)[@"bootSession"] isEqual:@"A"]);
+        missing = false;
+        boot = "B";
+        f.adapters.validationCommand = nullptr;
+        f.adapters.rollbackObservation = nullptr;
+        assert(![ordinary(f, false)[@"restartRequired"] isEqual:@YES]);
+        assert(!fs::exists(marker) && f.activations == 1);
+        runs += 2;
+    }
+    {
+        MaintenanceFixture f;
+        f.registered = true;
+        f.adapters.processIdentity = [](pid_t) -> std::optional<AirPlayRestartProcess> {
+            return {};
+        };
+        const auto r = ordinary(f, true);
+        assert(f.activations == 0 && !fs::exists(f.support / "audio-restart-failed.plist"));
+        assert(![r[@"ok"] isEqual:@YES]);
+        ++runs;
+    }
+    {
+        MaintenanceFixture f;
+        f.registered = true;
+        int airSignals = 0;
+        f.adapters.airPlayProcess = [] {
+            return std::optional(
+                AirPlayRestartProcess{800, 0, 10, 0, "/usr/libexec/AirPlayXPCHelper", true, true});
+        };
+        f.adapters.processIdentity = [&](pid_t pid) -> std::optional<AirPlayRestartProcess> {
+            if (pid == 800)
+                return {};
+            return AirPlayRestartProcess{
+                pid,  geteuid(), static_cast<uint64_t>(1 + f.activations), 0, "fixture-core-audio",
+                true, true};
+        };
+        f.adapters.airPlaySignal = [&](const auto&, int) {
+            ++airSignals;
+            return true;
+        };
+        assert([ordinary(f, true)[@"ok"] isEqual:@YES] && f.activations == 1);
+        assert(airSignals == 0);
+        ++runs;
+    }
+    {
+        MaintenanceFixture f;
+        f.registered = true;
+        bool missing = false;
+        uint64_t generation = 1;
+        f.adapters.coreAudioGeneration = [&]() -> uint64_t {
+            if (missing)
+                throw AudioNotReady("absent while saving marker");
+            return generation + f.activations;
+        };
+        f.adapters.validationCommand = [](const auto&, auto) -> SessionCommandResult {
+            throw AudioNotReady("force rollback");
+        };
+        f.adapters.rollbackObservation = [&] {
+            missing = true;
+            throw std::runtime_error("retain recovery context");
+        };
+        ordinary(f, true);
+        assert(fs::exists(f.support / "maintenance-session.plist") &&
+               fs::exists(f.support / "audio-restart-failed.plist"));
+        assert([readPlist(f.support / "audio-restart-failed.plist")[@"processUnavailable"]
+            isEqual:@YES]);
+        missing = false;
+        generation = 3;
+        f.adapters.validationCommand = nullptr;
+        f.adapters.rollbackObservation = nullptr;
+        ordinary(f, true);
+        assert(f.activations == 1);
+        runs += 2;
+    }
+    if (targetIdentityBuild && kMigrateIdentity) {
+        const auto debt = [](MacBookReplay& f) {
+            NSData* bytes = [NSJSONSerialization dataWithJSONObject:f.adapters.catalog()
+                                                            options:0
+                                                              error:nil];
+            writePlist(
+                f.support / "identity-rollback-reload.plist", @{
+                    @"uid" : @(getuid()),
+                    @"catalog" : bytes,
+                    @"created" : NSDate.date,
+                    @"driver" : @(audioTreeDigest(f.installedDriver).c_str()),
+                    @"broker" : @(audioTreeDigest(f.support / "loopz-routing-broker").c_str()),
+                    @"bridgeBroker" : @NO
+                });
+            writePlist(f.support / "activation-required.plist", @{@"version" : @1});
+            f.adapters.activate = [&f] {
+                ++f.activations;
+                f.activeDriver = "old-driver";
+            };
+        };
+        {
+            MacBookReplay f;
+            debt(f);
+            NSDate* now = NSDate.date;
+            f.adapters.identityNow = [&] {
+                return now;
+            };
+            f.adapters.checkpoint = [](const char* phase) {
+                if (std::string_view(phase) == "identity-legacy-reload-attempted")
+                    throw AudioMaintenanceInterruption();
+            };
+            for (int i = 0; i < 2; ++i) {
+                try {
+                    f.attempt(true);
+                    assert(false);
+                } catch (const AudioMaintenanceInterruption&) {
+                }
+                now = [now dateByAddingTimeInterval:4];
+            }
+            f.adapters.checkpoint = nullptr;
+            const auto r = f.attempt(true);
+            assert([r[@"restartRequired"] isEqual:@YES] &&
+                   [r[@"legacyServicesRestored"] isEqual:@YES] &&
+                   [r[@"savedGraphPreserved"] isEqual:@YES]);
+            assert([readPlist(f.support / "identity-rollback-reload.plist")[@"reloadAttempts"]
+                       integerValue] == 2 &&
+                   f.activations == 0);
+            runs += 3;
+        }
+        for (bool alive : {false, true}) {
+            MacBookReplay f;
+            debt(f);
+            f.adapters.checkpoint = [](const char* p) {
+                if (std::string_view(p) == "identity-legacy-reload-attempted")
+                    throw AudioMaintenanceInterruption();
+            };
+            try {
+                f.attempt(true);
+                assert(false);
+            } catch (const AudioMaintenanceInterruption&) {
+            }
+            f.adapters.checkpoint = nullptr;
+            NSDate* now = [NSDate.date dateByAddingTimeInterval:4];
+            f.adapters.identityNow = [=] {
+                return now;
+            };
+            f.adapters.coreAudioAlive = [=] {
+                return alive;
+            };
+            if (alive)
+                f.adapters.processIdentity = [](pid_t) -> std::optional<AirPlayRestartProcess> {
+                    return {};
+                };
+            f.attempt(true);
+            assert(f.activations == 0 &&
+                   [readPlist(f.support / "identity-rollback-reload.plist")[@"reloadAttempted"]
+                       isEqual:@YES]);
+            runs += 2;
+        }
+        {
+            MacBookReplay f;
+            debt(f);
+            uint64_t generation = 1;
+            f.adapters.coreAudioGeneration = [&] {
+                return generation;
+            };
+            f.adapters.checkpoint = [](const char* p) {
+                if (std::string_view(p) == "identity-legacy-reload-attempted")
+                    throw AudioMaintenanceInterruption();
+            };
+            try {
+                f.attempt(true);
+                assert(false);
+            } catch (const AudioMaintenanceInterruption&) {
+            }
+            f.adapters.checkpoint = nullptr;
+            NSDate* now = [NSDate.date dateByAddingTimeInterval:4];
+            f.adapters.identityNow = [=] {
+                return now;
+            };
+            f.adapters.activationOperation = [&](const char* step) {
+                if (std::string_view(step) == "recheck")
+                    generation = 2;
+            };
+            f.attempt(true);
+            assert(f.activations == 0 &&
+                   [readPlist(f.support / "identity-rollback-reload.plist")[@"reloadAttempted"]
+                       isEqual:@YES]);
+            f.adapters.activationOperation = nullptr;
+            assert([f.attempt(true)[@"legacyReloadCompleted"] isEqual:@YES] && f.activations == 0);
+            runs += 3;
+        }
+        for (bool unavailable : {false, true}) {
+            MacBookReplay f;
+            debt(f);
+            std::string boot = "A";
+            f.adapters.bootSession = [&] {
+                return boot;
+            };
+            const auto marker = f.support / "identity-rollback-reload.plist";
+            NSMutableDictionary* record = [readPlist(marker) mutableCopy];
+            record[@"bootSession"] = @"A";
+            record[@"audioReloaded"] = @YES;
+            record[@"audioRestartFailed"] = @YES;
+            record[@"restartCause"] = @"Core Audio restart failed";
+            if (unavailable)
+                record[@"restartProcessUnavailable"] = @YES;
+            else
+                record[@"restartProcess"] = @{@"pid" : @1, @"seconds" : @1, @"microseconds" : @0};
+            writePlist(marker, record);
+            assert([f.attempt(true)[@"restartRequired"] isEqual:@YES]);
+            boot = "B";
+            const auto r = f.attempt(false);
+            assert([r[@"legacyReloadCompleted"] isEqual:@YES] &&
+                   ![r[@"restartRequired"] isEqual:@YES] && f.activations == 0);
+            runs += 2;
+        }
+        {
+            MacBookReplay f;
+            debt(f);
+            int64_t seconds = 0;
+            f.adapters.audioNow = [&] {
+                return std::chrono::steady_clock::time_point{} + std::chrono::seconds(seconds);
+            };
+            const auto snapshot = f.root / "pre-slow.json", spawns = f.root / "pre-slow.log";
+            put(snapshot, json(f.adapters.catalog()));
+            f.adapters.catalogArguments = {testExecutable.string(), "--catalog-review-child",
+                                           snapshot.string(), spawns.string(), "ready-590000"};
+            f.adapters.catalogExchangeTimeout = [&](auto timeout) {
+                seconds = 590;
+                put(snapshot, json(f.adapters.catalog()));
+                return timeout;
+            };
+            const auto r = f.attempt(true);
+            assert([r[@"code"] isEqual:@"audio-not-ready"] &&
+                   ![r[@"restartRequired"] isEqual:@YES] && f.activations == 0);
+            assert(![readPlist(f.support / "identity-rollback-reload.plist")[@"audioRestartFailed"]
+                isEqual:@YES]);
+            ++runs;
+        }
+    }
+    std::printf("Restart final review: %zu helper runs passed\n", runs);
+    return runs;
+}
+size_t restartReviewRegressions() {
+    size_t runs = restartFinalReviewRegressions();
+    const auto ordinary = [](MaintenanceFixture& f, bool activate) -> NSDictionary* {
+        try {
+            return f.run(activate);
+        } catch (const std::exception& error) {
+            return audioMaintenanceFailureResult(error);
+        }
+    };
+    for (bool exhaustedCatalog : {false, true}) {
+        MaintenanceFixture f;
+        f.adapters.validationCommand = [&](const auto&, auto) -> SessionCommandResult {
+            f.currentDefault = @"validation-changed-default";
+            if (exhaustedCatalog)
+                throw AudioNotReady("Core Audio did not finish restarting within 10 minutes. "
+                                    "Catalog budget exhausted.");
+            throw SessionCommandError(SessionCommandFailure::TimedOut,
+                                      "validation initialization deadline", true);
+        };
+        const auto result = ordinary(f, false);
+        assert([result[@"code"] isEqual:@"audio-not-ready"]);
+        assert(!fs::exists(f.support / "audio-restart-failed.plist"));
+        assert(![result[@"restartRequired"] isEqual:@YES]);
+        assert([result[@"legacyServicesRestored"] isEqual:@YES]);
+        assert([result[@"audioDefaultsPreserved"] isEqual:@YES]);
+        assert([f.currentDefault isEqual:@"physical-out"] && f.loaded && f.broker);
+        f.adapters.validationCommand = nullptr;
+        assert([ordinary(f, false)[@"ok"] isEqual:@YES] && f.activations == 0);
+        runs += 2;
+    }
+    for (int failure : {0, 1, 2, 3}) {
+        MaintenanceFixture f;
+        f.registered = true;
+        bool missing = false;
+        f.adapters.validateGraph = [] {
+            throw std::runtime_error("start rollback");
+        };
+        if (failure == 0)
+            f.adapters.rollbackObservation = [] {
+                throw AudioNotReady("restore at minute ten");
+            };
+        else if (failure == 1)
+            f.adapters.restoreDefaults = [&](auto before) {
+                if (get(f.installedDriver / "binary") == "old-driver")
+                    throw AudioNotReady("defaults observation deadline");
+                f.currentDefault = before[@"defaultOutput"];
+            };
+        else if (failure == 2)
+            f.adapters.validationCommand = [](const auto&, auto) -> SessionCommandResult {
+                throw AudioNotReady("validation initialization deadline");
+            };
+        else {
+            f.adapters.coreAudioGeneration = [&]() -> uint64_t {
+                if (missing)
+                    throw AudioNotReady("Core Audio absent during rollback observation");
+                return 1 + f.activations;
+            };
+            f.adapters.rollbackObservation = [&] {
+                missing = true;
+                throw AudioNotReady("restore at minute ten with Core Audio absent");
+            };
+        }
+        const auto result = ordinary(f, true);
+        assert([result[@"code"] isEqual:@"audio-not-ready"]);
+        assert([result[@"legacyServicesRestored"] isEqual:@YES]);
+        assert([result[@"savedGraphPreserved"] isEqual:@YES]);
+        assert([result[@"restartRequired"] isEqual:@YES]);
+        assert([result[@"audioDefaultsPreserved"] isEqual:@NO]);
+        assert(![result[@"rollbackCompleted"] isEqual:@YES]);
+        assert(fs::exists(f.support / "audio-restart-failed.plist"));
+        assert(f.loaded && f.broker && f.activations == 1);
+        const auto stops = f.stops;
+        const auto again = ordinary(f, true);
+        assert([again[@"restartRequired"] isEqual:@YES]);
+        assert(f.activations == 1 && f.stops == stops);
+        runs += 2;
+        if (missing) {
+            missing = false;
+            assert([ordinary(f, true)[@"restartRequired"] isEqual:@YES]);
+            assert(f.activations == 1 && f.stops == stops);
+            ++runs;
+        }
+    }
+    {
+        MaintenanceFixture f;
+        int64_t seconds = 0;
+        f.adapters.audioNow = [&] {
+            return std::chrono::steady_clock::time_point{} + std::chrono::seconds(seconds);
+        };
+        const auto snapshot = f.root / "exhausted-catalog.json",
+                   spawns = f.root / "exhausted-spawns.log";
+        put(snapshot, json(f.adapters.catalog()));
+        f.adapters.catalogArguments = {testExecutable.string(), "--catalog-review-child",
+                                       snapshot.string(), spawns.string(), "ordinary"};
+        f.adapters.catalogExchangeTimeout = [&](auto timeout) {
+            put(snapshot, json(f.adapters.catalog()));
+            return timeout;
+        };
+        int graphs = 0;
+        f.adapters.validateGraph = [&] {
+            if (++graphs == 2)
+                seconds = 841;
+        };
+        const auto result = ordinary(f, false);
+        assert([result[@"code"] isEqual:@"audio-not-ready"]);
+        assert(!fs::exists(f.support / "audio-restart-failed.plist"));
+        assert(![result[@"restartRequired"] isEqual:@YES] && f.activations == 0);
+        assert(f.loaded && f.broker && [f.currentDefault isEqual:@"physical-out"]);
+        f.adapters.validateGraph = [] {};
+        assert([ordinary(f, false)[@"ok"] isEqual:@YES]);
+        runs += 2;
+    }
+    {
+        MaintenanceFixture f;
+        f.registered = true;
+        f.adapters.validationCommand = [](const auto&, auto) -> SessionCommandResult {
+            throw AudioNotReady("validation initialization deadline");
+        };
+        f.adapters.checkpoint = [&](const char* phase) {
+            if (std::string_view(phase) == "rolled-back")
+                f.bootstrapFails = true;
+        };
+        const auto failed = ordinary(f, true);
+        assert(![failed[@"legacyServicesRestored"] isEqual:@YES] && !f.loaded);
+        assert(fs::exists(f.support / "maintenance-session.plist"));
+        assert(fs::exists(f.support / "audio-restart-failed.plist"));
+        f.bootstrapFails = false;
+        f.adapters.checkpoint = nullptr;
+        ordinary(f, true);
+        assert(f.loaded && f.broker && f.activations == 1);
+        runs += 2;
+    }
+    if (targetIdentityBuild && kMigrateIdentity) {
+        MacBookReplay f;
+        std::atomic<int64_t> seconds{0};
+        std::atomic<bool> late{false};
+        f.adapters.audioNow = [&] {
+            return std::chrono::steady_clock::time_point{} + std::chrono::seconds(seconds.load());
+        };
+        const auto catalog = f.adapters.catalog;
+        f.adapters.catalog = [&]() -> NSDictionary* {
+            if (f.activations && !late.exchange(true))
+                seconds += 590;
+            NSMutableDictionary* result = [catalog() mutableCopy];
+            for (const auto& entry : fs::recursive_directory_iterator(f.root)) {
+                if (entry.path().filename() != "validation.json")
+                    continue;
+                const auto model = decodeRouteDocumentJSON(get(entry.path()));
+                NSMutableArray* devices = [NSMutableArray array];
+                for (const auto& device : model.devices)
+                    [devices addObject:@{
+                        @"uid" : @((LOOPZ_ID_CORE_AUDIO_DEVICE_UID_PREFIX + device.id).c_str()),
+                        @"alive" : @YES,
+                        @"inputChannels" : @2,
+                        @"outputChannels" : @0,
+                        @"sampleRate" : @48000
+                    }];
+                result[@"routingDevices"] = devices;
+            }
+            return result;
+        };
+        int children = 0;
+        f.adapters.validationCommand = [&](const auto& args, auto budget) -> SessionCommandResult {
+            assert(budget == std::chrono::seconds(95)); // 60 init + 25 useful + 10 overhead.
+            assert(budget >= std::chrono::seconds(30));
+            const auto model = decodeRouteDocumentJSON(get(args[2]));
+            seconds += 30;
+            ++children;
+            return {0, std::string("{\"phase\":\"core-audio-ready\",\"elapsedMs\":30000}\n{"
+                                   "\"phase\":\"configured\",\"devices\":") +
+                           (model.devices.empty() ? "[]" : "[{}]") + "}\n"};
+        };
+        const auto snapshot = f.root / "late-ready-catalog.json";
+        const auto spawns = f.root / "late-ready-spawns.log";
+        put(snapshot, json(catalog()));
+        f.adapters.catalogArguments = {testExecutable.string(), "--catalog-review-child",
+                                       snapshot.string(), spawns.string(), "ordinary"};
+        f.adapters.catalogExchangeTimeout = [&](auto timeout) {
+            put(snapshot, json(f.adapters.catalog()));
+            return timeout;
+        };
+        const auto result = f.attempt(true);
+        assert(replayMigrated(result) && children == 2 && f.activations == 1);
+        assert(seconds == 650);
+        f.assertMigrated();
+        ++runs;
+    }
+    const auto fixtures = fs::path(__FILE__).parent_path() / "fixtures";
+    if (targetIdentityBuild && kMigrateIdentity) {
+        MacBookReplay f;
+        bool missing = false;
+        f.adapters.coreAudioGeneration = [&]() -> uint64_t {
+            if (missing)
+                throw AudioNotReady("Core Audio absent after identity rollback");
+            return 1 + f.activations;
+        };
+        f.adapters.validateGraph = [] {
+            throw AudioNotReady("validation exhausted readiness");
+        };
+        f.adapters.checkpoint = [&](const char* phase) {
+            if (std::string_view(phase) == "identity-rolling-back")
+                missing = true;
+        };
+        const auto result = f.attempt(true);
+        assert([result[@"code"] isEqual:@"audio-not-ready"] &&
+               [result[@"restartRequired"] isEqual:@YES]);
+        assert([result[@"legacyServicesRestored"] isEqual:@YES] && f.activations == 1);
+        assert([f.attempt(true)[@"restartRequired"] isEqual:@YES]);
+        missing = false;
+        assert([f.attempt(true)[@"restartRequired"] isEqual:@YES] && f.activations == 1);
+        f.assertLegacyRestored(false, false);
+        runs += 3;
+    }
+    if (targetIdentityBuild && kMigrateIdentity) {
+        MacBookReplay f;
+        const auto snapshot = f.root / "replacement-catalog.json",
+                   spawns = f.root / "replacement-spawns.log";
+        put(snapshot, json(f.adapters.catalog()));
+        f.adapters.catalogArguments = {testExecutable.string(), "--catalog-review-child",
+                                       snapshot.string(), spawns.string(), "eof-on-reload"};
+        f.adapters.catalogExchangeTimeout = [&](auto timeout) {
+            put(snapshot, json(f.adapters.catalog()));
+            return timeout;
+        };
+        const auto activate = f.adapters.activate;
+        f.adapters.activate = [&] {
+            activate();
+            put(snapshot.string() + ".reload", "yes");
+        };
+        assert(replayMigrated(f.attempt(true)) && f.activations == 1);
+        f.assertMigrated();
+        size_t count = 0;
+        std::string row;
+        std::ifstream log(spawns);
+        while (std::getline(log, row))
+            ++count;
+        assert(count == 2);
+        ++runs;
+    }
+    const auto launchd = get(fixtures / "airplay-launchctl-macos27.txt");
+    const auto signing = get(fixtures / "airplay-codesign-macos27.txt");
+    assert(signing.find("designated => " + std::string(airPlaySigningRequirement)) !=
+           std::string::npos);
+    assert(signing.find("Platform identifier=27") != std::string::npos);
+    assert(airPlayLaunchdMatches(launchd, 779));
+    assert(!airPlayLaunchdMatches(launchd, 780));
+    SecRequirementRef requirement = nullptr;
+    assert(SecRequirementCreateWithString((__bridge CFStringRef)
+                                              @(airPlaySigningRequirement.data()),
+                                          kSecCSDefaultFlags, &requirement) == errSecSuccess);
+    CFStringRef canonical = nullptr;
+    assert(SecRequirementCopyString(requirement, kSecCSDefaultFlags, &canonical) == errSecSuccess);
+    assert([(__bridge NSString*)canonical containsString:@"com.apple.AirPlayXPCHelper"]);
+    assert([(__bridge NSString*)canonical containsString:@"anchor apple"]);
+    CFRelease(canonical);
+    CFRelease(requirement);
+    for (int scenario = 0; scenario < 7; ++scenario) {
+        MaintenanceFixture f;
+        f.registered = true;
+        AirPlayObservation observed{{779, 0, 10, 0, "/usr/libexec/AirPlayXPCHelper"},
+                                    {},
+                                    true,
+                                    kSecCodeStatusPlatform,
+                                    launchd};
+        observed.rechecked = observed.process;
+        if (scenario == 1)
+            observed.process.path = observed.rechecked.path = "/tmp/AirPlayXPCHelper";
+        if (scenario == 2)
+            observed.signatureValid = false;
+        if (scenario == 3)
+            observed.dynamicFlags = 0;
+        if (scenario == 4)
+            observed.process.pid = observed.rechecked.pid = 780;
+        if (scenario == 5)
+            ++observed.rechecked.seconds;
+        bool present = true;
+        std::vector<int> signals;
+        f.adapters.airPlayObservation = [&]() -> std::optional<AirPlayObservation> {
+            return present ? std::optional(observed) : std::nullopt;
+        };
+        if (scenario == 6)
+            f.adapters.airPlayBeforeSignal = [&] {
+                ++observed.process.seconds;
+                observed.rechecked = observed.process;
+            };
+        f.adapters.airPlaySignal = [&](const auto&, int signal) {
+            signals.push_back(signal);
+            if (signal == SIGKILL)
+                present = false;
+            return true;
+        };
+        assert([ordinary(f, true)[@"ok"] isEqual:@YES] && f.activations == 1);
+        if (!scenario)
+            assert((signals == std::vector<int>{SIGTERM, SIGKILL}));
+        else
+            assert(signals.empty());
+        ++runs;
+    }
+    for (const std::string mode :
+         {"pending", "exhaust", "eof", "repeated-eof", "wrong-ack", "slow-ready"}) {
+        MaintenanceFixture f;
+        const auto snapshot = f.root / "catalog.json", spawns = f.root / "spawns.log";
+        put(snapshot, json(f.adapters.catalog()));
+        f.adapters.catalogArguments = {testExecutable.string(), "--catalog-review-child",
+                                       snapshot.string(), spawns.string(), mode};
+        using namespace std::chrono_literals;
+        f.adapters.catalogReviewOperations = mode == "exhaust" ? std::vector{50ms, 1000ms}
+                                             : mode == "eof" || mode == "repeated-eof"
+                                                 ? std::vector{10000ms, 10000ms}
+                                                 : std::vector{600000ms};
+        f.adapters.catalogReviewReload = mode == "eof" || mode == "repeated-eof";
+        std::vector<std::chrono::milliseconds> waits;
+        const auto begun = std::chrono::steady_clock::now();
+        if (mode == "slow-ready") {
+            f.adapters.catalogProgressInterval = 20ms;
+            f.adapters.audioNow = [begun] {
+                return begun + (std::chrono::steady_clock::now() - begun) * 100;
+            };
+        }
+        f.adapters.catalogExchangeTimeout = [&](auto requested) {
+            waits.push_back(requested);
+            if (mode == "pending" || mode == "exhaust")
+                return waits.size() == 1 ? 20ms : std::min(1000ms, requested);
+            if (mode == "slow-ready")
+                assert([audioRestartProgress()[@"maintenancePhase"] isEqual:@"audio-restarting"]);
+            else if (mode != "eof" && mode != "repeated-eof")
+                assert(!audioRestartProgress()[@"maintenancePhase"]);
+            return requested;
+        };
+        const auto result = ordinary(f, false);
+        NSArray* results = result[@"results"];
+        assert([result[@"ok"] isEqual:@YES] &&
+               results.count == f.adapters.catalogReviewOperations.size());
+        size_t count = 0;
+        std::ifstream log(spawns);
+        std::string line;
+        while (std::getline(log, line))
+            ++count;
+        if (mode == "pending") {
+            assert(count == 1 && waits.size() == 2 && waits[1] == 15s);
+            assert(!results[0][@"error"]);
+        }
+        if (mode == "exhaust") {
+            assert(count == 2 && results[0][@"error"] && !results[1][@"error"]);
+            assert(![results[1][@"error"] containsString:@"in flight"]);
+        }
+        if (mode == "eof")
+            assert(count == 2 && !results[1][@"error"]);
+        if (mode == "repeated-eof")
+            assert(count == 2 && results[1][@"error"]);
+        if (mode == "wrong-ack")
+            assert([results[0][@"error"] containsString:@"invalid acknowledgement"]);
+        assert(!audioRestartProgress()[@"maintenancePhase"]);
+        ++runs;
+    }
+    std::printf("Restart review: %zu helper runs passed\n", runs);
+    return runs;
+}
+size_t identityCatalogReloadReplayRegressions() {
+    if (!targetIdentityBuild || !kMigrateIdentity)
+        return 0;
+    const auto debt = [](MacBookReplay& f) {
+        NSDictionary* before = f.adapters.catalog();
+        NSData* bytes = [NSJSONSerialization dataWithJSONObject:before options:0 error:nil];
+        writePlist(
+            f.support / "identity-rollback-reload.plist", @{
+                @"uid" : @(getuid()),
+                @"catalog" : bytes,
+                @"created" : NSDate.date,
+                @"driver" : @(audioTreeDigest(f.installedDriver).c_str()),
+                @"broker" : @(audioTreeDigest(f.support / "loopz-routing-broker").c_str()),
+                @"bridgeBroker" : @NO
+            });
+        writePlist(f.support / "activation-required.plist", @{@"version" : @1});
+        // Stable physical defaults can survive a real restart unchanged.
+        f.adapters.activate = [&f] {
+            ++f.activations;
+            f.activeDriver = "old-driver";
+        };
+    };
+    size_t runs = restartReviewRegressions();
+    {
+        MacBookReplay f;
+        debt(f);
+        bool present = true, reset = false;
+        const auto marker = f.support / "identity-rollback-reload.plist";
+        f.adapters.airPlayProcess = [&]() -> std::optional<AirPlayRestartProcess> {
+            return present ? std::optional(AirPlayRestartProcess{
+                                 800, 0, 10, 0, "/usr/libexec/AirPlayXPCHelper", true, true})
+                           : std::nullopt;
+        };
+        f.adapters.airPlaySignal = [&](const auto&, int) {
+            assert(![readPlist(marker)[@"reloadAttempted"] isEqual:@YES]);
+            present = false;
+            reset = true;
+            return true;
+        };
+        f.adapters.activationOperation = [&](const char* operation) {
+            if (std::string_view(operation) == "signal")
+                assert(reset && [readPlist(marker)[@"reloadAttempted"] isEqual:@YES]);
+        };
+        assert([f.attempt(true)[@"legacyReloadCompleted"] isEqual:@YES] && f.activations == 1);
+        ++runs;
+    }
+    for (const std::string failure : {"verify", "recheck", "signal"}) {
+        MacBookReplay f;
+        debt(f);
+        std::vector<std::string> operations;
+        f.adapters.activationOperation = [&](const char* step) {
+            operations.emplace_back(step);
+            if (step == failure)
+                throw std::runtime_error("injected pre-signal failure");
+        };
+        f.attempt(true);
+        assert(f.activations == 0);
+        assert(![readPlist(f.support / "identity-rollback-reload.plist")[@"reloadAttempted"]
+            isEqual:@YES]);
+        operations.clear();
+        f.adapters.activationOperation = [&](const char* step) {
+            operations.emplace_back(step);
+        };
+        assert([f.attempt(true)[@"legacyReloadCompleted"] isEqual:@YES] && f.activations == 1);
+        assert((operations == std::vector<std::string>{"verify", "recheck", "signal"}));
+        runs += 2;
+    }
+    {
+        MacBookReplay f;
+        int children = 0;
+        const auto instant = std::chrono::steady_clock::time_point{};
+        f.adapters.audioNow = [instant] {
+            return instant;
+        };
+        f.adapters.validationCommand = [&](const auto& args, auto budget) {
+            assert(!f.launchd.listed(f.targetSessionLabel) && !f.launchd.listed(f.sessionLabel));
+            assert(args.size() == 11 && args[3] == "--installation-validation" &&
+                   args[4] == "true" && args[9] == "--validation-parent-watch" &&
+                   args[10] == "true");
+            assert(args[5] == "--seconds" && std::stoi(args[6]) >= 1 && std::stoi(args[6]) <= 25 &&
+                   args[7] == "--validation-stop-file");
+            assert(budget == audioChildBudget(std::chrono::milliseconds(0),
+                                              std::chrono::seconds(840),
+                                              std::chrono::seconds(std::stoi(args[6]))));
+            ++children;
+            return sessionCommand(
+                {testExecutable.string(), "--validation-child-fixture", "waitingForDriver"},
+                std::chrono::seconds(3));
+        };
+        f.adapters.discoveryBudget = [](auto) {
+            return std::chrono::milliseconds(-1);
+        };
+        const auto result = f.attempt(true);
+        assert(children == 1 && f.activations == 1);
+        assert([result[@"cause"] containsString:@"macOS has not discovered the new audio driver"]);
+        assert([result[@"lastStep"] isEqual:@"identity-activated"]);
+        assert(!fs::exists(f.support / "identity-migration/context.plist"));
+        f.assertLegacyRestored();
+        ++runs;
+    }
+    {
+        MacBookReplay f;
+        int initialized = 0;
+        f.adapters.audioNow = [] {
+            return std::chrono::steady_clock::time_point{};
+        };
+        f.adapters.catalogAwaitReady = [&](auto budget) {
+            assert(budget == std::chrono::minutes(10));
+            ++initialized;
+        };
+        assert(replayMigrated(f.attempt(true)) && initialized == 1);
+        f.assertMigrated();
+        ++runs;
+    }
+    {
+        MacBookReplay f;
+        int children = 0;
+        f.adapters.validationCommand = [&](const auto&, auto) {
+            ++children;
+            return sessionCommand(
+                {testExecutable.string(), "--validation-child-fixture", "waitingForDriver"},
+                std::chrono::milliseconds(20));
+        };
+        const auto failed = f.attempt(true);
+        assert([failed[@"code"] isEqual:@"audio-not-ready"]);
+        assert([failed[@"cause"] containsString:@"Core Audio validation did not finish"]);
+        assert([failed[@"legacyServicesRestored"] isEqual:@YES]);
+        assert(f.stops == 1 && children == 1 && f.activations == 1);
+        assert(!fs::exists(f.support / "identity-migration/context.plist"));
+        f.assertLegacyRestored(false, false);
+        assert([f.attempt(true)[@"code"] isEqual:@"audio-not-ready"]);
+        assert(f.stops == 1 && children == 1 && f.activations == 1);
+        runs += 2;
+    }
+    {
+        MaintenanceFixture f;
+        f.registered = true;
+        int children = 0;
+        f.adapters.validationCommand = [&](const auto&, auto) {
+            ++children;
+            return sessionCommand(
+                {testExecutable.string(), "--validation-child-fixture", "waitingForDriver"},
+                std::chrono::milliseconds(20));
+        };
+        const auto attempt = [&]() -> NSDictionary* {
+            try {
+                return f.run(true);
+            } catch (const std::exception& error) {
+                return audioMaintenanceFailureResult(error);
+            }
+        };
+        const auto failed = attempt();
+        assert([failed[@"code"] isEqual:@"audio-not-ready"]);
+        assert([failed[@"legacyServicesRestored"] isEqual:@YES]);
+        assert(f.loaded && f.broker && children == 1 && f.activations == 1);
+        const auto stops = f.stops;
+        assert([attempt()[@"code"] isEqual:@"audio-not-ready"]);
+        assert(f.stops == stops && children == 1 && f.activations == 1);
+        runs += 2;
+    }
+    {
+        MacBookReplay f;
+        f.adapters.catalogAwaitReady = [](auto) {
+            throw std::runtime_error("fixture client never became ready");
+        };
+        const auto result = f.attempt(false);
+        assert([result[@"code"] isEqual:@"audio-not-ready"] && f.activations == 0);
+        assert([result[@"cause"]
+            containsString:@"Core Audio did not finish restarting within 10 minutes"]);
+        assert([result[@"cause"] containsString:@"fixture client never became ready"]);
+        f.assertLegacyRestored();
+        ++runs;
+    }
+    for (int scenario = 0; scenario < 4; ++scenario) {
+        MacBookReplay f;
+        AirPlayRestartProcess process{800, 0, 10, 0, "/usr/libexec/AirPlayXPCHelper", true, true};
+        if (scenario == 2)
+            process.path = "/tmp/AirPlayXPCHelper";
+        if (scenario == 3)
+            process.applePlatform = false;
+        int restarted = 0, registrations = 4096;
+        bool reset = false;
+        f.adapters.airPlayProcess = [&] {
+            return std::optional(process);
+        };
+        f.adapters.airPlaySignal = [&](const auto& target, int signal) {
+            assert(airPlayRestartAllowed(target)); // No other process may be signalled.
+            assert(signal == SIGTERM && f.activations == 0);
+            if (scenario == 1)
+                return false;
+            ++process.pid;
+            ++process.seconds;
+            ++restarted;
+            reset = true;
+            return true;
+        };
+        const auto activate = f.adapters.activate;
+        f.adapters.activate = [&] {
+            if (scenario == 0)
+                assert(restarted == 1 && reset);
+            registrations = reset ? 1 : registrations * 2;
+            activate();
+        };
+        const auto start = loopz::AppLog::shared().lastSeq();
+        assert(replayMigrated(f.attempt(true)) && f.activations == 1);
+        assert(restarted == (scenario == 0 ? 1 : 0));
+        assert(registrations == (scenario == 0 ? 1 : 8192));
+        bool warning = false, summary = false;
+        for (const auto& entry : loopz::AppLog::shared().entriesAfter(start, 4000)) {
+            warning |= entry.message.starts_with("AirPlayXPCHelper restart warning:");
+            summary |= entry.message.starts_with("AirPlayXPCHelper restart ");
+        }
+        assert(summary && (scenario == 0 || warning));
+        f.assertMigrated();
+        ++runs;
+    }
+    for (bool afterSignal : {false, true}) {
+        MacBookReplay f;
+        debt(f);
+        const auto initialCatalog = f.adapters.catalog;
+        NSData* saved = [NSJSONSerialization dataWithJSONObject:initialCatalog()
+                                                        options:0
+                                                          error:nil];
+        writePlist(
+            f.support / "identity-default-restoration.plist", @{
+                @"version" : @2,
+                @"catalog" : saved,
+                @"fallback" : @{
+                    @"defaultInput" : @"physical-in",
+                    @"defaultOutput" : @"physical-out",
+                    @"defaultSystemOutput" : @"physical-out"
+                },
+                @"created" : NSDate.date,
+                @"attempts" : @0
+            });
+        int pendingReads = 0;
+        f.adapters.catalog = [&]() -> NSDictionary* {
+            const auto marker = f.support / "identity-rollback-reload.plist";
+            if (fs::exists(marker) && [readPlist(marker)[@"reloadAttempted"] isEqual:@YES] &&
+                ![readPlist(marker)[@"audioReloaded"] isEqual:@YES])
+                ++pendingReads;
+            return initialCatalog();
+        };
+        f.adapters.checkpoint = [afterSignal](const char* phase) {
+            if (std::string_view(phase) == (afterSignal ? "identity-legacy-reload-signalled"
+                                                        : "identity-legacy-reload-attempted"))
+                throw AudioMaintenanceInterruption();
+        };
+        try {
+            f.attempt(true);
+            assert(false);
+        } catch (const AudioMaintenanceInterruption&) {
+        }
+        const auto marker = f.support / "identity-rollback-reload.plist";
+        assert([readPlist(marker)[@"reloadAttempted"] isEqual:@YES]);
+        assert([readPlist(marker)[@"audioReloaded"] isEqual:@YES] == afterSignal);
+        f.adapters.checkpoint = nullptr;
+        if (!afterSignal) {
+            assert([f.attempt(true)[@"code"] isEqual:@"audio-not-ready"] && f.activations == 0);
+            const auto now = NSDate.date;
+            f.adapters.identityNow = [now] {
+                return [now dateByAddingTimeInterval:4];
+            };
+            ++runs;
+        }
+        assert([f.attempt(true)[@"legacyReloadCompleted"] isEqual:@YES]);
+        assert(f.activations == 1);
+        // The verified unsignalled retry retains its durable intent while
+        // reading the pre-reload catalog; no read follows a signalled intent.
+        assert(pendingReads == (afterSignal ? 0 : 1));
+        f.assertLegacyRestored();
+        runs += 2;
+    }
+    {
+        MacBookReplay f;
+        debt(f);
+        bool absent = true;
+        f.adapters.coreAudioGeneration = [&]() -> uint64_t {
+            if (f.activations && absent) {
+                absent = false;
+                throw std::runtime_error("fixture Core Audio temporarily absent after signal");
+            }
+            return 1 + f.activations;
+        };
+        const auto failed = f.attempt(true);
+        assert([failed[@"cause"] containsString:@"temporarily absent"] ||
+               [failed[@"detail"] containsString:@"temporarily absent"]);
+        assert([readPlist(f.support / "identity-rollback-reload.plist")[@"audioReloaded"]
+            isEqual:@YES]);
+        assert([f.attempt(true)[@"legacyReloadCompleted"] isEqual:@YES] && f.activations == 1);
+        f.assertLegacyRestored();
+        runs += 2;
+    }
+    {
+        MacBookReplay f;
+        debt(f);
+        int restarts = 0;
+        AirPlayRestartProcess process{900, 0, 10, 0, "/usr/libexec/AirPlayXPCHelper", true, true};
+        f.adapters.airPlayProcess = [&] {
+            return std::optional(process);
+        };
+        f.adapters.airPlaySignal = [&](const auto&, int signal) {
+            assert(signal == SIGTERM && f.activations == 0);
+            ++process.pid;
+            ++restarts;
+            return true;
+        };
+        assert([f.attempt(true)[@"legacyReloadCompleted"] isEqual:@YES]);
+        assert(restarts == 1 && f.activations == 1);
+        ++runs;
+    }
+    {
+        MaintenanceFixture f;
+        f.registered = true;
+        int restarts = 0;
+        AirPlayRestartProcess process{900, 0, 10, 0, "/usr/libexec/AirPlayXPCHelper", true, true};
+        f.adapters.airPlayProcess = [&] {
+            return std::optional(process);
+        };
+        f.adapters.airPlaySignal = [&](const auto&, int signal) {
+            assert(signal == SIGTERM && f.activations == 0);
+            ++process.pid;
+            ++restarts;
+            return true;
+        };
+        assert([f.run(true)[@"ok"] isEqual:@YES]);
+        assert(restarts == 1 && f.activations == 1);
+        ++runs;
+    }
+    {
+        MacBookReplay f;
+        const auto activate = f.adapters.activate;
+        debt(f);
+        f.adapters.activate = activate; // Real macOS fallback, not the stable-default override.
+        const auto catalog = f.adapters.catalog;
+        NSData* before = [NSJSONSerialization dataWithJSONObject:catalog() options:0 error:nil];
+        writePlist(
+            f.support / "identity-default-restoration.plist", @{
+                @"version" : @2,
+                @"catalog" : before,
+                @"fallback" : @{
+                    @"defaultInput" : @"physical-in",
+                    @"defaultOutput" : @"physical-out",
+                    @"defaultSystemOutput" : @"physical-out"
+                },
+                @"created" : NSDate.date,
+                @"attempts" : @0
+            });
+        f.adapters.catalogActivationBudget = [] {
+            return std::chrono::milliseconds(0);
+        };
+        f.adapters.catalog = [&]() -> NSDictionary* {
+            if (f.activations)
+                throw std::runtime_error("fixture unavailable after stock activation");
+            return catalog();
+        };
+        assert([f.attempt(true)[@"code"] isEqual:@"audio-not-ready"]);
+        f.adapters.catalog = catalog;
+        const auto result = f.attempt(false);
+        assert([result[@"legacyReloadCompleted"] isEqual:@YES]);
+        assert([result[@"audioDefaultsRestorationCancelled"] isEqual:@YES]);
+        assert([result[@"audioDefaultsPreserved"] isEqual:@NO]);
+        assert([f.currentDefault isEqual:@"macos-fallback-output"] && f.activations == 1);
+        f.assertLegacyRestored(false, false);
+        runs += 2;
+    }
+    {
+        MacBookReplay f;
+        debt(f);
+        const auto catalog = f.adapters.catalog;
+        int failures = 3, observed = 0;
+        auto clock = std::chrono::steady_clock::time_point{};
+        f.adapters.catalogNow = [&] {
+            return clock;
+        };
+        f.adapters.catalogSleep = [&](auto duration) {
+            clock += duration;
+        };
+        f.adapters.catalog = [&]() -> NSDictionary* {
+            if (f.activations) {
+                ++observed;
+                if (failures-- > 0)
+                    throw std::runtime_error("The catalog checker response timed out.");
+            }
+            return catalog();
+        };
+        f.adapters.catalogActivationBudget = [] {
+            return std::chrono::milliseconds(100000);
+        };
+        const auto start = loopz::AppLog::shared().lastSeq();
+        assert([f.attempt(true)[@"legacyReloadCompleted"] isEqual:@YES]);
+        assert(observed >= 4 && f.activations == 1);
+        int retriesLogged = 0;
+        bool prestepLogged = false;
+        for (const auto& entry : loopz::AppLog::shared().entriesAfter(start, 4000)) {
+            retriesLogged += entry.message.starts_with("catalog after reload retry +");
+            prestepLogged =
+                prestepLogged ||
+                entry.message.starts_with("identity prestep: legacy-reload-responsive-catalog +");
+        }
+        assert(retriesLogged == 3 && prestepLogged);
+        assert(!fs::exists(f.support / "identity-rollback-reload.plist"));
+        assert(!fs::exists(f.support / "activation-required.plist"));
+        f.assertLegacyRestored();
+        ++runs;
+    }
+    {
+        MacBookReplay f;
+        debt(f);
+        const auto pid = f.launchd.services.at(f.sessionLabel).pid;
+        const auto catalog = f.adapters.catalog;
+        bool unavailable = true;
+        f.adapters.catalog = [&]() -> NSDictionary* {
+            if (f.activations && unavailable)
+                throw std::runtime_error("The catalog checker response timed out.");
+            return catalog();
+        };
+        f.adapters.catalogActivationBudget = [] {
+            return std::chrono::milliseconds(0);
+        };
+        const auto failed = f.attempt(true);
+        if (![failed[@"code"] isEqual:@"audio-not-ready"])
+            std::fprintf(stderr, "restart fixture result: %s\n", json(failed).c_str());
+        assert([failed[@"code"] isEqual:@"audio-not-ready"]);
+        assert([failed[@"cause"]
+            containsString:@"Core Audio did not finish restarting within 1 minute"]);
+        assert([failed[@"cause"] containsString:@"The catalog checker response timed out."]);
+        const auto marker = f.support / "identity-rollback-reload.plist";
+        assert([readPlist(marker)[@"audioReloaded"] isEqual:@YES]);
+        assert([readPlist(marker)[@"postReloadCatalogPending"] isEqual:@YES]);
+        assert(!fs::exists(f.support / "activation-required.plist"));
+        assert(f.activations == 1 && f.launchd.services.at(f.sessionLabel).pid == pid);
+        f.assertLegacyRestored();
+        unavailable = false;
+        assert([f.attempt(true)[@"legacyReloadCompleted"] isEqual:@YES]);
+        assert(f.activations == 1 && !fs::exists(marker));
+        assert(!fs::exists(f.support / "identity-default-restoration.plist"));
+        assert(f.launchd.services.at(f.sessionLabel).pid == pid);
+        f.assertLegacyRestored();
+        runs += 2;
+    }
+    {
+        MacBookReplay f;
+        debt(f);
+        const auto catalog = f.adapters.catalog;
+        bool crash = true;
+        f.adapters.catalog = [&]() -> NSDictionary* {
+            if (f.activations && crash)
+                throw AudioMaintenanceInterruption();
+            return catalog();
+        };
+        try {
+            f.attempt(true);
+            assert(false);
+        } catch (const AudioMaintenanceInterruption&) {
+        }
+        assert([readPlist(f.support / "identity-rollback-reload.plist")[@"audioReloaded"]
+            isEqual:@YES]);
+        crash = false;
+        f.currentDefault = @"later-user-choice";
+        assert([f.attempt(false)[@"legacyReloadCompleted"] isEqual:@YES]);
+        assert(f.activations == 1 && [f.currentDefault isEqual:@"later-user-choice"]);
+        assert(!fs::exists(f.support / "identity-rollback-reload.plist"));
+        assert(f.launchd.listed(f.sessionLabel) && !f.launchd.listed(f.targetSessionLabel));
+        runs += 2;
+    }
+    {
+        MacBookReplay f;
+        const auto catalog = f.adapters.catalog;
+        int failures = 2;
+        f.adapters.catalog = [&]() -> NSDictionary* {
+            if (f.activations && failures > 0) {
+                --failures;
+                throw std::runtime_error("The catalog checker response timed out.");
+            }
+            return catalog();
+        };
+        assert(replayMigrated(f.attempt(true)) && failures == 0 && f.activations == 1);
+        f.assertMigrated();
+        ++runs;
+    }
+    {
+        MaintenanceFixture f;
+        f.registered = true;
+        const auto catalog = f.adapters.catalog;
+        int failures = 2;
+        f.adapters.catalog = [&]() -> NSDictionary* {
+            if (f.activations && failures > 0) {
+                --failures;
+                throw std::runtime_error("The catalog checker response timed out.");
+            }
+            return catalog();
+        };
+        assert([f.run(true)[@"ok"] isEqual:@YES] && failures == 0 && f.activations == 1);
+        ++runs;
+    }
+    // A five-minute intermittent HAL storm must outlive the old 120-second
+    // helper and 150-second client windows, without touching real Core Audio.
+    for (bool persistent : {false, true}) {
+        MacBookReplay f;
+        debt(f);
+        const auto catalog = f.adapters.catalog;
+        auto clock = std::chrono::steady_clock::time_point{};
+        std::chrono::milliseconds probeBudget{0};
+        std::vector<std::chrono::milliseconds> sleeps;
+        int probes = 0, failures = 10;
+        f.adapters.catalogNow = [&] {
+            return clock;
+        };
+        f.adapters.catalogSleep = [&](auto duration) {
+            assert(duration >= std::chrono::seconds(2) && duration <= std::chrono::seconds(10));
+            sleeps.push_back(duration);
+            clock += duration;
+        };
+        f.adapters.catalogReadTimeout = [&](auto duration, bool settle) {
+            assert(duration > std::chrono::milliseconds(0) && duration <= std::chrono::seconds(30));
+            probeBudget = duration;
+            if (!settle)
+                assert(audioRestartProgress().count);
+        };
+        f.adapters.catalog = [&]() -> NSDictionary* {
+            if (f.activations && audioRestartProgress().count && failures >= 0) {
+                ++probes;
+                std::atomic<bool> busy{true};
+                auto progress = audioMaintenanceRequestAdmission("status", busy);
+                assert(busy.load() && [progress[@"ok"] isEqual:@YES]);
+                assert([progress[@"maintenancePhase"] isEqual:@"audio-restarting"]);
+                assert(
+                    [progress[@"audioRestartElapsedMs"] longLongValue] >=
+                    std::chrono::duration_cast<std::chrono::milliseconds>(clock.time_since_epoch())
+                        .count());
+                assert([progress[@"audioRestartDeadlineMs"] longLongValue] -
+                           [progress[@"audioRestartStartedMs"] longLongValue] ==
+                       [progress[@"audioRestartBudgetMs"] longLongValue]);
+                if (persistent || failures-- > 0) {
+                    clock += probeBudget;
+                    throw std::runtime_error("fixture HAL is still restarting");
+                }
+            }
+            return catalog();
+        };
+        const auto logStart = loopz::AppLog::shared().lastSeq();
+        const auto result = f.attempt(true);
+        assert(audioRestartProgress().count == 0);
+        int logged = 0;
+        for (const auto& entry : loopz::AppLog::shared().entriesAfter(logStart, 4000))
+            logged += entry.message.starts_with("catalog after reload retry +");
+        if (persistent) {
+            assert([result[@"code"] isEqual:@"audio-not-ready"]);
+            assert([result[@"cause"]
+                containsString:@"Core Audio did not finish restarting within 10 minutes"]);
+            assert(clock.time_since_epoch() == std::chrono::minutes(10));
+            assert(logged == probes);
+            f.adapters.catalog = catalog;
+            assert([f.attempt(true)[@"legacyReloadCompleted"] isEqual:@YES]);
+            ++runs;
+        } else {
+            assert([result[@"legacyReloadCompleted"] isEqual:@YES]);
+            assert(logged == 10 && probes >= 11);
+            assert(clock.time_since_epoch() > std::chrono::minutes(5));
+        }
+        assert(f.activations == 1 && !sleeps.empty());
+        f.assertLegacyRestored();
+        ++runs;
+    }
+    // A fresh target activation deadline rolls files/jobs back before replying.
+    // The same failed Core Audio process must never be killed by the next request.
+    for (bool interrupted : {false, true}) {
+        MacBookReplay f;
+        const auto catalog = f.adapters.catalog;
+        auto clock = std::chrono::steady_clock::time_point{};
+        f.adapters.catalogNow = [&] {
+            return clock;
+        };
+        f.adapters.catalogSleep = [&](auto duration) {
+            clock += duration;
+        };
+        f.adapters.catalogActivationBudget = [] {
+            return std::chrono::milliseconds(6000);
+        };
+        f.adapters.catalog = [&]() -> NSDictionary* {
+            if (f.activations)
+                throw std::runtime_error("fixture persistent HAL failure");
+            return catalog();
+        };
+        if (interrupted) {
+            f.adapters.checkpoint = [](const char* phase) {
+                if (std::string_view(phase) == "identity-legacy-restored")
+                    throw AudioMaintenanceInterruption();
+            };
+            try {
+                f.attempt(true);
+                assert(false);
+            } catch (const AudioMaintenanceInterruption&) {
+            }
+            f.adapters.checkpoint = nullptr;
+            ++runs;
+        }
+        const auto failed = f.attempt(true);
+        if (![failed[@"code"] isEqual:@"audio-not-ready"])
+            std::fprintf(stderr, "fresh restart result (%d): %s\n", interrupted,
+                         json(failed).c_str());
+        assert([failed[@"code"] isEqual:@"audio-not-ready"]);
+        assert([failed[@"legacyServicesRestored"] isEqual:@YES]);
+        assert([failed[@"restartRequired"] isEqual:@YES]);
+        assert(f.stops == 1 && !fs::exists(f.support / "identity-migration/context.plist"));
+        f.assertLegacyRestored(false, false);
+        NSString* fallback = f.currentDefault;
+        const auto marker = f.support / "identity-rollback-reload.plist";
+        assert([readPlist(marker)[@"audioRestartFailed"] isEqual:@YES]);
+        assert([readPlist(marker)[@"bootSession"] isEqual:@"fixture-boot-A"]);
+        assert(!fs::exists(f.support / "activation-required.plist"));
+        f.adapters.catalog = catalog;
+        assert([f.attempt(true)[@"code"] isEqual:@"audio-not-ready"]);
+        assert(f.activations == 1 && [f.currentDefault isEqual:fallback]);
+        f.assertLegacyRestored(false, false);
+        // An independently observed OS restart loads restored legacy bytes.
+        f.adapters.coreAudioGeneration = [] {
+            return 100;
+        };
+        assert([f.attempt(false)[@"restartRequired"] isEqual:@YES]);
+        f.adapters.bootSession = [] {
+            return std::string("next-boot");
+        };
+        f.activeDriver = "old-driver";
+        assert([f.attempt(false)[@"legacyReloadCompleted"] isEqual:@YES]);
+        assert(f.activations == 1 && !fs::exists(marker));
+        f.assertLegacyRestored(false, false);
+        runs += 3;
+    }
+    {
+        MaintenanceFixture f;
+        f.registered = true;
+        const auto catalog = f.adapters.catalog;
+        f.adapters.catalogActivationBudget = [] {
+            return std::chrono::milliseconds(0);
+        };
+        f.adapters.catalog = [&]() -> NSDictionary* {
+            if (f.activations)
+                throw std::runtime_error("ordinary activation HAL failure");
+            return catalog();
+        };
+        const auto failed = [&] {
+            try {
+                return f.run(true);
+            } catch (const std::exception& error) {
+                return audioMaintenanceFailureResult(error);
+            }
+        }();
+        assert([failed[@"code"] isEqual:@"audio-not-ready"]);
+        assert(f.loaded && f.broker && get(f.installedDriver / "binary") == "old-driver");
+        f.adapters.catalog = catalog;
+        const auto retry = [&] {
+            try {
+                return f.run(true);
+            } catch (const std::exception& error) {
+                return audioMaintenanceFailureResult(error);
+            }
+        }();
+        assert([retry[@"code"] isEqual:@"audio-not-ready"]);
+        assert(f.activations == 1 && f.loaded && f.broker);
+        runs += 2;
+    }
+    std::printf("Identity catalog reload: %zu helper runs passed\n", runs);
+    return runs;
+}
+size_t identityValidationReplayRegressions() {
+    if (!targetIdentityBuild || !kMigrateIdentity)
+        return 0;
+    size_t runs = 0;
+    // Both validation children finish before exactly one target bootstrap.
+    {
+        MacBookReplay f;
+        assert(replayMigrated(f.attempt(true)));
+        f.assertMigrated();
+        assert(f.validationTargetRunning == std::vector<bool>({false, false}));
+        assert(f.driverLoads == 1 && f.bootstraps == 1 && f.activations == 1);
+        assert(f.discoveryBudgets ==
+               std::vector<std::chrono::milliseconds>({std::chrono::seconds(30)}));
+        ++runs;
+    }
+    // First-child waitingForDriver is retried, without another Core Audio kill
+    // after the already-completed activation (same gate as ordinary repair).
+    {
+        MacBookReplay f;
+        f.registered = true;
+        f.discoveryFailures = 1;
+        assert(replayMigrated(f.attempt(true)));
+        f.assertMigrated();
+        assert(f.discoveryFailures == 0 && f.driverLoads == 2);
+        assert(f.validationTargetRunning == std::vector<bool>({false, false, false}));
+        assert(f.bootstraps == 1 && f.activations == 1);
+        ++runs;
+    }
+    // The injected deadline is already expired, not a real 30-second wait.
+    // Exhaustion restores every legacy job/file and still requires an explicit
+    // legacy reload before another migration, as on the original matrix.
+    {
+        MacBookReplay f;
+        f.driverMissing = true;
+        f.discoveryTimeout = std::chrono::milliseconds(0);
+        const auto result = f.attempt(true);
+        assert([result[@"rollbackCompleted"] isEqual:@YES]);
+        assert([result[@"cause"] isEqual:@"macOS has not discovered the new audio driver."]);
+        assert([result[@"lastStep"] isEqual:@"identity-activated"]);
+        assert(f.driverLoads == 1 && f.validationTargetRunning == std::vector<bool>({false}));
+        assert(f.activations == 1);
+        const auto description = describeMaintenanceResult(result);
+        assert(description.find("lastStep=identity-activated") != std::string::npos);
+        assert(description.find("cause=macOS has not discovered") != std::string::npos);
+        f.assertLegacyRestored();
+        f.driverMissing = false;
+        f.discoveryTimeout.reset();
+        assert([f.attempt(true)[@"legacyReloadCompleted"] isEqual:@YES]);
+        f.assertLegacyRestored();
+        assert(replayMigrated(f.attempt(true)));
+        f.assertMigrated();
+        runs += 3;
+    }
+    // The activated catch-all must carry bounded, redacted plain-text evidence,
+    // including for exceptions that previously disappeared in the empty catch.
+    {
+        MacBookReplay f;
+        f.adapters.validateGraph = [] {
+            throw std::runtime_error("validation failed\n\t/private/account/secret: " +
+                                     std::string(8000, 'x'));
+        };
+        const auto result = f.attempt(true);
+        NSString* cause = result[@"cause"];
+        assert([result[@"rollbackCompleted"] isEqual:@YES] && cause.length <= 4096);
+        assert([cause containsString:@"[path]"] && ![cause containsString:@"/private/account"]);
+        assert([cause rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location ==
+               NSNotFound);
+        assert([result[@"lastStep"] isEqual:@"identity-activated"]);
+        NSData* encoded = serializeReply(result, {});
+        assert(encoded.length < kReplyLimitBytes);
+        f.assertLegacyRestored();
+        ++runs;
+    }
+    {
+        MacBookReplay f;
+        f.adapters.validateGraph = [] {
+            throw 7;
+        };
+        const auto result = f.attempt(true);
+        assert([result[@"rollbackCompleted"] isEqual:@YES]);
+        assert([result[@"cause"] isEqual:@"unknown error"] &&
+               [result[@"lastStep"] isEqual:@"identity-activated"]);
+        f.assertLegacyRestored();
+        ++runs;
+    }
+    // Session restore diagnostics survive the generic activation-required reply
+    // and are logged explicitly, after successful validation and target start.
+    {
+        MacBookReplay f;
+        f.statusFailsAfterBootstrap = true;
+        const auto sequence = loopz::AppLog::shared().lastSeq();
+        const auto result = f.attempt(true);
+        assert([result[@"rollbackCompleted"] isEqual:@YES]);
+        assert([result[@"cause"] containsString:@"Restore diagnostic:"]);
+        bool diagnosticLogged = false, failureLogged = false;
+        for (const auto& entry : loopz::AppLog::shared().entriesAfter(sequence, 4000)) {
+            diagnosticLogged = diagnosticLogged || entry.message.starts_with("Restore diagnostic:");
+            failureLogged =
+                failureLogged || entry.message.starts_with(
+                                     "identity migration failed after step identity-activated:");
+        }
+        assert(diagnosticLogged && failureLogged);
+        f.assertLegacyRestored();
+        ++runs;
+    }
+    std::printf("Identity validation discovery: %zu helper runs passed\n", runs);
+    return runs;
+}
 void identityMacBookReplayRegressions() {
     if (!targetIdentityBuild || !kMigrateIdentity) {
         std::puts("MacBook replay skipped: needs LOOPZ_IDENTITY_SET=target and migration on");
         return;
     }
-    size_t runs = 0;
+    size_t runs = identityValidationReplayRegressions() + identityCatalogReloadReplayRegressions();
     // 1. The exact hardware sequence: Continue (activate=no), then Continue
     //    with activation. Every bootout is answered as macOS does, including
     //    the teardown in which a repeated bootout reports ESRCH.
@@ -5575,7 +7797,68 @@ void identityMacBookReplayRegressions() {
 }
 } // namespace
 int main(int argc, const char* argv[]) {
+    testExecutable = fs::absolute(argv[0]);
     @autoreleasepool {
+        if (argc == 5 && std::string_view(argv[1]) == "--catalog-review-child") {
+            const std::string mode = argv[4];
+            std::ofstream(argv[3], std::ios::app) << getpid() << std::endl;
+            size_t spawned = 0;
+            std::string row;
+            std::ifstream log(argv[3]);
+            while (std::getline(log, row))
+                ++spawned;
+            if (mode == "slow-ready")
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            std::puts(mode == "post-ready"     ? (spawned == 1 ? "ready 300000" : "ready 120000")
+                      : mode == "ready-120000" ? "ready 120000"
+                      : mode == "ready-590000" ? "ready 590000"
+                                               : "ready 0");
+            std::fflush(stdout);
+            size_t requests = 0;
+            while (std::getline(std::cin, row)) {
+                ++requests;
+                if ((mode == "eof-on-reload" || mode == "post-ready") && spawned == 1 &&
+                    fs::exists(std::string(argv[2]) + ".reload"))
+                    return 0;
+                if ((mode == "eof" || mode == "repeated-eof") &&
+                    ((spawned == 1 && requests > 1) || (mode == "repeated-eof" && spawned > 1)))
+                    return 0;
+                if ((mode == "pending" || mode == "exhaust") && spawned == 1 && requests == 1)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                const auto sequence =
+                    std::stoull(row.substr(row.find(' ') + 1)) + (mode == "wrong-ack" ? 1 : 0);
+                std::printf("{\"request\":%llu,\"catalog\":%s}\n",
+                            static_cast<unsigned long long>(sequence), get(argv[2]).c_str());
+                std::fflush(stdout);
+            }
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--restart-H") {
+            restartBoundRegressions();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--restart-G") {
+            restartSettlingRegressions();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--restart-F") {
+            restartAdmissionRegressions();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--restart-E") {
+            restartFinalReviewRegressions();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--restart-review-replay") {
+            restartReviewRegressions();
+            return 0;
+        }
+        if (argc == 3 && std::string_view(argv[1]) == "--validation-child-fixture") {
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            std::puts("{\"phase\":\"core-audio-ready\",\"elapsedMs\":150}");
+            std::printf("{\"phase\":\"%s\",\"devices\":[]}\n", argv[2]);
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--identity-cleanup-fixtures") {
             identityLocationRollbackRegressions();
             identityCleanupRecoveryRegressions();
@@ -5599,6 +7882,14 @@ int main(int argc, const char* argv[]) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--macbook-replay") {
             identityMacBookReplayRegressions();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--identity-validation-replay") {
+            identityValidationReplayRegressions();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--identity-catalog-replay") {
+            identityCatalogReloadReplayRegressions();
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--identity-editor-replies") {
@@ -5660,6 +7951,8 @@ int main(int argc, const char* argv[]) {
         identityLocationRollbackRegressions();
         identityCleanupRecoveryRegressions();
         identityRecoveryReviewRegressions();
+        identityValidationReplayRegressions();
+        identityCatalogReloadReplayRegressions();
         jobPublicationPinsTheUserDirectory();
         normalCommitAndIdempotency();
         interruptionRestoresOriginalAndMissingComponents();

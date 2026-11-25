@@ -605,6 +605,22 @@ NSDictionary* identityDefaultSelections(NSDictionary* catalog) {
     return selections;
 }
 bool identityMachineRecordShapeValid(NSDictionary* record);
+bool identityNeedsLegacyReload(NSDictionary* record) {
+    return ![record[@"activationDeferred"] isEqual:@YES] &&
+           ([record[@"activationOccurred"] isEqual:@YES] ||
+            [record[@"driverPromoted"] isEqual:@YES]);
+}
+NSDictionary* identityAudioNotReady(NSDictionary* record) {
+    NSString* cause = record[@"restartCause"];
+    require([cause isKindOfClass:NSString.class] && cause.length && cause.length <= 4096,
+            "Invalid saved audio restart failure.");
+    NSMutableDictionary* result = [AudioNotReady(cause.UTF8String).result() mutableCopy];
+    result[@"restartRequired"] = @YES;
+    result[@"legacyServicesRestored"] = @YES;
+    result[@"audioDefaultsPreserved"] = @NO;
+    result[@"savedGraphPreserved"] = @YES;
+    return result;
+}
 std::string identityRecoveryArtifactName(const std::string& prefix,
                                          const std::string& suffix = {}) {
     return prefix +
@@ -654,6 +670,7 @@ NSMutableDictionary* readIdentityDefaultsMarker() {
     }
 }
 void cancelIdentityDefaults(const fs::path& marker) {
+    identityDefaultsCancelled = true;
     const auto reload = support / "identity-rollback-reload.plist";
     if (fs::exists(reload)) {
         validateInstalledEntry(reload, false, 0);
@@ -669,8 +686,10 @@ bool restoreIdentityDefaults(NSDictionary* before, AudioCatalog& catalog, bool p
                              bool create = true, NSDictionary* afterActivation = nil) {
     const auto marker = support / "identity-default-restoration.plist";
     NSMutableDictionary* pending = readIdentityDefaultsMarker();
-    if ([afterActivation[@"defaultsCancelled"] isEqual:@YES])
+    if ([afterActivation[@"defaultsCancelled"] isEqual:@YES]) {
+        identityDefaultsCancelled = true;
         return false;
+    }
     if (!pending) {
         if (!create || fs::exists(fs::symlink_status(marker)))
             return false;
@@ -742,7 +761,10 @@ bool restoreIdentityDefaults(NSDictionary* before, AudioCatalog& catalog, bool p
 }
 void retryIdentityDefaults(const fs::path& payload) {
     const auto reload = support / "identity-rollback-reload.plist";
-    if (fs::exists(reload) && [plist(reload, 32 * 1024 * 1024)[@"audioReloaded"] isEqual:@YES])
+    if (fs::exists(reload) &&
+        ([plist(reload, 32 * 1024 * 1024)[@"audioReloaded"] isEqual:@YES] ||
+         [plist(reload, 32 * 1024 * 1024)[@"reloadAttempted"] isEqual:@YES] ||
+         [plist(reload, 32 * 1024 * 1024)[@"audioRestartFailed"] isEqual:@YES]))
         return; // The saved post-reload fallback must be applied before evaluating a later choice.
     AudioCatalog catalog(payload);
     restoreIdentityDefaults(nil, catalog, fs::exists(support / "identity-rollback-reload.plist"),
@@ -2011,6 +2033,15 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
                                          const std::function<void()>& sameUser,
                                          NSDictionary * __strong & deferral,
                                          NSDictionary* request = nil) {
+    const auto prestepStart = std::chrono::steady_clock::now();
+    const auto prestep = [&](const char* name) {
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - prestepStart)
+                                 .count();
+        AppLog::shared().info("helper", std::string("identity prestep: ") + name + " +" +
+                                            std::to_string(elapsed) + " ms");
+    };
+    prestep("begin");
     const auto directory = support / "identity-migration";
     const auto context = directory / "context.plist";
     const auto oldDaemon = daemon.parent_path() / LOOPZ_ID_LEGACY_ROUTING_PLIST;
@@ -2022,8 +2053,11 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
     const auto backup = session.home / "Library/Application Support/LoopZ/routes.json.backup";
     const auto reloadMarker = support / "identity-rollback-reload.plist";
     const auto machineReceipt = support / "identity-machine-receipt.plist";
+    prestep("retry-defaults");
     retryIdentityDefaults(payload);
+    prestep("prune-recovery");
     pruneIdentityRecoveryArtifacts();
+    prestep("account-admission");
     if ([request[@"action"] isEqual:@"identity-account-finish"] && !fs::exists(context)) {
         if (fs::exists(machineReceipt)) {
             tryCleanIdentityMachineRemnants();
@@ -2128,6 +2162,7 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
         return nil;
     }
     const auto locationContext = support / "maintenance-session.plist";
+    prestep("reload-debt-admission");
     const bool locationRecoveryPending =
         fs::exists(locationContext) && identityLocationContext(plist(locationContext));
     if (!fs::exists(context) && fs::exists(reloadMarker) && !locationRecoveryPending) {
@@ -2177,10 +2212,73 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
             NSMutableDictionary* verified = [pending mutableCopy];
             verified[@"driver"] = @(audioTreeDigest(driver).c_str());
             verified[@"broker"] = @(audioTreeDigest(reloadBroker).c_str());
-            [verified removeObjectForKey:@"audioReloaded"];
+            // A newly verified payload is a new explicitly authorized debt;
+            // no old process/attempt proof may stand in for reloading its bytes.
+            for (NSString* key in @[
+                     @"audioReloaded", @"reloadAttempted", @"reloadAttemptedAt", @"reloadAttempts",
+                     @"previousCoreAudio", @"audioRestartFailed", @"restartProcess",
+                     @"restartProcessUnavailable", @"restartCause", @"bootSession"
+                 ])
+                [verified removeObjectForKey:key];
             writeIdentityStage(reloadMarker, verified);
             syncAudioTree(reloadMarker);
             pending = verified;
+        }
+        if (audioMarkerFromEarlierBoot(reloadMarker, pending)) {
+            NSMutableDictionary* restarted = [pending mutableCopy];
+            restarted[@"audioReloaded"] = @YES;
+            restarted[@"bootSession"] = @(audioBootSessionId.c_str());
+            for (NSString* key in @[
+                     @"audioRestartFailed", @"restartProcessUnavailable", @"restartProcess",
+                     @"restartCause", @"reloadAttempted", @"reloadAttempts", @"reloadAttemptedAt",
+                     @"previousCoreAudio"
+                 ])
+                [restarted removeObjectForKey:key];
+            saveIdentityMarker(reloadMarker, restarted);
+            pending = restarted;
+            AppLog::shared().info("helper",
+                                  "Consumed the legacy reload marker after a Mac startup change.");
+        }
+        if ([pending[@"audioRestartFailed"] isEqual:@YES]) {
+            // The attempted target activation exhausted readiness. Legacy files
+            // and jobs have been restored, but the loaded HAL cannot be assumed
+            // legacy. Do not turn another Continue into another reload storm.
+            Process current;
+            try {
+                current = coreAudio();
+            } catch (const AudioNotReady&) {
+                return identityAudioNotReady(pending);
+            }
+            if ([pending[@"restartProcessUnavailable"] isEqual:@YES]) {
+                verify(current.path, @"com.apple.audio.coreaudiod", true);
+                NSMutableDictionary* observed = [pending mutableCopy];
+                observed[@"restartProcess"] = @{
+                    @"pid" : @(current.pid),
+                    @"seconds" : @(current.seconds),
+                    @"microseconds" : @(current.microseconds)
+                };
+                [observed removeObjectForKey:@"restartProcessUnavailable"];
+                saveIdentityMarker(reloadMarker, observed);
+                return identityAudioNotReady(observed);
+            }
+            NSDictionary* failed = pending[@"restartProcess"];
+            require([failed isKindOfClass:NSDictionary.class] &&
+                        [failed[@"pid"] isKindOfClass:NSNumber.class] &&
+                        [failed[@"seconds"] isKindOfClass:NSNumber.class] &&
+                        [failed[@"microseconds"] isKindOfClass:NSNumber.class] &&
+                        [failed[@"pid"] longLongValue] > 0 &&
+                        [failed[@"seconds"] unsignedLongLongValue] > 0 &&
+                        [failed[@"microseconds"] unsignedLongLongValue] < 1000000,
+                    "Invalid saved audio restart process.");
+            if ([failed[@"pid"] isEqual:@(current.pid)] &&
+                [failed[@"seconds"] isEqual:@(current.seconds)] &&
+                [failed[@"microseconds"] isEqual:@(current.microseconds)]) {
+                return identityAudioNotReady(pending);
+            }
+            // A same-boot process replacement cannot refund the failed activation.
+            // The boot-session check above is the only restart rearming boundary.
+            verify(current.path, @"com.apple.audio.coreaudiod", true);
+            return identityAudioNotReady(pending);
         }
         if (!allowActivation && ![pending[@"audioReloaded"] isEqual:@YES]) {
             NSMutableDictionary* result = [identityPending(@"activation-required") mutableCopy];
@@ -2201,38 +2299,178 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
             if (loopz_identity::isLoopZDeviceUid(before[key]))
                 [saved addObject:loopz_identity::canonicalDeviceUid(before[key])];
         }
-        if (![pending[@"audioReloaded"] isEqual:@YES]) {
-            requireIdle(restored.read(), saved);
+        bool uncertainIntentRetry = false;
+        if ([pending[@"reloadAttempted"] isEqual:@YES]) {
+            const auto current = coreAudio();
+            NSDictionary* previous = pending[@"previousCoreAudio"];
+            require([previous isKindOfClass:NSDictionary.class] &&
+                        [previous[@"pid"] isKindOfClass:NSNumber.class] &&
+                        [previous[@"seconds"] isKindOfClass:NSNumber.class] &&
+                        [previous[@"microseconds"] isKindOfClass:NSNumber.class] &&
+                        [previous[@"pid"] longLongValue] > 0 &&
+                        [previous[@"seconds"] unsignedLongLongValue] > 0 &&
+                        [previous[@"microseconds"] unsignedLongLongValue] < 1000000,
+                    "Invalid saved Core Audio reload attempt.");
+            if ([previous[@"pid"] isEqual:@(current.pid)] &&
+                [previous[@"seconds"] isEqual:@(current.seconds)] &&
+                [previous[@"microseconds"] isEqual:@(current.microseconds)]) {
+                verify(current.path, @"com.apple.audio.coreaudiod", true);
+                const bool alive = coreAudioProcessIsAlive(current);
+                NSDate* intent = pending[@"reloadAttemptedAt"] ?: pending[@"created"];
+                const bool settled = [intent isKindOfClass:NSDate.class] &&
+                                     [identityRecoveryNow() timeIntervalSinceDate:intent] >= 3.0;
+                const auto attempts =
+                    std::max<NSInteger>(1, [pending[@"reloadAttempts"] integerValue]);
+                if (alive && settled && attempts >= 2)
+                    return AudioNotReady(
+                               "Core Audio activation was interrupted twice before "
+                               "confirmation. Its retry limit was reached; restart your Mac "
+                               "before trying again.",
+                               true, true)
+                        .result();
+                if ([pending[@"audioReloaded"] isEqual:@YES] || !alive || !settled)
+                    return AudioNotReady("Core Audio activation is not yet confirmed; its recorded "
+                                         "attempt will not be repeated while settling.")
+                        .result();
+                // A verified non-zombie still running after SIGKILL's settle
+                // bound proves no kill occurred. Permit one interrupted-intent retry.
+                uncertainIntentRetry = true; // Preserve possibly-signalled proof through rechecks.
+            }
+            if (!uncertainIntentRetry && [pending[@"reloadAttempted"] isEqual:@YES] &&
+                ![pending[@"audioReloaded"] isEqual:@YES]) {
+                NSMutableDictionary* observed = [pending mutableCopy];
+                observed[@"audioReloaded"] = @YES;
+                saveIdentityMarker(reloadMarker, observed);
+                pending = observed;
+            }
+            verify(current.path, @"com.apple.audio.coreaudiod", true);
+        }
+        const bool freshReload = ![pending[@"audioReloaded"] isEqual:@YES];
+        if (freshReload) {
+            prestep("legacy-reload-idle-catalog");
+            NSDictionary* preReload = restored.read();
+            requireIdle(preReload, saved);
             sameUser();
             verify(driver, @LOOPZ_ID_LEGACY_DRIVER, false, true);
             verify(reloadBroker,
                    [pending[@"bridgeBroker"] isEqual:@YES] ? @LOOPZ_ID_LEGACY_BROKER
                                                            : @LOOPZ_ID_LEGACY_ROUTING_BROKER,
                    false, true);
-            activateAudioService(coreAudio());
+            prestep("legacy-reload");
+            const auto previousCore = coreAudio();
             NSMutableDictionary* activated = [pending mutableCopy];
-            activated[@"audioReloaded"] = @YES;
-            activated[@"fallback"] = identityDefaultSelections(restored.read());
-            saveIdentityMarker(reloadMarker, activated);
-            pending = activated;
-            checkpoint("identity-legacy-reloaded");
+            if (uncertainIntentRetry) {
+                NSDictionary* intent = pending[@"previousCoreAudio"];
+                if (![intent[@"pid"] isEqual:@(previousCore.pid)] ||
+                    ![intent[@"seconds"] isEqual:@(previousCore.seconds)] ||
+                    ![intent[@"microseconds"] isEqual:@(previousCore.microseconds)]) {
+                    verify(previousCore.path, @"com.apple.audio.coreaudiod", true);
+                    activated[@"audioReloaded"] = @YES;
+                    saveIdentityMarker(reloadMarker, activated);
+                    return AudioNotReady("A replacement Core Audio process was observed; retry to "
+                                         "finish its catalog check.",
+                                         true)
+                        .result();
+                }
+            }
+            // Consume the reload debt BEFORE any potentially blocking catalog
+            // read. Keep a conservative pre-reload fallback if readiness fails;
+            // a later request must never adopt a later user choice as fallback.
+            activated[@"fallback"] = identityDefaultSelections(preReload);
+            activated[@"postReloadCatalogPending"] = @YES;
+            bool signalled = false;
+            NSDictionary* priorIntent = pending;
+            Process reloaded;
+            try {
+                reloaded = activateAudioService(
+                    previousCore,
+                    [&] {
+                        signalled = true;
+                        activated[@"audioReloaded"] = @YES;
+                        saveIdentityMarker(reloadMarker, activated);
+                        pending = activated;
+                        checkpoint("identity-legacy-reload-signalled");
+                    },
+                    [&] {
+                        activated[@"reloadAttempted"] = @YES;
+                        activated[@"reloadAttempts"] =
+                            @(std::max<NSInteger>(uncertainIntentRetry ? 1 : 0,
+                                                  [pending[@"reloadAttempts"] integerValue]) +
+                              1);
+                        activated[@"reloadAttemptedAt"] = identityRecoveryNow();
+                        activated[@"bootSession"] = @(audioBootSessionId.c_str());
+                        activated[@"previousCoreAudio"] = @{
+                            @"pid" : @(previousCore.pid),
+                            @"seconds" : @(previousCore.seconds),
+                            @"microseconds" : @(previousCore.microseconds)
+                        };
+                        saveIdentityMarker(reloadMarker, activated);
+                        pending = activated;
+                        checkpoint("identity-legacy-reload-attempted");
+                    });
+            } catch (const AudioMaintenanceInterruption&) {
+                throw; // Replay distinguishes an interrupted intent from a known failed signal.
+            } catch (const AudioActivationDeferred& failure) {
+                if (!signalled) {
+                    // A known time refusal is not an interrupted signal attempt.
+                    saveIdentityMarker(reloadMarker, priorIntent);
+                    pending = priorIntent;
+                }
+                AudioActivationDeferred deferred = failure;
+                deferred.legacyRestored = true;
+                deferred.defaultsRestored = [identityDefaultSelections(preReload)
+                    isEqual:identityDefaultSelections(before)];
+                throw deferred;
+            } catch (...) {
+                if (!signalled && !uncertainIntentRetry) {
+                    for (NSString* key in @[
+                             @"reloadAttempted", @"previousCoreAudio", @"reloadAttemptedAt",
+                             @"reloadAttempts"
+                         ])
+                        [activated removeObjectForKey:key];
+                    saveIdentityMarker(reloadMarker, activated);
+                    pending = activated;
+                }
+                throw;
+            }
+            verify(reloaded.path, @"com.apple.audio.coreaudiod", true);
+            require(coreAudio() == reloaded, "Core Audio changed after the legacy reload.");
+            prestep("legacy-reload-recorded");
         }
+        removeIdentityMarker(support / "activation-required.plist");
+        prestep("legacy-reload-responsive-catalog");
+        NSDictionary* postReload = !freshReload && !allowActivation
+                                       ? restored.read(3s, false, 3s)
+                                       : restored.waitAfterActivation();
+        sameUser();
+        if (freshReload || [pending[@"postReloadCatalogPending"] isEqual:@YES]) {
+            NSMutableDictionary* observed = [pending mutableCopy];
+            if (freshReload)
+                observed[@"fallback"] = identityDefaultSelections(postReload);
+            [observed removeObjectForKey:@"postReloadCatalogPending"];
+            saveIdentityMarker(reloadMarker, observed);
+            pending = observed;
+        }
+        if (freshReload)
+            checkpoint("identity-legacy-reloaded");
         // Save the defaults debt before clearing activation proof. A timeout
         // or crash from here can never cause Finish to reload audio again.
         // Resume from the saved post-reload fallback after a crash; never
         // recapture a later user selection as permission to overwrite it.
         if (![pending[@"fallback"] isKindOfClass:NSDictionary.class]) {
             NSMutableDictionary* observed = [pending mutableCopy];
-            observed[@"fallback"] = identityDefaultSelections(restored.read());
+            observed[@"fallback"] = identityDefaultSelections(before);
             saveIdentityMarker(reloadMarker, observed);
             pending = observed;
         }
+        prestep("legacy-reload-defaults");
         restoreIdentityDefaults(before, restored, false, true, pending);
         removeIdentityMarker(reloadMarker);
         removeIdentityMarker(support / "activation-required.plist");
         return @{@"ok" : @YES, @"legacyReloadCompleted" : @YES, @"identityMigrated" : @NO};
     }
     if (!fs::exists(context)) {
+        prestep("ordinary-recovery-admission");
         const auto ordinaryJournal = support / "maintenance.plist";
         const auto ordinaryContext = support / "maintenance-session.plist";
         if (fs::exists(ordinaryJournal) || fs::exists(ordinaryContext)) {
@@ -2262,6 +2500,7 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
                 return nil; // Ordinary target repair owns its own fixed plan.
             }
         }
+        prestep("inspect-legacy-session");
         session.inspect();
         const bool legacyInstalled =
             fs::exists(oldDaemon) || fs::exists(bridgeDaemon) ||
@@ -2270,6 +2509,7 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
         if (!legacyInstalled)
             return nil;
     }
+    prestep("clean-identity-orphans");
     cleanIdentityOrphans(directory);
     if (fs::exists(context) && !fs::exists(directory / "maintenance.plist")) {
         validateInstalledEntry(context, false, session.uid);
@@ -2283,11 +2523,13 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
         }
     }
     if (!fs::exists(context)) {
+        prestep("inspect-account-state");
         session.inspect();
         NSMutableArray* warnings = [NSMutableArray array];
         NSMutableArray* dormant = [NSMutableArray array];
         NSMutableArray* active = [NSMutableArray array];
         bool otherLegacy = false;
+        prestep("scan-other-accounts");
         try {
             otherLegacy =
                 otherAccountLegacyActive(session.uid, session.home, warnings, dormant, active);
@@ -2323,6 +2565,7 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
     } routeDirectory{fs::exists(routes.parent_path())
                          ? identityAccountDirectory(routes.parent_path(), session.uid)
                          : -1};
+    prestep("prepare-recovery-directory");
     if (!fs::exists(directory)) {
         require(fs::create_directory(directory), "Identity recovery directory is unavailable.");
         require(!chmod(directory.c_str(), 0700), "Identity recovery directory is unsafe.");
@@ -2341,7 +2584,11 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
     AudioCatalog catalog(payload);
     const auto core = coreAudio();
     auto expectedCore = core;
-    NSDictionary* originalCatalog = catalog.read();
+    prestep(recovering ? "recovery-saved-catalog" : "original-catalog");
+    // Rollback must not depend on a fresh HAL read while the restart that
+    // caused recovery is still unavailable. The context owns the old snapshot.
+    NSDictionary* originalCatalog = recovering ? nil : catalog.read();
+    prestep("load-session-snapshot");
     if (recovering) {
         record = [plist(context, 32 * 1024 * 1024) mutableCopy];
         require([record[@"version"] isEqual:@1] && [record[@"uid"] isEqual:@(session.uid)] &&
@@ -2409,6 +2656,7 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
             record[@"state"] =
                 [NSJSONSerialization dataWithJSONObject:session.expected options:0 error:nil];
     }
+    prestep("verify-legacy-payload");
     require(!oldBroker || legacyIdentityDaemon(oldBroker, false),
             "The legacy routing job was modified.");
     require(!oldBridge || legacyIdentityDaemon(oldBridge, true),
@@ -2435,6 +2683,7 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
             verify(support / "loopz-broker", @LOOPZ_ID_LEGACY_BROKER);
     }
     session.expectedJob = oldJob;
+    prestep("stage-target-job");
     NSDictionary* targetJob = nil;
     if (oldJob) {
         NSMutableDictionary* migrated = [session.migratedJob() mutableCopy];
@@ -2445,6 +2694,7 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
         require(jobDirectory >= 0, "The account background directory is unavailable.");
     }
     auto plan = entries(payload);
+    prestep("stage-account-graph");
     // Helper admission has already completed. Order within the one rollback
     // journal: broker/pins, Engine, driver, then per-user graph and job.
     auto driverEntry = plan[5], engineEntry = plan[6];
@@ -2482,6 +2732,7 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
                                    entry.target == backup || entry.target == legacy,
                                session.uid);
     if (!recovering) {
+        prestep("consent-preflight");
         if (!fixture && !session.identityRequest[@"loginChoice"])
             return @{
                 @"ok" : @NO,
@@ -2512,8 +2763,15 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
     session.identityConsentRequired = identityRequiredConsent(session);
     NSArray* requiredConsent = session.identityConsentRequired;
     const auto step = [&](const char* phase) {
+        AppLog::shared().info("helper", std::string("identity step: ") + phase);
+        NSString* previous = record[@"phase"];
         record[@"phase"] = @(phase);
-        saveIdentityRecord(directory, record);
+        try {
+            saveIdentityRecord(directory, record);
+        } catch (...) {
+            record[@"phase"] = previous;
+            throw;
+        }
         checkpoint(phase);
     };
     const auto account = [&](NSString* action) {
@@ -2557,17 +2815,20 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
             }
         };
         if (oldJob) {
-            attempt(session.domain + "/" + LOOPZ_ID_LEGACY_SESSION_JOB_LABEL, session.job, oldJob,
-                    false);
+            if (![record[@"legacyServicesRestored"] isEqual:@YES])
+                attempt(session.domain + "/" + LOOPZ_ID_LEGACY_SESSION_JOB_LABEL, session.job,
+                        oldJob, false);
             attempt(session.domain + "/" + LOOPZ_ID_TARGET_LAUNCHD_LABELS_USER_SESSION, session.job,
                     targetJob, true);
-            session.paused = session.loaded;
+            session.paused = session.loaded && ![record[@"legacyServicesRestored"] isEqual:@YES];
             if (stops.target)
                 return stops; // Keep the live target Engine's broker; nothing is rolled back.
         }
         attempt(targetLabel, daemon, identityDaemon(false), true);
-        attempt(oldLabel, oldDaemon, oldBroker, false);
-        attempt(bridgeLabel, bridgeDaemon, oldBridge, false);
+        if (![record[@"legacyServicesRestored"] isEqual:@YES]) {
+            attempt(oldLabel, oldDaemon, oldBroker, false);
+            attempt(bridgeLabel, bridgeDaemon, oldBridge, false);
+        }
         return stops;
     };
     // Rolling back files under a live target job, or starting the legacy
@@ -2589,7 +2850,28 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
             "yet. Your saved mix is unchanged. Try again to finish undoing the update.\n" +
             cause);
     };
+    const auto recheckDeferredCore = [&] {
+        if (![record[@"activationDeferred"] isEqual:@YES])
+            return;
+        bool unchanged = false;
+        try {
+            const auto current = coreAudio();
+            NSDictionary* proof = record[@"activationDeferredCore"];
+            unchanged = current == expectedCore && processIdentityMatches(expectedCore) &&
+                        [proof[@"pid"] isEqual:@(current.pid)] &&
+                        [proof[@"seconds"] isEqual:@(current.seconds)] &&
+                        [proof[@"microseconds"] isEqual:@(current.microseconds)];
+        } catch (...) {
+        }
+        if (!unchanged) {
+            record[@"activationDeferred"] = @NO;
+            saveIdentityRecord(directory, record);
+        }
+    };
     const auto restoreOldJobs = [&] {
+        // Files are already restored here; an independent replacement during
+        // rollback may have loaded the promoted driver before its reverse rename.
+        recheckDeferredCore();
         std::exception_ptr failure;
         const auto attempt = [&](const auto& restore) {
             try {
@@ -2636,26 +2918,57 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
                     bootstrapSystemService(targetLabel, daemon, identityDaemon(false));
             }
         });
+        if (!failure) {
+            record[@"legacyServicesRestored"] = @YES;
+            saveIdentityRecord(directory, record);
+        }
         attempt([&] {
             sameUser();
-            if ([record[@"activationOccurred"] isEqual:@YES] ||
-                [record[@"driverPromoted"] isEqual:@YES]) {
-                saveIdentityMarker(
-                    reloadMarker, @{
-                        @"uid" : @(session.uid),
-                        @"catalog" : record[@"catalog"],
-                        @"created" : identityRecoveryNow(),
-                        @"driver" : @(audioTreeDigest(driver).c_str()),
-                        @"bridgeBroker" : @(!oldBroker && oldBridge != nil),
-                        @"broker" : @(audioTreeDigest(support / (!oldBroker && oldBridge
-                                                                     ? "loopz-broker"
-                                                                     : "loopz-routing-broker"))
-                                          .c_str())
-                    });
-                recordPendingActivation(session.uid);
-                restoreIdentityDefaults(originalCatalog, catalog, true);
-            } else
-                restoreIdentityDefaults(originalCatalog, catalog, false);
+            if (identityNeedsLegacyReload(record)) {
+                NSMutableDictionary* reloadState = [@{
+                    @"uid" : @(session.uid),
+                    @"catalog" : record[@"catalog"],
+                    @"created" : identityRecoveryNow(),
+                    @"bootSession" : @(audioBootSessionId.c_str()),
+                    @"driver" : @(audioTreeDigest(driver).c_str()),
+                    @"bridgeBroker" : @(!oldBroker && oldBridge != nil),
+                    @"broker" : @(audioTreeDigest(support / (!oldBroker && oldBridge
+                                                                 ? "loopz-broker"
+                                                                 : "loopz-routing-broker"))
+                                      .c_str())
+                } mutableCopy];
+                if ([record[@"audioRestartFailed"] isEqual:@YES]) {
+                    // Snapshot after legacy files were restored: a process
+                    // change during the failed wait is not evidence that it
+                    // loaded those restored bytes.
+                    reloadState[@"audioRestartFailed"] = @YES;
+                    try {
+                        const auto current = coreAudio();
+                        reloadState[@"restartProcess"] = @{
+                            @"pid" : @(current.pid),
+                            @"seconds" : @(current.seconds),
+                            @"microseconds" : @(current.microseconds)
+                        };
+                    } catch (const AudioNotReady&) {
+                        reloadState[@"restartProcess"] = record[@"restartProcess"];
+                        reloadState[@"restartProcessUnavailable"] = @YES;
+                    }
+                    reloadState[@"restartCause"] = record[@"restartCause"];
+                    reloadState[@"fallback"] = identityDefaultSelections(originalCatalog);
+                    reloadState[@"postReloadCatalogPending"] = @YES;
+                }
+                saveIdentityMarker(reloadMarker, reloadState);
+                if ([record[@"audioRestartFailed"] isEqual:@YES])
+                    removeIdentityMarker(support / "activation-required.plist");
+                else {
+                    recordPendingActivation(session.uid);
+                    restoreIdentityDefaults(originalCatalog, catalog, true);
+                }
+            } else {
+                record[@"audioDefaultsRestored"] =
+                    @(restoreIdentityDefaults(originalCatalog, catalog, false));
+                saveIdentityRecord(directory, record);
+            }
         });
         if (failure)
             std::rethrow_exception(failure);
@@ -2693,10 +3006,21 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
         }
         checkpoint(("identity-file-" + std::string(phase) + "-" + std::to_string(index)).c_str());
     });
+    const auto failureText = [](std::string_view value, NSUInteger bound) {
+        NSString* text = audioMaintenanceDiagnosticText(AppLog::redact(value));
+        text = [[text
+            componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]
+            componentsJoinedByString:@" "];
+        return audioMaintenanceBoundedString(text, bound);
+    };
     const auto withPreservedEdits = [&](NSDictionary* result) -> NSDictionary* {
-        if (transaction.preservedEdits().empty())
-            return result;
         NSMutableDictionary* output = [result mutableCopy];
+        for (NSString* key in @[ @"cause", @"lastStep" ])
+            if ([record[key] isKindOfClass:NSString.class])
+                output[key] =
+                    failureText([record[key] UTF8String], [key isEqual:@"cause"] ? 4096 : 128);
+        if (transaction.preservedEdits().empty())
+            return output;
         NSMutableArray* paths = [NSMutableArray array];
         for (const auto& path : transaction.preservedEdits())
             [paths addObject:text(path)];
@@ -2798,10 +3122,11 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
         } catch (...) {
             recoveryFailure = std::current_exception();
         }
-        if (([record[@"activationOccurred"] isEqual:@YES] ||
-             [record[@"driverPromoted"] isEqual:@YES]))
+        if (identityNeedsLegacyReload(record))
             recordPendingActivation(session.uid);
         restoreOldJobs();
+        record[@"legacyServicesRestored"] = @YES;
+        saveIdentityRecord(directory, record);
         if (recoveryFailure)
             std::rethrow_exception(recoveryFailure);
         if (stopFailure)
@@ -2816,8 +3141,15 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
         fs::remove(context);
         if (![accountResult[@"ok"] isEqual:@YES])
             return withPreservedEdits(accountResult);
-        if (([record[@"activationOccurred"] isEqual:@YES] ||
-             [record[@"driverPromoted"] isEqual:@YES])) {
+        if ([record[@"audioRestartFailed"] isEqual:@YES])
+            return withPreservedEdits(identityAudioNotReady(record));
+        if ([record[@"activationDeferred"] isEqual:@YES])
+            return withPreservedEdits(
+                AudioNotReady([record[@"cause"] UTF8String], true,
+                              [record[@"activationDeferralRestartRequired"] isEqual:@YES],
+                              [record[@"audioDefaultsRestored"] isEqual:@YES], true)
+                    .result());
+        if (identityNeedsLegacyReload(record)) {
             NSMutableDictionary* pending = [identityPending(@"activation-required") mutableCopy];
             pending[@"activationRequired"] = @YES;
             pending[@"audioReloadRequired"] = @YES;
@@ -2905,8 +3237,35 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
         // or crash may already have reloaded the driver.
         record[@"activationOccurred"] = @YES;
         step("identity-activating");
-        sameUser();
-        expectedCore = activateAudioService(core);
+        const auto activate = [&] {
+            sameUser();
+            try {
+                expectedCore = activateAudioService(expectedCore, [&] {
+                    record[@"audioServiceSignalled"] = @YES;
+                    saveIdentityRecord(directory, record);
+                });
+            } catch (const AudioMaintenanceInterruption&) {
+                throw;
+            } catch (...) {
+                if (![record[@"audioServiceSignalled"] isEqual:@YES])
+                    record[@"activationOccurred"] = @NO;
+                throw;
+            }
+            try {
+                catalog.waitAfterActivation();
+            } catch (const AudioNotReady& error) {
+                record[@"audioRestartFailed"] = @YES;
+                record[@"restartProcess"] = @{
+                    @"pid" : @(expectedCore.pid),
+                    @"seconds" : @(expectedCore.seconds),
+                    @"microseconds" : @(expectedCore.microseconds)
+                };
+                record[@"restartCause"] = @(error.what());
+                saveIdentityRecord(directory, record);
+                throw;
+            }
+        };
+        activate();
         step("identity-activated");
         sameUser();
         if (oldJob) {
@@ -2935,15 +3294,36 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
                 applicationCaptureDocument(session.expected[@"document"]) &&
                 ![identityEffectiveWaivers(session, requiredConsent)[@"application-capture"]
                     isEqual:@YES];
+        }
+        // stopSessions() left the account paused. The validation Engine needs
+        // the broker's exclusive helper slot, just as on ordinary repair; do
+        // not bootstrap the target account Engine until both graphs finish.
+        const auto discoveryBudget = [&](std::chrono::milliseconds budget) {
+            return fixture && fixture->discoveryBudget ? fixture->discoveryBudget(budget) : budget;
+        };
+        auto discoveryDeadline = std::chrono::steady_clock::now() + discoveryBudget(30s);
+        while (true) {
+            loadDriver(catalog);
+            try {
+                temporaryGraph(session, payload, snapshot, true, catalog,
+                               std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   discoveryDeadline - std::chrono::steady_clock::now()));
+                break;
+            } catch (const DriverNotDiscovered& failure) {
+                discoveryDeadline += failure.initialization;
+                if (std::chrono::steady_clock::now() >= discoveryDeadline)
+                    throw;
+                std::this_thread::sleep_for(fixture ? 1ms : 250ms);
+            }
+        }
+        temporaryGraph(session, payload, snapshot, false, catalog);
+        sameUser();
+        if (oldJob) {
             if ([record[@"loaded"] isEqual:@YES] || requiredConsent.count)
                 session.restore();
             session.inspect(); // Verify the loaded target job's full argv.
         }
         step("identity-user-started");
-        temporaryGraph(session, payload, snapshot, true, catalog);
-        temporaryGraph(session, payload, snapshot, false, catalog);
-        if ([record[@"loaded"] isEqual:@YES])
-            session.restore();
         restoreAudioDefaults(identityMappedSettings(originalCatalog), catalog);
         require(coreAudio() == expectedCore, "Core Audio changed during identity verification.");
         sameUser();
@@ -2983,6 +3363,58 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
         throw;
     } catch (...) {
         const auto error = std::current_exception();
+        try {
+            std::rethrow_exception(error);
+        } catch (const AudioNotReady& failure) {
+            if (dynamic_cast<const AudioActivationDeferred*>(&failure)) {
+                bool unchanged = false;
+                try {
+                    unchanged = coreAudio() == expectedCore && processIdentityMatches(expectedCore);
+                } catch (...) {
+                }
+                record[@"activationDeferred"] = @(unchanged);
+                if (unchanged)
+                    record[@"activationDeferredCore"] = @{
+                        @"pid" : @(expectedCore.pid),
+                        @"seconds" : @(expectedCore.seconds),
+                        @"microseconds" : @(expectedCore.microseconds)
+                    };
+                record[@"activationDeferralRestartRequired"] = @(failure.restartRequired);
+            }
+            if ([record[@"audioServiceSignalled"] isEqual:@YES]) {
+                record[@"audioRestartFailed"] = @YES;
+                record[@"restartProcess"] = @{
+                    @"pid" : @(expectedCore.pid),
+                    @"seconds" : @(expectedCore.seconds),
+                    @"microseconds" : @(expectedCore.microseconds)
+                };
+                record[@"restartCause"] = audioMaintenanceBoundedString(
+                    audioMaintenanceDiagnosticText(AppLog::redact(failure.what())), 4096);
+            }
+        } catch (...) {
+        }
+        {
+            // The cause is otherwise lost behind the generic recovered result.
+            NSString* cause = @"unknown error";
+            try {
+                std::rethrow_exception(error);
+            } catch (const EngineConsentLost& failure) {
+                cause =
+                    failureText(failure.diagnostic.empty() ? std::string_view(failure.what())
+                                                           : std::string_view(failure.diagnostic),
+                                4096);
+            } catch (const std::exception& failure) {
+                cause = failureText(
+                    std::string_view(failure.what(), ::strnlen(failure.what(), 24577)), 4096);
+            } catch (...) {
+            }
+            record[@"cause"] = cause;
+            record[@"lastStep"] = failureText([record[@"phase"] UTF8String] ?: "none", 128);
+            AppLog::shared().error("helper", "identity migration failed after step " +
+                                                 std::string([record[@"lastStep"] UTF8String]) +
+                                                 ": " + maintenanceLogText([cause UTF8String]) +
+                                                 "; rolling back");
+        }
         if (committedFiles)
             std::rethrow_exception(error);
         if (!servicesTouched) {
@@ -3003,8 +3435,7 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
         record[@"commitObserved"] = @NO;
         step("identity-rolling-back");
         requireTargetStopped(stops);
-        if (([record[@"activationOccurred"] isEqual:@YES] ||
-             [record[@"driverPromoted"] isEqual:@YES]))
+        if (identityNeedsLegacyReload(record))
             recordPendingActivation(session.uid);
         std::exception_ptr rollbackFailure;
         if (prepared) {
@@ -3015,6 +3446,8 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
             }
         }
         restoreOldJobs();
+        record[@"legacyServicesRestored"] = @YES;
+        saveIdentityRecord(directory, record);
         if (rollbackFailure)
             std::rethrow_exception(rollbackFailure);
         if (stopFailure)
@@ -3030,14 +3463,19 @@ NSDictionary* maintainIdentityComponents(Session& session, int jobDirectory,
         if (![accountResult[@"ok"] isEqual:@YES]) {
             NSMutableDictionary* pending = [accountResult mutableCopy];
             pending[@"legacyServicesRestored"] = @YES;
-            pending[@"activationRequired"] = @(([record[@"activationOccurred"] isEqual:@YES] ||
-                                                [record[@"driverPromoted"] isEqual:@YES]));
-            pending[@"audioReloadRequired"] = @(([record[@"activationOccurred"] isEqual:@YES] ||
-                                                 [record[@"driverPromoted"] isEqual:@YES]));
+            pending[@"activationRequired"] = @(identityNeedsLegacyReload(record));
+            pending[@"audioReloadRequired"] = @(identityNeedsLegacyReload(record));
             return withPreservedEdits(pending);
         }
-        if (([record[@"activationOccurred"] isEqual:@YES] ||
-             [record[@"driverPromoted"] isEqual:@YES])) {
+        if ([record[@"audioRestartFailed"] isEqual:@YES])
+            return withPreservedEdits(identityAudioNotReady(record));
+        if ([record[@"activationDeferred"] isEqual:@YES])
+            return withPreservedEdits(
+                AudioNotReady([record[@"cause"] UTF8String], true,
+                              [record[@"activationDeferralRestartRequired"] isEqual:@YES],
+                              [record[@"audioDefaultsRestored"] isEqual:@YES], true)
+                    .result());
+        if (identityNeedsLegacyReload(record)) {
             NSMutableDictionary* pending = [identityPending(@"activation-required") mutableCopy];
             pending[@"activationRequired"] = @YES;
             pending[@"audioReloadRequired"] = @YES;

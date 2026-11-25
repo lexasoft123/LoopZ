@@ -5,11 +5,17 @@ import { Switch } from "./components/Switch.jsx";
 import { t } from "./i18n.js";
 import { reportPageError } from "./page-errors.js";
 import {
+    withWatchdog,
+    identityRequestGate,
+    startIdentityStatusProbes,
+} from "./migration-request.js";
+import {
     cancelAvailable,
     consentLine,
     consentReason,
     consentRows,
     resumesRecovery,
+    consentContinuation,
     bannerScreens,
     consentSatisfied,
     copyFor,
@@ -25,6 +31,10 @@ import {
     isBlocked,
     offersAllow,
     recordMissingCode,
+    rollbackReason,
+    progressText,
+    allowsRequest,
+    defaultsUncertain,
 } from "./migration.js";
 
 export const migrationPanelView = (state) => {
@@ -61,45 +71,21 @@ const busySnapshot = (snapshot) =>
         "rolling-back",
     ].includes(snapshot?.state);
 
-async function withWatchdog(transport, message, isBusy) {
-    const action = message.request?.action;
-    const cap =
-        action === "ask"
-            ? 70000
-            : ["continue", "recover"].includes(action)
-              ? 170000
-              : 10000;
-    const started = performance.now();
-    let idleSince = started;
-    let everBusy = false;
-    let timer;
-    try {
-        return await Promise.race([
-            Promise.resolve().then(() => transport(message)),
-            new Promise((resolve, reject) => {
-                timer = setInterval(() => {
-                    const now = performance.now();
-                    const busy = isBusy();
-                    if (busy) {
-                        everBusy = true;
-                        idleSince = now;
-                    }
-                    if (now - started >= cap && (busy || everBusy))
-                        resolve({ stillWorking: true });
-                    else if (!busy && now - idleSince >= 10000)
-                        reject(new Error("identity request timed out"));
-                }, 200);
-            }),
-        ]);
-    } finally {
-        clearInterval(timer);
-    }
-}
+const settledReply = (reply) =>
+    (!!reply?.state && !busySnapshot(reply)) ||
+    [
+        "activation-required",
+        "identity-recovered",
+        "identity-restored",
+        "legacy-reload-required",
+        "audio-update-rolled-back",
+        "audio-not-ready",
+    ].includes(reply?.code) ||
+    reply?.rollbackCompleted === true;
 
-// Sends one bridge request per click. Nothing here reacts to a state change by
-// sending another request: every state needs a new user choice. The one
-// exception is a single re-check on returning from System Settings (see Consent),
-// armed by the Open settings click and used up by its first run.
+// Mutations require a click. Status-only probes can settle lost-response
+// ownership; they never resend the mutation. Consent also permits one re-check
+// on returning from System Settings, armed by the Open settings click.
 function useMigrationActions(snapshot, transport, refresh, active) {
     const [pending, setPending] = useState(false);
     const [failed, setFailed] = useState(false);
@@ -139,10 +125,33 @@ function useMigrationActions(snapshot, transport, refresh, active) {
     }, [snapshot, transport, active]);
     // A ref, not state: two clicks in one tick must still send one request.
     const inFlight = useRef(false);
+    const [, setRequestVersion] = useState(0);
+    const transportRef = useRef(transport);
+    transportRef.current = transport;
+    const requestGate = useRef(null);
+    if (!requestGate.current)
+        requestGate.current = identityRequestGate(
+            (message) => transportRef.current(message),
+            () => {
+                if (mounted.current) setRequestVersion((value) => value + 1);
+            },
+        );
+    useEffect(
+        () =>
+            startIdentityStatusProbes(requestGate.current, (message) =>
+                transportRef.current(message),
+            ),
+        [],
+    );
     const cancelling = useRef(false);
     const lastMessages = useRef([]);
     const send = async (...messages) => {
-        if (inFlight.current) return;
+        if (
+            inFlight.current ||
+            requestGate.current.busy ||
+            busySnapshot(snapshotRef.current)
+        )
+            return;
         inFlight.current = true;
         lastMessages.current = messages;
         setPending(true);
@@ -158,20 +167,18 @@ function useMigrationActions(snapshot, transport, refresh, active) {
                     transport,
                     `identity action sent: action=${message.request?.action || "-"} kind=${message.request?.kind || "-"}`,
                 );
-                const reply = await withWatchdog(transport, message, () =>
-                    busySnapshot(snapshotRef.current),
+                const reply = await withWatchdog(
+                    requestGate.current.send,
+                    message,
+                    () => busySnapshot(snapshotRef.current),
                 );
                 if (reply?.stillWorking) {
+                    requestGate.current.markDisplayCap();
                     setStillWorking(true);
                     break;
                 }
                 const failure =
-                    reply?.ok === false
-                        ? reply
-                        : reply?.state === "failed" &&
-                            reply?.result?.ok === false
-                          ? reply.result
-                          : null;
+                    reply?.ok === false && !settledReply(reply) ? reply : null;
                 if (failure) {
                     setFailed(true);
                     setErrorCode(
@@ -187,6 +194,7 @@ function useMigrationActions(snapshot, transport, refresh, active) {
                 }
             }
         } catch (error) {
+            requestGate.current.markDisplayCap();
             const request = currentMessage?.request;
             reportPageError(
                 `identity action failed: action=${request?.action || "-"} kind=${request?.kind || "-"} reason=${error}`,
@@ -232,7 +240,7 @@ function useMigrationActions(snapshot, transport, refresh, active) {
     return {
         send,
         cancel,
-        pending,
+        pending: pending || requestGate.current.busy,
         failed,
         stillWorking,
         errorCode,
@@ -377,7 +385,9 @@ function Consent({ view, send, pending, openPrivacy, onShowLogs }) {
                                     {t(copy.name)}: {chip}
                                 </span>
                             </div>
-                            <p>{t(copy.allow)}</p>
+                            {!row.waived && row.group !== "allowed" && (
+                                <p>{t(copy.allow)}</p>
+                            )}
                             {reason && (
                                 <>
                                     <p className="lz-mig-reason">{reason}</p>
@@ -386,7 +396,9 @@ function Consent({ view, send, pending, openPrivacy, onShowLogs }) {
                                     </LinkButton>
                                 </>
                             )}
-                            {isBlocked(row) ? (
+                            {row.waived ? (
+                                <p className="lz-mig-hint">{t(copy.skipped)}</p>
+                            ) : isBlocked(row) ? (
                                 // One stable line: the same element is there while
                                 // macOS is asked again, so the row never changes height.
                                 <p className="lz-mig-hint" data-mig-blocked="">
@@ -404,7 +416,13 @@ function Consent({ view, send, pending, openPrivacy, onShowLogs }) {
                                     <Button
                                         size="sm"
                                         variant="primary"
-                                        disabled={pending}
+                                        disabled={
+                                            pending ||
+                                            !allowsRequest(
+                                                view.snapshot,
+                                                requests.ask(row.kind),
+                                            )
+                                        }
                                         data-act="allow"
                                         aria-label={t(
                                             row.group === "unverified"
@@ -429,7 +447,12 @@ function Consent({ view, send, pending, openPrivacy, onShowLogs }) {
                                     <>
                                         <Button
                                             size="sm"
-                                            variant="primary"
+                                            variant={
+                                                row.waived
+                                                    ? undefined
+                                                    : "primary"
+                                            }
+                                            disabled={pending}
                                             aria-label={t(copy.privacyLabel)}
                                             onClick={() => {
                                                 returning.current = {
@@ -443,7 +466,13 @@ function Consent({ view, send, pending, openPrivacy, onShowLogs }) {
                                         </Button>
                                         <Button
                                             size="sm"
-                                            disabled={pending}
+                                            disabled={
+                                                pending ||
+                                                !allowsRequest(
+                                                    view.snapshot,
+                                                    requests.ask(row.kind),
+                                                )
+                                            }
                                             data-act="recheck"
                                             aria-label={t(copy.recheckLabel)}
                                             onClick={(event) =>
@@ -461,7 +490,13 @@ function Consent({ view, send, pending, openPrivacy, onShowLogs }) {
                                 )}
                                 {!done && !row.waived && (
                                     <LinkButton
-                                        disabled={pending}
+                                        disabled={
+                                            pending ||
+                                            !allowsRequest(
+                                                view.snapshot,
+                                                requests.waive(row.kind),
+                                            )
+                                        }
                                         data-act="skip"
                                         aria-label={t(copy.skipLabel)}
                                         onClick={(event) =>
@@ -504,8 +539,15 @@ function Sheet({
         view.id === "sheet-prepared" && consentSatisfied(view.consent);
     return (
         <>
-            {view.accountFinish && (
-                <p>{t("Finish the update for this account.")}</p>
+            {snapshot.choicesKept && (
+                <p role="status">
+                    {t(
+                        "Your choices are kept. Select Update LoopZ to try again.",
+                    )}
+                </p>
+            )}
+            {view.sharedLegacyNotice && (
+                <SharedLegacyNotice view={view} transport={transport} nested />
             )}
             <p>
                 {t(
@@ -570,13 +612,15 @@ function Sheet({
                     </Button>
                 </>
             )}
-            <Consent
-                view={view}
-                send={send}
-                pending={pending || view.busy}
-                openPrivacy={openPrivacy}
-                onShowLogs={onShowLogs}
-            />
+            {prepared && (
+                <Consent
+                    view={view}
+                    send={send}
+                    pending={pending || view.busy}
+                    openPrivacy={openPrivacy}
+                    onShowLogs={onShowLogs}
+                />
+            )}
             <Steps steps={view.steps} />
             <div className="lz-mig-actions lz-mig-footer">
                 {prepared ? (
@@ -585,14 +629,16 @@ function Sheet({
                             variant="primary"
                             data-act="update"
                             data-mig-update=""
-                            disabled={pending || view.busy || !ready}
-                            onClick={() =>
-                                send(
-                                    resumesRecovery(snapshot)
-                                        ? requests.recover(false)
-                                        : requests.continue(false),
+                            disabled={
+                                pending ||
+                                view.busy ||
+                                !ready ||
+                                !allowsRequest(
+                                    snapshot,
+                                    consentContinuation(snapshot),
                                 )
                             }
+                            onClick={() => send(consentContinuation(snapshot))}
                         >
                             {t("Update LoopZ")}
                         </Button>
@@ -603,8 +649,7 @@ function Sheet({
                                 (view.busy &&
                                     snapshot.state !== "asking-consent") ||
                                 (snapshot.state !== "asking-consent" &&
-                                    snapshot.pendingPhase &&
-                                    snapshot.pendingPhase !== "prepared")
+                                    !cancelAvailable(snapshot))
                             }
                             onClick={cancel}
                         >
@@ -633,7 +678,7 @@ function Sheet({
     );
 }
 
-function Final({ view, send, pending }) {
+function Final({ view, send, pending, onShowLogs }) {
     const { id } = view;
     // The user's recorded choice, never a default: an explicit off stays off.
     const chosen = view.snapshot.loginChoice !== "off";
@@ -647,7 +692,12 @@ function Final({ view, send, pending }) {
         <Button
             variant={primary ? "primary" : undefined}
             data-act={id}
-            disabled={pending}
+            disabled={
+                pending ||
+                message.some(
+                    (request) => !allowsRequest(view.snapshot, request),
+                )
+            }
             onClick={() => send(...message)}
         >
             {labelText(t(label))}
@@ -668,9 +718,82 @@ function Final({ view, send, pending }) {
         "activation-required": () => (
             <p>
                 {t(
-                    "Reload audio to finish. Sound from all apps pauses briefly.",
+                    "Reload audio to finish. Sound from all apps pauses, and this can take several minutes.",
                 )}
             </p>
+        ),
+        "audio-not-ready": () => (
+            <>
+                <p>
+                    {t(
+                        view.restartRequired
+                            ? view.result.legacyServicesRestored === true &&
+                              view.result.savedGraphPreserved === true
+                                ? "Audio is still too slow to start. The previous version of LoopZ was put back and your mixes are safe. Restart your Mac, then open LoopZ to finish updating."
+                                : "Audio is still too slow to start. Restart your Mac, then open LoopZ to finish updating."
+                            : view.snapshot.interrupted
+                              ? view.retryLimit
+                                  ? "The last attempt did not finish."
+                                  : "The last attempt did not finish. Try again in a few minutes."
+                              : view.retryLimit
+                                ? "Audio was too slow to start."
+                                : view.result.code === "audio-not-ready" &&
+                                    view.result.legacyServicesRestored ===
+                                        true &&
+                                    view.result.savedGraphPreserved === true &&
+                                    view.result.audioDefaultsPreserved ===
+                                        true &&
+                                    !defaultsUncertain(view.snapshot)
+                                  ? "Audio was too slow to start. Nothing was changed. Try again in a few minutes."
+                                  : "Audio was too slow to start. Try again in a few minutes.",
+                    )}
+                </p>
+                {view.restartRequired && view.restartCheckAvailable && (
+                    <p>
+                        {t(
+                            "If you restarted your Mac, choose Check after restart.",
+                        )}
+                    </p>
+                )}
+                {view.retryLimit && !view.restartRequired && (
+                    <p>
+                        {t(
+                            cancelAvailable(view.snapshot)
+                                ? "The update stopped twice. Choose Start over or Show logs."
+                                : "The update stopped twice. Show logs for help.",
+                        )}
+                    </p>
+                )}
+            </>
+        ),
+        "rolled-back": () => (
+            <>
+                <p>
+                    {t(
+                        view.snapshot.restoreCheckRequired
+                            ? "Check the previous version to finish restoring it."
+                            : view.restoreRequired
+                              ? view.result.legacyServicesRestored === true
+                                  ? "The previous version's files are back. Audio needs one more reload to finish restoring. Sound from all apps pauses, and this can take several minutes."
+                                  : "Audio needs one more reload to finish restoring the previous version. Sound from all apps pauses, and this can take several minutes."
+                              : view.retryLimit
+                                ? "The previous version of LoopZ was put back. Your mixes were kept."
+                                : "The previous version of LoopZ was put back. Your mixes were kept. You can try the update again.",
+                    )}
+                </p>
+                <p role="status">
+                    {t(rollbackReason(view.snapshot.failedAttempt?.cause))}
+                </p>
+                {view.retryLimit && !view.restoreRequired && (
+                    <p>
+                        {t(
+                            cancelAvailable(view.snapshot)
+                                ? "The update stopped twice. Choose Start over or Show logs."
+                                : "The update stopped twice. Show logs for help.",
+                        )}
+                    </p>
+                )}
+            </>
         ),
         failed: () => <p>{failedText()}</p>,
     };
@@ -683,9 +806,11 @@ function Final({ view, send, pending }) {
                   : "identity-recovery-required"
               : id === "recovered"
                 ? "identity-recovered"
-                : id === "account-finish"
-                  ? "account-finish-required"
-                  : id;
+                : id === "restored"
+                  ? "identity-restored"
+                  : id === "account-finish"
+                    ? "account-finish-required"
+                    : id;
     const actions = {
         "other-account-active": () =>
             act("try-again", "Try again", [requests.continue()], true),
@@ -694,7 +819,46 @@ function Final({ view, send, pending }) {
         "account-finish": () =>
             act("continue", "Continue", [requests.continue()], true),
         recovery: () =>
-            startOver ? (
+            view.uncertain ? (
+                <>
+                    {view.helperUnavailable ? (
+                        <>
+                            {act(
+                                "check-unknown",
+                                "Try again",
+                                [requests.check()],
+                                true,
+                            )}
+                            <Button
+                                data-act="login-settings"
+                                disabled={pending}
+                                onClick={() =>
+                                    transport({
+                                        version: 1,
+                                        operation: "login-settings",
+                                    }).catch(() => {})
+                                }
+                            >
+                                {t("Open Login Items & Extensions")}
+                            </Button>
+                        </>
+                    ) : (
+                        act(
+                            "check-unknown",
+                            "Check again",
+                            [requests.check()],
+                            true,
+                        )
+                    )}
+                    {view.checkedIdle &&
+                        act(
+                            "restore-unknown",
+                            "Restore and reload",
+                            [requests.recover(true)],
+                            false,
+                        )}
+                </>
+            ) : startOver ? (
                 act("cancel", "Start over", [requests.cancel()], true)
             ) : (
                 <>
@@ -712,7 +876,62 @@ function Final({ view, send, pending }) {
                 </>
             ),
         recovered: () =>
-            act("try-again", "Try again", [requests.prepare(chosen)]),
+            act("try-again", "Continue", [requests.prepare(chosen)], true),
+        restored: () =>
+            act("try-again", "Try again", [requests.prepare(chosen)], true),
+        "audio-not-ready": () =>
+            view.restartRequired
+                ? view.restartCheckAvailable &&
+                  act(
+                      "check-restart",
+                      "Check after restart",
+                      [
+                          view.restoreRequired
+                              ? requests.recover(false, true)
+                              : requests.continue(false, true),
+                      ],
+                      true,
+                  )
+                : !view.retryLimit
+                  ? act(
+                        "try-audio-again",
+                        "Try again",
+                        [
+                            view.restoreRequired
+                                ? requests.recover(false)
+                                : requests.continue(false, true),
+                        ],
+                        true,
+                    )
+                  : cancelAvailable(view.snapshot) &&
+                    act("cancel", "Start over", [requests.cancel()]),
+        "rolled-back": () => (
+            <>
+                {view.snapshot.restoreCheckRequired
+                    ? act(
+                          "finish-restoring",
+                          "Finish restoring",
+                          [requests.recover(false)],
+                          true,
+                      )
+                    : view.restoreRequired
+                      ? act(
+                            "restore-audio",
+                            "Restore and reload",
+                            [requests.recover(true)],
+                            true,
+                        )
+                      : !view.retryLimit &&
+                        act(
+                            "retry-update",
+                            "Retry and reload",
+                            [requests.continue(true, true)],
+                            true,
+                        )}
+                {cancelAvailable(view.snapshot) &&
+                    act("cancel", "Start over", [requests.cancel()])}
+            </>
+        ),
         "activation-required": () =>
             act(
                 "reload",
@@ -730,7 +949,19 @@ function Final({ view, send, pending }) {
     };
     return (
         <>
-            {(copy[id]?.() ?? <p>{copyFor(code)}</p>) || null}
+            {(view.uncertain ? (
+                <p>
+                    {t(
+                        view.helperUnavailable
+                            ? "Allow LoopZ in System Settings > General > Login Items & Extensions, then try again."
+                            : view.checkedIdle
+                              ? "The check finished. You can choose Restore and reload. Sound from all apps pauses, and this can take several minutes."
+                              : "LoopZ is still working or could not confirm how the update ended. Wait a few minutes, then check again.",
+                    )}
+                </p>
+            ) : (
+                (copy[id]?.() ?? <p>{copyFor(code)}</p>)
+            )) || null}
             {view.forwardOnly && (
                 <p>
                     {t(
@@ -770,16 +1001,6 @@ export function MigrationPanel({ state, transport, refresh, onShowLogs }) {
     }, [failed]);
     // A quick answer from macOS must not flash this notice above the rows and
     // push them down: it appears only when native stays busy for a while.
-    const [slow, setSlow] = useState(false);
-    const waiting = !!view && pending && view.busy;
-    useEffect(() => {
-        if (!waiting) {
-            setSlow(false);
-            return undefined;
-        }
-        const timer = setTimeout(() => setSlow(true), 1500);
-        return () => clearTimeout(timer);
-    }, [waiting]);
     const screenId = view?.id;
     // Keyboard focus follows the screen: a click that replaces the screen would
     // otherwise leave focus on a removed button. When the panel closes, focus
@@ -798,12 +1019,24 @@ export function MigrationPanel({ state, transport, refresh, onShowLogs }) {
         transport({ version: 1, operation: "privacy", pane }).catch(() => {});
     // This intro belongs to the unprepared sheet. While the prepared sheet asks
     // macOS or works, it stays out so the rows below do not jump down and back.
-    const sheet = ["sheet", "sheet-prepared", "busy"].includes(view.id);
+    const sheet =
+        ["sheet", "sheet-prepared"].includes(view.id) ||
+        (view.id === "busy" &&
+            ["preparing", "asking-consent"].includes(view.snapshot.state));
     return (
         <section
             className="lz-migration"
             aria-labelledby="lz-mig-title"
             data-screen={view.id}
+            data-wait-reason={
+                view.id === "audio-not-ready"
+                    ? view.restartRequired && !view.restartCheckAvailable
+                        ? "mac-restart"
+                        : view.retryLimit
+                          ? "retry-limit"
+                          : undefined
+                    : undefined
+            }
         >
             <LoopZMark size={48} />
             <h2 id="lz-mig-title" ref={heading} tabIndex={-1}>
@@ -819,7 +1052,9 @@ export function MigrationPanel({ state, transport, refresh, onShowLogs }) {
                 ].includes(view.snapshot.state)) ? (
                 <p>
                     {t(
-                        "Finish updating LoopZ. Your audio keeps playing with the previous version until you do.",
+                        view.accountFinish
+                            ? "Finish the update for this account."
+                            : "Finish updating LoopZ. Your audio keeps playing with the previous version until you do.",
                     )}
                 </p>
             ) : null}
@@ -828,7 +1063,7 @@ export function MigrationPanel({ state, transport, refresh, onShowLogs }) {
                     {copyFor(code)}
                 </p>
             ))}
-            {(stillWorking || (waiting && slow)) && (
+            {stillWorking && (
                 <div role="status">
                     <p>
                         {t("LoopZ is still working. You can check the logs.")}
@@ -854,6 +1089,7 @@ export function MigrationPanel({ state, transport, refresh, onShowLogs }) {
                     </LinkButton>
                 </div>
             )}
+            <DefaultsWarning view={view} />
             {errorCode === recordMissingCode ? (
                 // Recover found no update record and changed nothing. No retry
                 // button: the way out is to open LoopZ again.
@@ -870,6 +1106,19 @@ export function MigrationPanel({ state, transport, refresh, onShowLogs }) {
                         {t("Show logs")}
                     </LinkButton>
                 </>
+            ) : view.busy && !sheet ? (
+                <div
+                    className="lz-mig-progress"
+                    role="status"
+                    aria-live="polite"
+                    data-phase={view.snapshot.progress?.phase}
+                >
+                    <p>{t(progressText(view.snapshot))}</p>
+                    <Steps steps={view.steps} />
+                    <LinkButton onClick={onShowLogs}>
+                        {t("Show logs")}
+                    </LinkButton>
+                </div>
             ) : sheet ? (
                 <Sheet
                     view={view}
@@ -882,13 +1131,60 @@ export function MigrationPanel({ state, transport, refresh, onShowLogs }) {
                 />
             ) : (
                 <>
-                    <Final view={view} send={send} pending={pending} />
+                    <Final
+                        view={view}
+                        send={send}
+                        pending={pending}
+                        onShowLogs={onShowLogs}
+                    />
                     <LinkButton onClick={onShowLogs}>
                         {t("Show logs")}
                     </LinkButton>
                 </>
             )}
         </section>
+    );
+}
+
+function SharedLegacyNotice({ view, transport, nested = false }) {
+    const [dismissed, setDismissed] = useState(false);
+    if (dismissed) return null;
+    const Notice = nested ? Banner : MigrationBanner;
+    return (
+        <Notice
+            {...(nested ? {} : { view })}
+            data-screen={nested ? undefined : view.id}
+            heading={t("LoopZ is updated.")}
+            footer={
+                <div className="lz-mig-actions">
+                    <Button
+                        size="sm"
+                        onClick={() =>
+                            transport({
+                                version: 1,
+                                operation: "login-settings",
+                            }).catch(() => {})
+                        }
+                    >
+                        {t("Open Login Items & Extensions")}
+                    </Button>
+                    <Button
+                        size="sm"
+                        variant="primary"
+                        data-act={nested ? undefined : "done"}
+                        onClick={() => setDismissed(true)}
+                    >
+                        {t("Done")}
+                    </Button>
+                </div>
+            }
+        >
+            <p>
+                {t(
+                    "An old LoopZ item may still be listed in System Settings > General > Login Items & Extensions. You can turn it off.",
+                )}
+            </p>
+        </Notice>
     );
 }
 
@@ -903,15 +1199,19 @@ export function MigrationBanners({ state, transport, refresh, onShowLogs }) {
     );
     const [dismissed, setDismissed] = useState(false);
     useEffect(() => {
-        if (view?.id !== "success") setDismissed(false);
+        if (!["success", "legacy-items-remain"].includes(view?.id))
+            setDismissed(false);
     }, [view?.id]);
     if (!view) return null;
     const logs = <LinkButton onClick={onShowLogs}>{t("Show logs")}</LinkButton>;
     const common = { "data-screen": view.id };
+    if (view.id === "legacy-items-remain")
+        return <SharedLegacyNotice view={view} transport={transport} />;
     if (view.id === "success") {
         if (dismissed) return null;
         return (
-            <Banner
+            <MigrationBanner
+                view={view}
                 {...common}
                 heading={t("LoopZ is up to date.")}
                 footer={
@@ -928,12 +1228,13 @@ export function MigrationBanners({ state, transport, refresh, onShowLogs }) {
                 }
             >
                 <MigrationNotes view={view} />
-            </Banner>
+            </MigrationBanner>
         );
     }
     if (view.id === "login-approval")
         return (
-            <Banner
+            <MigrationBanner
+                view={view}
                 {...common}
                 heading={t("Allow LoopZ in Login Items to start it at login.")}
                 footer={
@@ -947,7 +1248,7 @@ export function MigrationBanners({ state, transport, refresh, onShowLogs }) {
                                 }).catch(() => {})
                             }
                         >
-                            {t("Open Login Items")}
+                            {t("Open Login Items & Extensions")}
                         </Button>
                         <Button
                             size="sm"
@@ -995,20 +1296,91 @@ export function MigrationBanners({ state, transport, refresh, onShowLogs }) {
                     </div>
                 )}
                 <MigrationNotes view={view} />
-            </Banner>
+            </MigrationBanner>
         );
     const code =
         view.id === "login-unavailable"
             ? "login-item-unavailable"
             : (view.notices[0] ?? "legacy-helper-retirement-pending");
     return (
-        <Banner {...common} heading={copyFor(code)} footer={logs}>
+        <MigrationBanner
+            view={view}
+            {...common}
+            heading={
+                view.id === "retirement-pending" &&
+                ["committed", "committed-pending-proof"].includes(
+                    view.snapshot.pendingPhase,
+                ) &&
+                view.result.code !== "target-login-unavailable"
+                    ? t(
+                          "LoopZ could not finish setup. Try again or show the logs.",
+                      )
+                    : copyFor(
+                          view.result.code === "target-login-unavailable"
+                              ? view.result.code
+                              : code,
+                      )
+            }
+            footer={
+                <div className="lz-mig-actions">
+                    {view.id === "retirement-pending" &&
+                        ["committed", "committed-pending-proof"].includes(
+                            view.snapshot.pendingPhase,
+                        ) && (
+                            <>
+                                <Button
+                                    size="sm"
+                                    data-act="continue"
+                                    disabled={pending}
+                                    onClick={() => send(requests.continue())}
+                                >
+                                    {t("Retry")}
+                                </Button>
+                                {view.result.code ===
+                                    "target-login-unavailable" && (
+                                    <Button
+                                        size="sm"
+                                        data-act="keep-off"
+                                        disabled={pending}
+                                        onClick={() =>
+                                            send(
+                                                requests.loginChoice(false),
+                                                requests.continue(),
+                                            )
+                                        }
+                                    >
+                                        {t("Keep it off")}
+                                    </Button>
+                                )}
+                            </>
+                        )}
+                    {logs}
+                </div>
+            }
+        >
             <MigrationNotes view={view} skip={code} />
-        </Banner>
+        </MigrationBanner>
     );
 }
 
 // `skip` is the notice already used as the banner heading: say it once.
+function DefaultsWarning({ view }) {
+    return defaultsUncertain(view.snapshot) ? (
+        <p role="note" data-defaults-warning="">
+            {t(
+                "Your Mac's default sound devices may have changed; check Sound settings.",
+            )}
+        </p>
+    ) : null;
+}
+function MigrationBanner({ view, children, ...props }) {
+    return (
+        <Banner {...props}>
+            {children}
+            <DefaultsWarning view={view} />
+        </Banner>
+    );
+}
 function MigrationNotes({ view, skip }) {
     return (
         <>

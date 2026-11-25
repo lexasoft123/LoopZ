@@ -21,6 +21,7 @@ import tempfile
 from desktop_install import requirement
 from distribution_signing import require_distribution_signature
 from stage_signed import ROOT, certificate_password, signing_environment
+from identity_binary_provenance import verify as verify_binary_provenance
 
 VERSION = "0.2.4"
 TEAM = loopz_id.TEAM_ID
@@ -76,10 +77,15 @@ def verify_release_identities(build_dir):
         raise ValueError("Release editor does not report target identity migration enabled")
 
 
-def build(build_dir, output, config):
+def build(build_dir, output, config, diagnostic=False):
     cache = (build_dir / "CMakeCache.txt").read_text()
     if "CMAKE_BUILD_TYPE:STRING=Release" not in cache:
         raise ValueError("Distribution requires a Release build")
+    diagnostic_build = "LOOPZ_IDENTITY_DIAGNOSTIC_DRIVER:BOOL=ON" in cache
+    if diagnostic_build != diagnostic:
+        raise ValueError(
+            "Diagnostic builds require explicit --diagnostic packaging; never ship them"
+        )
     binaries = [
         "LoopZ.app/Contents/MacOS/LoopZ",
         "LoopZ.app/Contents/MacOS/LoopZLogin",
@@ -99,6 +105,9 @@ def build(build_dir, output, config):
         or "LOOPZ_MIGRATE_IDENTITY:BOOL=ON" not in cache
     ):
         raise ValueError("Distribution requires the release-target preset")
+    verify_binary_provenance(
+        build_dir / "LoopZ.app/Contents/MacOS/LoopZ", build_dir / "LoopZSetup", diagnostic
+    )
     verify_release_identities(build_dir)
     architecture = run(
         ["/usr/bin/lipo", "-archs", build_dir / "LoopZ.app/Contents/MacOS/LoopZ"]
@@ -109,7 +118,8 @@ def build(build_dir, output, config):
     if json.loads((ROOT / "interface/package.json").read_text())["version"] != VERSION:
         raise ValueError("Release versions disagree")
     output.mkdir(parents=True, exist_ok=True)
-    dmg = output / f"LoopZ-{VERSION}-macOS-{architecture}.dmg"
+    suffix = "-diag" if diagnostic else ""
+    dmg = output / f"LoopZ-{VERSION}{suffix}-macOS-{architecture}.dmg"
     if dmg.exists():
         raise ValueError("Refusing to replace an existing release artifact")
     certificate = Path(config["certificateFile"]).expanduser().resolve()
@@ -178,7 +188,8 @@ def build(build_dir, output, config):
             run([helper, "--verify-payload"])
             (image / "Applications").symlink_to("/Applications")
             (image / "Read me.txt").write_text(
-                "LoopZ 0.2.4 for macOS 14.2 or later\n\n"
+                ("DEVELOPER DIAGNOSTIC BUILD — NOT A RELEASE\n\n" if diagnostic else "")
+                + "LoopZ 0.2.4 for macOS 14.2 or later\n\n"
                 "Drag LoopZ to Applications, then open it. On a fresh Mac, choose\n"
                 "Settings > Install audio components and authorize macOS once.\n"
                 "The driver and background service stay installed separately.\n"
@@ -222,13 +233,14 @@ def build(build_dir, output, config):
             "sha256": hashlib.sha256(dmg.read_bytes()).hexdigest(),
             "createdAt": datetime.now(timezone.utc).isoformat(),
             "notarized": False,
+            "diagnosticOnly": diagnostic,
             "payloadVerified": True,
             "pythonRequiredByUser": False,
             "firstInstallVerified": False,
             "commit": run(["git", "rev-parse", "HEAD"]).stdout.strip(),
             "sourceDirty": bool(run(["git", "status", "--porcelain"]).stdout.strip()),
         }
-        (output / f"LoopZ-{VERSION}-{architecture}.json").write_text(
+        (output / f"LoopZ-{VERSION}{suffix}-{architecture}.json").write_text(
             json.dumps(record, indent=2) + "\n"
         )
         print(json.dumps(record, indent=2))
@@ -240,8 +252,16 @@ def main():
     parser.add_argument("--build", type=Path, default=ROOT / "build/release-target")
     parser.add_argument("--output", type=Path, default=ROOT / "artifacts/release-0.2.4")
     parser.add_argument("--config", type=Path, default=ROOT / ".local/macos-signing.json")
+    parser.add_argument(
+        "--diagnostic", action="store_true", help="Explicitly package a developer diagnostic build"
+    )
     args = parser.parse_args()
-    build(args.build.resolve(), args.output.resolve(), json.loads(args.config.read_text()))
+    build(
+        args.build.resolve(),
+        args.output.resolve(),
+        json.loads(args.config.read_text()),
+        args.diagnostic,
+    )
 
 
 if __name__ == "__main__":

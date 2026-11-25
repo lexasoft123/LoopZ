@@ -118,6 +118,7 @@ const clickPage = ({
     screen = "recovery",
     locale = "en",
     phase = "",
+    debt = false,
     prior = [],
 } = {}) => {
     const S = driver();
@@ -156,7 +157,11 @@ const clickPage = ({
                                 Math.min(message.since, taps.length),
                             ),
                         };
-                    if (message.cmd === "facts") return { pendingPhase: phase };
+                    if (message.cmd === "facts")
+                        return {
+                            pendingPhase: phase,
+                            audioRestoreRequired: debt,
+                        };
                     if (message.cmd === "proof") proofs.push(message.screen);
                     return { ok: true };
                 },
@@ -561,6 +566,33 @@ for (const locale of LOCALES)
         }
     });
 
+test("prepared restoration debt requires recover in the smoke action oracle", async () => {
+    const page = clickPage({
+        screen: "sheet-prepared",
+        phase: "prepared",
+        debt: true,
+    });
+    await page.S.click(
+        page.control("Update LoopZ", {
+            act: "update",
+            onClick: page.sends("recover"),
+        }),
+    );
+    const wrong = clickPage({
+        screen: "sheet-prepared",
+        phase: "prepared",
+        debt: true,
+    });
+    await assert.rejects(
+        wrong.S.click(
+            wrong.control("Update LoopZ", {
+                act: "update",
+                onClick: wrong.sends("continue"),
+            }),
+        ),
+        /expected exactly \[recover\]/,
+    );
+});
 test("Update follows the saved record's phase: continue, or recover for an interrupted update", async () => {
     const send = {
         prepared: "continue",

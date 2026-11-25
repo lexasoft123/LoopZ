@@ -11,6 +11,10 @@
 #include <cstdio>
 #include <unistd.h>
 
+#if defined(LOOPZ_IDENTITY_DIAGNOSTIC_DRIVER)
+int loopzIdentityDiagnosticDriver(int argc, char** argv);
+#endif
+
 @interface LZApplication : NSObject <NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate,
                                      LZEditingActionTarget, NSMenuItemValidation, NSWindowDelegate>
 @end
@@ -179,6 +183,10 @@
 
 int main(int argc, char** argv) {
     @autoreleasepool {
+#if defined(LOOPZ_IDENTITY_DIAGNOSTIC_DRIVER)
+        if (argc >= 2 && std::string_view(argv[1]) == "--identity-drive")
+            return loopzIdentityDiagnosticDriver(argc, argv);
+#endif
         if (argc == 3 && std::string_view(argv[1]) == "--audio-maintenance") {
             if (!loopzValidateDesktopBundle())
                 return 3;

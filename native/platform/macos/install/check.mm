@@ -276,6 +276,29 @@ NSDictionary* settledSnapshot(std::string& failure) {
     } while (std::chrono::steady_clock::now() < deadline);
     return nil;
 }
+void restoreDefaults(NSDictionary* defaults, bool physicalOnly) {
+    for (NSString* key in defaults) {
+        AudioObjectPropertySelector selector =
+            [key isEqual:@"defaultInput"]          ? kAudioHardwarePropertyDefaultInputDevice
+            : [key isEqual:@"defaultOutput"]       ? kAudioHardwarePropertyDefaultOutputDevice
+            : [key isEqual:@"defaultSystemOutput"] ? kAudioHardwarePropertyDefaultSystemOutputDevice
+                                                   : 0;
+        NSString* value = defaults[key];
+        if (!selector || ![value isKindOfClass:NSString.class] || !value.length ||
+            value.length > 4096)
+            throw std::runtime_error("Invalid saved audio selection.");
+        if (physicalOnly && loopz_identity::isLoopZDeviceUid(value))
+            continue;
+        const auto id = device(value);
+        if (!id)
+            throw std::runtime_error("The original audio device is still reconnecting.");
+        AudioObjectPropertyAddress address{selector, kAudioObjectPropertyScopeGlobal,
+                                           kAudioObjectPropertyElementMain};
+        if (AudioObjectSetPropertyData(kAudioObjectSystemObject, &address, 0, nullptr, sizeof(id),
+                                       &id))
+            throw std::runtime_error("The original audio selection could not be restored.");
+    }
+}
 bool emit(NSDictionary* object, const std::string& path = "") {
     if (!object)
         return false;
@@ -324,15 +347,50 @@ int main(int argc, char** argv) {
     @autoreleasepool {
         if (argc == 2 && std::string_view(argv[1]) == "--snapshot-server") {
             std::signal(SIGALRM, SIG_DFL);
-            alarm(180); // Bound an orphaned metadata worker even if its caller disappears.
-            char request[64];
+            alarm(1200); // Bound an orphan; the helper owns its shorter request deadline.
+            const auto begun = std::chrono::steady_clock::now();
+            AudioObjectID initial = 0;
+            (void)get(kAudioObjectSystemObject, kAudioHardwarePropertyDefaultOutputDevice, initial);
+            std::printf("ready %lld\n", static_cast<long long>(
+                                            std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                std::chrono::steady_clock::now() - begun)
+                                                .count()));
+            std::fflush(stdout);
+            char request[65537];
             while (std::cin.getline(request, sizeof(request))) {
                 if (std::cin.eof())
                     return 2;
                 const std::string_view line(request);
                 if (line == "quit")
                     return 0;
-                constexpr std::string_view prefix = "snapshot ";
+                if (line.starts_with("{")) {
+                    NSData* bytes = [NSData dataWithBytes:line.data() length:line.size()];
+                    id command = [NSJSONSerialization JSONObjectWithData:bytes options:0 error:nil];
+                    if (![command isKindOfClass:NSDictionary.class] || [command count] != 4 ||
+                        ![command[@"action"] isEqual:@"restore-defaults"] ||
+                        ![command[@"request"] isKindOfClass:NSNumber.class] ||
+                        [command[@"request"] unsignedLongLongValue] == 0 ||
+                        ![command[@"defaults"] isKindOfClass:NSDictionary.class] ||
+                        [command[@"defaults"] count] > 3 ||
+                        ![command[@"physicalOnly"] isKindOfClass:NSNumber.class])
+                        return 2;
+                    NSString* failure = nil;
+                    try {
+                        restoreDefaults(command[@"defaults"], [command[@"physicalOnly"] boolValue]);
+                    } catch (const std::exception& error) {
+                        failure = @(error.what());
+                    }
+                    if (!emit(failure ? @{@"request" : command[@"request"], @"error" : failure}
+                                      : @{@"request" : command[@"request"],
+                                          @"restored" : @YES}))
+                        return 1;
+                    continue;
+                }
+                const bool load = line.starts_with("load-driver ");
+                const bool once = line.starts_with("snapshot-once ");
+                const std::string_view prefix = load   ? "load-driver "
+                                                : once ? "snapshot-once "
+                                                       : "snapshot ";
                 if (!line.starts_with(prefix))
                     return 2;
                 uint64_t sequence = 0;
@@ -342,8 +400,28 @@ int main(int argc, char** argv) {
                     !sequence)
                     return 2;
                 @autoreleasepool {
+                    if (load) {
+                        CFStringRef bundle = CFSTR(LOOPZ_ID_BUNDLES_DRIVER_COMBINED);
+                        AudioObjectID object = 0;
+                        UInt32 size = sizeof(object);
+                        AudioObjectPropertyAddress address{
+                            kAudioHardwarePropertyTranslateBundleIDToPlugIn,
+                            kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+                        const auto status =
+                            AudioObjectGetPropertyData(kAudioObjectSystemObject, &address,
+                                                       sizeof(bundle), &bundle, &size, &object);
+                        if (!emit(@{
+                                @"request" : @(sequence),
+                                @"loaded" : @(status == noErr && object != 0)
+                            }))
+                            return 1;
+                        continue;
+                    }
                     std::string failure;
-                    NSDictionary* state = settledSnapshot(failure);
+                    // Readiness owns the retry cadence in the helper. One full
+                    // snapshot avoids settledSnapshot's 100 ms internal polls;
+                    // ordinary safety reads retain their existing settling.
+                    NSDictionary* state = once ? snapshot(failure) : settledSnapshot(failure);
                     NSDictionary* reply =
                         state
                             ? @{@"request" : @(sequence),

@@ -15,9 +15,12 @@ if (variant === "invalid") {
     await S.shot("01-resumed");
 } else {
     await S.expectScreen("recovery");
-    S.expectNotice("An update was interrupted. Recover to continue.");
+    S.expectNotice(
+        "LoopZ is still working or could not confirm how the update ended. Wait a few minutes, then check again.",
+    );
     await S.shot("01-recovery");
-    await S.click(S.T("Recover"));
+    await S.click(S.T("Check again"));
+    await S.click(S.T("Restore and reload"));
     await S.expectScreen("sheet-prepared");
 }
 await S.allow("microphone");

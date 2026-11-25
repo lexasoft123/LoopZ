@@ -32,6 +32,280 @@ const prepared = {
 };
 // [name, snapshot, probe state, editor connected to a live Engine]
 export const screens = [
+    [
+        "check-progress",
+        base("migrating", {
+            busy: true,
+            progress: { phase: "checking-update", elapsed: 12 },
+        }),
+        "",
+        true,
+    ],
+    [
+        "unknown-checked-idle",
+        base(
+            "outcome-unknown",
+            {
+                pendingPhase: "requesting",
+                outcomeUnknown: true,
+                recoveryCheckedIdle: true,
+            },
+            { ok: false, code: "maintenance-timeout" },
+        ),
+        "",
+        true,
+    ],
+    [
+        "helper-unavailable",
+        base(
+            "outcome-unknown",
+            { pendingPhase: "requesting", outcomeUnknown: true },
+            { ok: false, code: "helper-unavailable" },
+        ),
+        "",
+        true,
+    ],
+    [
+        "interrupted",
+        base(
+            "audio-not-ready",
+            { pendingPhase: "prepared", interrupted: true },
+            {
+                ok: false,
+                code: "audio-not-ready",
+                audioDefaultsPreserved: true,
+            },
+        ),
+        "",
+        true,
+    ],
+
+    [
+        "unknown-outcome",
+        base(
+            "recovery-required",
+            {
+                pendingPhase: "requesting",
+                outcomeUnknown: true,
+                failedAttempt: { attemptCount: 1 },
+                steps: stepsOf([
+                    "done",
+                    "done",
+                    "done",
+                    "done",
+                    "waiting",
+                    "pending",
+                    "waiting",
+                ]),
+            },
+            {
+                ok: false,
+                code: "maintenance-timeout",
+                audioDefaultsPreserved: false,
+            },
+        ),
+        "",
+        true,
+    ],
+    [
+        "finish-restoring",
+        base("restore-check-required", {
+            pendingPhase: "prepared",
+            audioRestoreRequired: true,
+            restoreCheckRequired: true,
+            steps: stepsOf([
+                "done",
+                "done",
+                "done",
+                "done",
+                "pending",
+                "pending",
+                "waiting",
+            ]),
+        }),
+        "",
+        true,
+    ],
+    [
+        "activation-defaults-warning",
+        base(
+            "activation-required",
+            {
+                pendingPhase: "prepared",
+                steps: stepsOf(["done", "done", "done", "done", "waiting"]),
+            },
+            {
+                ok: false,
+                activationRequired: true,
+                audioDefaultsPreserved: false,
+            },
+        ),
+        "",
+        true,
+    ],
+    [
+        "complete-defaults-warning",
+        base("complete", {}, { ok: true, audioDefaultsPreserved: false }),
+        "",
+        true,
+    ],
+    [
+        "shared-account-needs-finish",
+        base(
+            "legacy-items-remain",
+            {},
+            { ok: true, sharedSetup: true, legacyItemsRemain: true },
+        ),
+        "account-finish-required",
+        true,
+    ],
+    [
+        "shared-defaults-warning",
+        base(
+            "legacy-items-remain",
+            {},
+            {
+                ok: true,
+                sharedSetup: true,
+                legacyItemsRemain: true,
+                audioDefaultsRestorationCancelled: true,
+            },
+        ),
+        "",
+        true,
+    ],
+    [
+        "audio-restart-required",
+        base(
+            "audio-not-ready",
+            {
+                pendingPhase: "prepared",
+                failedAttempt: { attemptCount: 1 },
+                steps: stepsOf(["done", "done", "done", "done", "waiting"]),
+            },
+            {
+                ok: false,
+                code: "audio-not-ready",
+                restartRequired: true,
+                legacyServicesRestored: true,
+                savedGraphPreserved: true,
+                audioDefaultsPreserved: false,
+            },
+        ),
+        "",
+        true,
+    ],
+    [
+        "audio-unknown-boot",
+        base(
+            "audio-not-ready",
+            {
+                pendingPhase: "requesting",
+                audioRestoreRequired: true,
+                restartCheckAvailable: true,
+                failedAttempt: { attemptCount: 2 },
+            },
+            {
+                ok: false,
+                code: "audio-not-ready",
+                restartRequired: true,
+                legacyServicesRestored: true,
+                savedGraphPreserved: true,
+                audioDefaultsPreserved: false,
+            },
+        ),
+        "",
+        true,
+    ],
+    [
+        "audio-slow-capped",
+        base(
+            "audio-not-ready",
+            {
+                pendingPhase: "requesting",
+                audioRestoreRequired: true,
+                failedAttempt: { attemptCount: 2 },
+                steps: stepsOf(["done", "done", "done", "done", "waiting"]),
+            },
+            {
+                ok: false,
+                code: "audio-not-ready",
+                audioDefaultsPreserved: false,
+            },
+        ),
+        "",
+        true,
+    ],
+    [
+        "legacy-items-remain",
+        base(
+            "legacy-items-remain",
+            {},
+            { ok: true, accountCommitted: true, legacyItemsRemain: true },
+        ),
+        "",
+        true,
+    ],
+    ["restored", base("identity-restored", {}, { ok: true }), "", false],
+    [
+        "rolled-back",
+        base("update-rolled-back", {
+            pendingPhase: "prepared",
+            failedAttempt: {
+                version: 1,
+                cause: "validation device was not visible",
+                attemptCount: 1,
+            },
+        }),
+        "",
+        false,
+    ],
+    [
+        "rollback-debt",
+        base(
+            "legacy-reload-required",
+            {
+                pendingPhase: "requesting",
+                failedAttempt: {
+                    version: 1,
+                    cause: "saved graph reconnecting",
+                    attemptCount: 1,
+                },
+            },
+            { activationRequired: true, rollbackCompleted: true },
+        ),
+        "",
+        false,
+    ],
+    [
+        "retry-cap",
+        base("update-rolled-back", {
+            pendingPhase: "prepared",
+            failedAttempt: {
+                version: 1,
+                cause: "validation device was not visible",
+                attemptCount: 2,
+            },
+        }),
+        "",
+        false,
+    ],
+    [
+        "audio-not-ready",
+        base("audio-not-ready", { pendingPhase: "prepared" }),
+        "",
+        false,
+    ],
+    [
+        "reload-progress",
+        base("migrating", {
+            busy: true,
+            progress: { phase: "audio-restarting", elapsed: 35 },
+            steps: stepsOf(["done", "done", "done", "done", "running"]),
+        }),
+        "",
+        false,
+    ],
     ["required", base("idle"), "identity-migration-required", false],
     [
         "required-device-warning",
@@ -245,7 +519,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const state = () => window.webkit.messageHandlers.loopz.postMessage({version: 1, operation: "state"});
 const fixture = envelope => window.webkit.messageHandlers.fixture.postMessage({operation: "replace-envelope", envelope});
 const commands = () => window.webkit.messageHandlers.fixture.postMessage({operation: "commands"});
-const migrationCommands = async () => (await commands()).filter(command => command.operation === "identity-migration").map(command => command.request);
+const migrationCommands = async () => (await commands()).filter(command => command.operation === "identity-migration" && command.request?.action !== "status").map(command => command.request);
 const button = name => [...document.querySelectorAll("button")].find(item => item.textContent.trim() === name);
 const text = () => document.body.innerText;
 // Click a button only once it is rendered and enabled (optionally inside a named screen):
@@ -348,7 +622,7 @@ check(same((await migrationCommands())[5], {action: "recover", allowActivation: 
 // 5. Login Items approval after commit keeps the editor usable.
 entry = find("login-approval");
 await show(entry[1], entry[2], "login-approval", true);
-check(text().includes("Allow LoopZ in Login Items to start it at login.") && button("Open Login Items") && button("Continue") && button("Keep it off"), "Login Items approval offers settings, Continue and continue without start at login");
+check(text().includes("Allow LoopZ in Login Items to start it at login.") && button("Open Login Items & Extensions") && button("Continue") && button("Keep it off"), "Login Items approval offers settings, Continue and continue without start at login");
 check(!screen("sheet") && text().includes("Routing"), "Login Items approval does not block the routing editor");
 button("Keep it off").click();
 await until(async () => (await migrationCommands()).length === 8);
@@ -367,7 +641,7 @@ for (const name of ["recovered", "failed", "consent-rolled-back", "account-finis
     const entry = structuredClone(find(name));
     entry[1].loginChoice = "off";
     await show(entry[1], entry[2], name);
-    const label = name === "account-finish" ? "Continue" : "Try again";
+    const label = ["account-finish", "recovered"].includes(name) ? "Continue" : "Try again";
     button(label).click();
     await until(async () => (await since(mark)).length === 1);
     const request = (await since(mark))[0];
@@ -405,7 +679,7 @@ await until(async () => (await since(mark)).length === 1);
 const longAsking = {...longAsk, state: "asking-consent", busy: true};
 await fixture({...legacy(longAsking, "identity-migration-required"), identityReplyDelay: 0});
 await sleep(10500);
-check(text().includes("LoopZ is still working. You can check the logs."), "Long Ask shows working progress");
+check(document.querySelector("[data-screen=busy]"), "Long Ask stays busy without a premature warning");
 check(!document.querySelector('[role="alert"]'), "Long Ask has no timeout error while native is busy");
 const longAllowed = {...longAsk, consent: {microphone: "authorized"}};
 await fixture({...legacy(longAllowed, "identity-migration-required"), identityReplyDelay: 0});
@@ -419,7 +693,7 @@ await press("Update LoopZ");
 await until(async () => (await since(mark)).length === 1);
 await fixture({...legacy({...readyLong, state: "migrating", busy: true}, "identity-migration-required"), identityReplyDelay: 0});
 await sleep(10500);
-check(text().includes("LoopZ is still working. You can check the logs."), "Long update shows working progress");
+check(text().includes("Updating audio components. This can take up to a minute."), "Long update shows phase progress");
 check(!document.querySelector('[role="alert"]'), "Long update has no timeout error while native is busy");
 await fixture({...legacy(base_("complete"), "", true), identityReplyDelay: 0});
 await sleep(2100);
@@ -440,14 +714,16 @@ for (const name of ["login-approval", "committed-pending-proof"]) {
     check(!document.querySelector('[role="alert"]'), name + " status success has no error");
     mark += 1;
 }
-// An unanswered request must not leave the sheet locked forever.
+// Display timeout retains ownership until the actual delayed response settles.
 await fixture({...legacy(find("sheet-prepared")[1], "consent-reprompt-expected"), identityReplyDelay: 15});
 await press("Try again");
 await until(async () => (await since(mark)).length === 1);
 await sleep(10300);
 await until(() => document.querySelector('[role="alert"]'));
 check(document.querySelector('[role="alert"]'), "Timeout displays an inline error");
-check(!document.querySelector('.lz-mig-consent button').disabled, "Timeout releases the pending lock");
+check(document.querySelector('.lz-mig-consent button').disabled, "Display timeout retains the actual pending request lock");
+document.querySelector('[role="alert"] button').click();
+check((await since(mark)).length === 1, "A click after display timeout cannot duplicate the pending request");
 check(document.querySelector('[role="alert"]').textContent.includes("Show logs"), "Timeout offers logs");
 window.dispatchEvent(new ErrorEvent("error", {message: "fixture page error"}));
 window.dispatchEvent(new PromiseRejectionEvent("unhandledrejection", {promise: Promise.resolve(), reason: "fixture rejection"}));
@@ -457,6 +733,8 @@ check(pageLogs.some(entry => entry.line.includes("identity request timed out")),
 check(pageLogs.some(entry => entry.line.includes("fixture page error")), "Window error is recorded in AppLog");
 check(pageLogs.some(entry => entry.line.includes("fixture rejection")), "Unhandled rejection is recorded in AppLog");
 await fixture({...legacy(find("sheet-prepared")[1], "consent-reprompt-expected"), identityReplyDelay: 0});
+await until(() => !document.querySelector('.lz-mig-consent button').disabled);
+check(!document.querySelector('.lz-mig-consent button').disabled, "Actual settlement releases the pending request lock");
 document.querySelector('[role="alert"] button').click();
 await until(async () => (await since(mark)).length === 2);
 check((await since(mark))[1].action === "ask", "Retry explicitly sends the failed action again");
@@ -625,7 +903,7 @@ const shots = (language) => `${helpers}
 await until(() => document.querySelector(".lz-window"));
 const live = await state();
 const screens = ${JSON.stringify(screens)};
-const englishTable = ["LoopZ has a new app identity", "Start LoopZ at login.", "Finish updating LoopZ", "Skip for now", "Update LoopZ", "Open Login Items", "Keep it off", "Sign out of", "up to date"];
+const englishTable = ["Checking the update.","LoopZ is still working or could not confirm", "The check finished. You can choose", "Allow LoopZ in System Settings", "The last attempt did not finish", "Audio needs one more reload", "The previous version" + String.fromCharCode(39) + "s files are back","The previous version of LoopZ was put back","Audio is still too slow","Your Mac" + String.fromCharCode(39) + "s default sound devices","LoopZ could not confirm how the update ended","Finish restoring","LoopZ has a new app identity", "Start LoopZ at login.", "Finish updating LoopZ", "Skip for now", "Update LoopZ", "Open Login Items & Extensions", "Keep it off", "Sign out of", "up to date"];
 for (const [name, migration, probe, connected] of screens) {
     const envelope = structuredClone(live);
     envelope.identityMigration = migration;
@@ -634,7 +912,7 @@ for (const [name, migration, probe, connected] of screens) {
     envelope.connection = {connected, ready: connected};
     if (!connected) envelope.snapshot = null;
     await fixture(envelope);
-    const expected = {required: "sheet", "required-device-warning": "sheet", "sheet-denied": "sheet-prepared", "consent-pending": "sheet-prepared", "consent-allowed": "sheet-prepared", "waiver-required": "sheet-prepared"}[name] || name;
+    const expected = {"check-progress":"busy","unknown-checked-idle":"recovery","helper-unavailable":"recovery","interrupted":"audio-not-ready","shared-account-needs-finish":"sheet","unknown-outcome":"recovery","finish-restoring":"rolled-back","activation-defaults-warning":"activation-required","complete-defaults-warning":"success","shared-defaults-warning":"legacy-items-remain","audio-unknown-boot":"audio-not-ready", "audio-restart-required":"audio-not-ready", "audio-slow-capped":"audio-not-ready", "rollback-debt": "rolled-back", "retry-cap": "rolled-back", "reload-progress": "busy", required: "sheet", "required-device-warning": "sheet", "sheet-denied": "sheet-prepared", "consent-pending": "sheet-prepared", "consent-allowed": "sheet-prepared", "waiver-required": "sheet-prepared"}[name] || name;
     await until(() => document.querySelector('[data-screen="' + expected + '"]'));
     await sleep(400);
     ${language === "en" ? "" : `check(!englishTable.some(phrase => text().includes(phrase)), "${language} screen " + name + " has no untranslated table copy");`}
@@ -679,7 +957,7 @@ const consentEnv = (consent, waived, extra = {}) => {
     const envelope = structuredClone(live);
     envelope.installation = installedParts();
     envelope.installation.identityMigrationState = "consent-reprompt-expected";
-    envelope.identityMigration = {version: 1, state: "awaiting-choices", busy: false, loginChoice: "on", legacyLoginKnown: true, requiredConsent: ["microphone", "application-capture"], consent, consentWaived: waived, steps: [], result: {}};
+    envelope.identityMigration = {version: 1, state: "awaiting-choices", pendingPhase: "prepared", busy: false, loginChoice: "on", legacyLoginKnown: true, requiredConsent: ["microphone", "application-capture"], consent, consentWaived: waived, steps: [], result: {}};
     envelope.connection = {connected: false, ready: false};
     envelope.snapshot = null;
     return Object.assign(envelope, extra);

@@ -7,8 +7,33 @@
 #include <exception>
 #include <string>
 #include <vector>
+#include <mutex>
+#include <chrono>
 #include "app_log.hpp"
 namespace loopz::macos {
+// Ephemeral observation only, never a transaction/recovery phase. Status is
+// served on the request queue while the worker is blocked in a bounded probe.
+inline std::mutex audioRestartProgressMutex;
+inline NSDictionary* audioRestartProgressRecord = nil;
+inline std::chrono::steady_clock::time_point audioRestartProgressPublished;
+inline void publishAudioRestartProgress(NSDictionary* progress) {
+    std::lock_guard lock(audioRestartProgressMutex);
+    audioRestartProgressRecord = [progress copy];
+    audioRestartProgressPublished = std::chrono::steady_clock::now();
+}
+inline NSDictionary* audioRestartProgress() {
+    std::lock_guard lock(audioRestartProgressMutex);
+    if (!audioRestartProgressRecord)
+        return @{};
+    NSMutableDictionary* progress = [audioRestartProgressRecord mutableCopy];
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - audioRestartProgressPublished)
+                             .count();
+    progress[@"audioRestartElapsedMs"] =
+        @(std::clamp<int64_t>(elapsed + [progress[@"audioRestartElapsedMs"] longLongValue], 0,
+                              [progress[@"audioRestartBudgetMs"] longLongValue]));
+    return progress;
+}
 // One line of key=value facts from a maintenance reply: the exact code and
 // details an engineer needs, never the raw reply (its diagnostic can be long).
 inline std::string describeMaintenanceResult(NSDictionary* result) {
@@ -16,9 +41,9 @@ inline std::string describeMaintenanceResult(NSDictionary* result) {
         return "no reply";
     std::string out;
     for (NSString* key in @[
-             @"ok", @"code", @"detail", @"stage", @"registrationStatus", @"errorDomain",
-             @"errorCode", @"componentsReplaced", @"activationRequired", @"migrationPending",
-             @"identityMigrationPending", @"maintenancePhase"
+             @"ok", @"code", @"lastStep", @"cause", @"detail", @"stage", @"registrationStatus",
+             @"errorDomain", @"errorCode", @"componentsReplaced", @"activationRequired",
+             @"migrationPending", @"identityMigrationPending", @"maintenancePhase"
          ]) {
         id value = result[key];
         if (!value)
@@ -99,8 +124,11 @@ inline NSDictionary* ingestHelperLog(NSDictionary* result) {
 // acquires busy, waits behind work, or hashes installed components.
 inline NSDictionary* audioMaintenanceRequestAdmission(std::string_view action,
                                                       std::atomic<bool>& busy) {
-    if (action == "status")
-        return @{@"ok" : @YES, @"protocolVersion" : @1};
+    if (action == "status") {
+        NSMutableDictionary* status = [@{@"ok" : @YES, @"protocolVersion" : @1} mutableCopy];
+        [status addEntriesFromDictionary:audioRestartProgress()];
+        return status;
+    }
     if (busy.exchange(true))
         return @{
             @"ok" : @NO,

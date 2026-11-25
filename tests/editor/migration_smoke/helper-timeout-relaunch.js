@@ -10,9 +10,6 @@ await S.native("helper", {
 await S.toPrepared();
 await S.allow("microphone");
 await S.click(S.T("Update LoopZ"));
-await S.expectScreen("failed");
-// Drive the failed screen's forward control (native must accept it), then quit.
-await S.click(S.T("Try again"));
 await S.expectScreen("recovery");
 await S.native("routes", { kinds: ["microphone", "application-capture"] });
 await S.native("helper", { action: "migrate", mode: "ok" });

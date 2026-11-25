@@ -1,0 +1,150 @@
+system/com.apple.AirPlayXPCHelper = {
+	active count = 9
+	path = /System/Library/LaunchDaemons/com.apple.AirPlayXPCHelper.plist
+	type = LaunchDaemon
+	state = running
+
+	program = /usr/libexec/AirPlayXPCHelper
+	arguments = {
+		/usr/libexec/AirPlayXPCHelper
+	}
+
+	default environment = {
+		PATH => /usr/bin:/bin:/usr/sbin:/sbin
+	}
+
+	environment = {
+		OSLogRateLimit => 64
+		MallocSpaceEfficient => 1
+		XPC_SERVICE_NAME => com.apple.AirPlayXPCHelper
+	}
+
+	domain = system
+	minimum runtime = 10
+	base minimum runtime = 10
+	exit timeout = 5
+	runs = 1
+	pid = 779
+	immediate reason = ipc (mach)
+	forks = 0
+	execs = 1
+	initialized = 1
+	trampolined = 1
+	started suspended = 0
+	proxy started suspended = 0
+	checked allocations = 0 (queried = 1)
+	checked allocations reason = no host
+	checked allocations flags = 0x0
+	last exit code = (never exited)
+
+	endpoints = {
+		"com.apple.coremedia.endpoint.xpc" = {
+			port = 0x608c3
+			active = 1
+			managed = 1
+			reset = 0
+			hide = 0
+			watching = 0
+		}
+		"com.apple.coremedia.endpointplaybacksession.xpc" = {
+			port = 0x60e43
+			active = 1
+			managed = 1
+			reset = 0
+			hide = 0
+			watching = 0
+		}
+		"com.apple.coremedia.endpointremotecontrolsession.xpc" = {
+			port = 0x60663
+			active = 1
+			managed = 1
+			reset = 0
+			hide = 0
+			watching = 0
+		}
+		"com.apple.coremedia.endpointpicker.xpc" = {
+			port = 0x60b23
+			active = 0
+			managed = 1
+			reset = 0
+			hide = 0
+			watching = 0
+		}
+		"com.apple.coremedia.bufferedairplayglobalroutingregistry.xpc" = {
+			port = 0x62603
+			active = 0
+			managed = 1
+			reset = 0
+			hide = 0
+			watching = 0
+		}
+		"com.apple.coremedia.samplebufferconsumer.xpc" = {
+			port = 0x71d03
+			active = 1
+			managed = 1
+			reset = 0
+			hide = 0
+			watching = 0
+		}
+		"com.apple.coremedia.endpointmanager.xpc" = {
+			port = 0x71c03
+			active = 1
+			managed = 1
+			reset = 0
+			hide = 0
+			watching = 0
+		}
+		"com.apple.coremedia.endpointstreamaudioengine.xpc" = {
+			port = 0x71b03
+			active = 1
+			managed = 1
+			reset = 0
+			hide = 0
+			watching = 0
+		}
+		"com.apple.coremedia.endpointstream.xpc" = {
+			port = 0x71a03
+			active = 1
+			managed = 1
+			reset = 0
+			hide = 0
+			watching = 0
+		}
+		"com.apple.AirPlayXPCHelper" = {
+			port = 0x71e73
+			active = 1
+			managed = 1
+			reset = 0
+			hide = 0
+			watching = 0
+		}
+	}
+
+	resource coalition = {
+		ID = 864
+		type = resource
+		state = active
+		active count = 1
+		name = com.apple.AirPlayXPCHelper
+	}
+
+	jetsam coalition = {
+		ID = 865
+		type = jetsam
+		state = active
+		active count = 1
+		name = com.apple.AirPlayXPCHelper
+	}
+
+	spawn type = interactive (4)
+	jetsam priority = 40
+	jetsam memory limit (active, soft) = 90 MB
+	jetsam memory limit (inactive, soft) = 90 MB
+	jetsamproperties category = daemon
+	jetsam thread limit = 32
+	cpumon = default
+	exponential throttling grace limit = 10
+	sanitizer flags = 0x0
+
+	properties = supports transactions | supports pressured exit | inferred program | system service | exponential throttling | tle system
+}

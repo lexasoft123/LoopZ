@@ -15,6 +15,48 @@ ROOT = Path(__file__).resolve().parents[1]
 DESKTOP = "native/platform/macos/desktop/"
 # name -> (source, native fixture target, original, replacement)
 MUTATIONS = {
+    "helper_failure_uses_completed_notice": (
+        "identity_account.mm",
+        "identity-editor",
+        'if ([state isEqual:@"legacy-items-remain"] &&',
+        'if (false && [state isEqual:@"legacy-items-remain"] &&',
+    ),
+    "remembered_legacy_refusal_retried": (
+        "identity_account.mm",
+        "identity-editor",
+        "observeOnly = observeOnly || refusedBefore;",
+        "observeOnly = observeOnly || false;",
+    ),
+    "legacy_eperm_becomes_failure": (
+        "login.mm",
+        "login-adapter",
+        "error.code == 1 || error.code == kSMErrorJobNotFound || error.code == 113",
+        "false || error.code == kSMErrorJobNotFound || error.code == 113",
+    ),
+    "healthy_completion_keeps_pending": (
+        "identity_account.mm",
+        "identity-editor",
+        'op_.checkpoint(@"E6-retirement-recorded");\n    std::filesystem::remove(op_.pending);',
+        'op_.checkpoint(@"E6-retirement-recorded");\n    if (remains) std::filesystem::remove(op_.pending);',
+    ),
+    "recover_ok_becomes_failed": (
+        "identity_account.mm",
+        "identity-editor",
+        'NSString* state = ok ? @"identity-restored" : result[@"code"] ?: @"failed";',
+        'NSString* state = result[@"code"] ?: @"failed";',
+    ),
+    "rollback_choice_gate_removed": (
+        "identity_account.mm",
+        "identity-editor",
+        "if (failedAttempt && !recovery &&",
+        "if (false && failedAttempt && !recovery &&",
+    ),
+    "rollback_retry_cap_removed": (
+        "identity_account.mm",
+        "identity-editor",
+        'if (failedAttempt && !recovery &&\n        ([failedAttempt[@"attemptCount"] integerValue] >= 2',
+        'if (failedAttempt && !recovery &&\n        ([failedAttempt[@"attemptCount"] integerValue] >= 200',
+    ),
     "missing_registration_intent": (
         "identity_account.mm",
         "identity-editor",
@@ -36,8 +78,8 @@ MUTATIONS = {
     "waiver_applies_to_other_kind": (
         "identity_account.mm",
         "identity-editor",
-        '![model_[@"consentWaived"][kind] isEqual:@YES]',
-        '![model_[@"consentWaived"] count]',
+        '![model_[@"consentWaived"][kind] isEqual:@YES])\n            [missing addObject:kind];',
+        '![model_[@"consentWaived"] count])\n            [missing addObject:kind];',
     ),
     "consent_gate_removed": (
         "identity_account.mm",
@@ -54,8 +96,8 @@ MUTATIONS = {
     "legacy_login_not_retired": (
         "identity_account.mm",
         "identity-editor",
-        "if (op_.loginStatus(true) != 0)",
-        "if (false && op_.loginStatus(true) != 0)",
+        "op_.loginChange(true, false);",
+        "(void)0;",
     ),
     "final_helper_result_replayed": (
         "identity_account.mm",
@@ -219,7 +261,12 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--build", type=Path, default=ROOT / "build/release")
     parser.add_argument("--output", type=Path, default=ROOT / "artifacts/wp6-review-mutations")
+    parser.add_argument("--only", nargs="+", choices=sorted(MUTATIONS))
     args = parser.parse_args()
+    if args.only:
+        selected = {name: MUTATIONS[name] for name in args.only}
+        MUTATIONS.clear()
+        MUTATIONS.update(selected)
     args.output.mkdir(parents=True, exist_ok=True)
     sources = {name: ROOT / DESKTOP / name for name, *_ in MUTATIONS.values()}
     originals = {name: path.read_bytes() for name, path in sources.items()}

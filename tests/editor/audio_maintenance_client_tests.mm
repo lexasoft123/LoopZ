@@ -1,7 +1,10 @@
 #include "../../native/platform/macos/desktop/audio_maintenance_client_testing.hpp"
 #include <cassert>
+#include "../../native/platform/macos/desktop/audio_maintenance.hpp"
+#include "../../native/platform/macos/desktop/audio_maintenance_service.hpp"
 #include <chrono>
 #include <vector>
+#include <cmath>
 using namespace loopz::macos;
 
 namespace loopz::macos {
@@ -89,6 +92,8 @@ struct Fixture {
         };
         ops.exchange = [this](NSString* action, double start, double operation,
                               const std::function<void()>& started) -> NSDictionary* {
+            if (start == 1.0)
+                return @{@"ok" : @YES}; // Concurrent progress poll.
             assert(start >= 12.0 && start <= 15.0);
             if ([action isEqual:@"status"]) {
                 assert(operation == 0);
@@ -99,7 +104,7 @@ struct Fixture {
                                @"detail" : @"Audio maintenance request was rejected."};
             }
             ++actions;
-            assert(operation == 150);
+            assert(operation == audioMaintenanceOperationTimeout);
             assert(
                 [requestAudioMaintenance(@"status", ops)[@"maintenancePhase"] isEqual:@"checking"]);
             started();
@@ -293,6 +298,62 @@ void registrationRecovery() {
         assert([failure[@"errorDomain"] isEqual:@"SMAppServiceErrorDomain"]);
     }
 }
+void longRestartTransport() {
+    Fixture f;
+    int waits = 0, started = 0;
+    double fakeSeconds = 0;
+    std::function<void(NSDictionary*)> completion;
+    AudioMaintenanceTransport transport;
+    transport.activate = [](const auto&) {};
+    transport.cancel = [] {};
+    transport.send = [&](NSString* action, const std::function<void(NSDictionary*)>& reply) {
+        if ([action isEqual:@"status"])
+            reply(@{@"ok" : @YES});
+        else
+            completion = reply;
+    };
+    transport.wait = [&](dispatch_semaphore_t done, double allowance) {
+        if (++waits == 1)
+            return dispatch_semaphore_wait(done, DISPATCH_TIME_NOW) != 0;
+        fakeSeconds += 720; // Ten-minute readiness plus rollback, without wall-clock waiting.
+        if (fakeSeconds > allowance)
+            return true;
+        completion(@{@"ok" : @NO, @"code" : @"audio-not-ready"});
+        return dispatch_semaphore_wait(done, DISPATCH_TIME_NOW) != 0;
+    };
+    f.ops.exchange = [&](NSString* action, double start, double operation,
+                         const auto& accepted) -> NSDictionary* {
+        if ([action isEqual:@"status"] && start == 1.0)
+            return @{
+                @"ok" : @YES,
+                @"maintenancePhase" : @"audio-restarting",
+                @"audioRestartElapsedMs" : @300000,
+                @"audioRestartDeadlineMs" : @600000,
+                @"audioRestartBudgetMs" : @600000
+            };
+        if ([action isEqual:@"status"])
+            return @{@"ok" : @YES};
+        return exchangeAudioMaintenance(
+            action, start, operation,
+            [&] {
+                accepted();
+                ++started;
+                auto status = requestAudioMaintenance(@"status", f.ops);
+                assert([status[@"maintenancePhase"] isEqual:@"audio-restarting"]);
+                assert([status[@"audioRestartElapsedMs"] isEqual:@300000]);
+                assert([status[@"audioRestartDeadlineMs"] isEqual:@600000]);
+            },
+            transport);
+    };
+    const auto result = requestAudioMaintenance(@"migrate", f.ops);
+    assert([result[@"code"] isEqual:@"audio-not-ready"]);
+    assert(started == 1 && waits == 2 && fakeSeconds == 720);
+    // The diagnostic CLI can own the request in another app process. The
+    // editor still discovers helper progress through the shared install lock.
+    f.locked = true;
+    assert([requestAudioMaintenance(@"status", f.ops)[@"maintenancePhase"]
+        isEqual:@"audio-restarting"]);
+}
 void transportDeadlines() {
     // Exercise the production semaphore/deadline logic with fake XPC delivery.
     // No real Mach service, launchd job, SMAppService or audio is touched.
@@ -365,6 +426,48 @@ void transportDeadlines() {
         auto result = exchangeAudioMaintenance(@"status", 0.01, 0, [] {}, transport);
         assert([result[@"code"] isEqual:@"helper-unavailable"]);
     }
+    // A read-only identity-status check is not an uncertain mutation: when no helper ever
+    // answers (never replies, or cannot launch) the user must be told the helper cannot
+    // start, not to wait; a helper that answered the start probe but then stalls is slow.
+    for (int scenario = 0; scenario < 4; ++scenario) {
+        AudioMaintenanceTransport transport;
+        int started = 0;
+        std::function<void()> invalidated;
+        transport.activate = [&](const auto& callback) {
+            invalidated = callback;
+        };
+        transport.cancel = [] {};
+        transport.send = [&](NSString* action, const std::function<void(NSDictionary*)>& reply) {
+            if (scenario == 0)
+                return; // Registered, never replies.
+            if (scenario == 1) {
+                invalidated();
+                return;
+            } // Unlaunchable.
+            if ([action isEqual:@"status"]) {
+                reply(@{@"ok" : @NO, @"detail" : @"Audio maintenance request was rejected."});
+                return;
+            }
+            if (scenario == 2)
+                return; // Responding helper, read-only check stalls.
+            reply(@{@"ok" : @YES, @"identityMachineMigrated" : @YES});
+        };
+        NSDictionary* result = exchangeAudioMaintenance(
+            @"identity-status", 0.02, 0.04,
+            [&] {
+                ++started;
+            },
+            transport);
+        if (scenario < 2) {
+            assert([result[@"code"] isEqual:@"helper-unavailable"]);
+            assert(started == 0);
+        } else if (scenario == 2) {
+            assert([result[@"code"] isEqual:@"maintenance-timeout"]);
+            assert(started == 1);
+        } else {
+            assert([result[@"ok"] isEqual:@YES]);
+        }
+    }
 
     Fixture f;
     f.ops.exchange = [](NSString* action, double, double, const auto&) -> NSDictionary* {
@@ -377,8 +480,136 @@ void transportDeadlines() {
     assert(!f.service.unregistrations); // Never replay an uncertain mutation.
 }
 } // namespace
-int main() {
+int main(int argc, char** argv) {
     @autoreleasepool {
+        const auto stale = @{@"state" : @"update-rolled-back", @"result" : @{@"ok" : @YES}};
+        for (NSString* action in @[ @"continue", @"recover" ]) {
+            assert([audioMaintenanceFreshDiagnosticResult(action, stale, 7, 7)[@"code"]
+                isEqual:@"identity-helper-not-invoked"]);
+            assert([audioMaintenanceFreshDiagnosticResult(action, stale, 7, 8) isEqual:stale]);
+        }
+        assert([audioMaintenanceFreshDiagnosticResult(@"prepare", stale, 7, 7) isEqual:stale]);
+        const auto before = audioMaintenanceDiagnosticEvidence(
+            @{@"state" : @"committed"},
+            @{@"pending" : @YES});
+        const auto after = audioMaintenanceDiagnosticEvidence(
+            @{@"state" : @"complete",
+              @"legacyRetirement" : @{@"helper" : @"retired"}},
+            @{@"pending" : @NO});
+        assert(audioMaintenanceAccountAdvanced(before, after));
+        assert(!audioMaintenanceAccountAdvanced(before, before));
+        const auto plistBytes = [](NSDictionary* content) {
+            return [NSPropertyListSerialization dataWithPropertyList:content
+                                                              format:NSPropertyListBinaryFormat_v1_0
+                                                             options:0
+                                                               error:nil];
+        };
+        const auto saved = audioMaintenanceAccountContentHash(plistBytes(@{
+            @"phase" : @"committed",
+            @"created" : @1,
+            @"lastAttempt" : @2,
+            @"legacyRetirement" : @{@"setup" : @{@"status" : @"pending", @"durationMs" : @10}}
+        }));
+        const auto resaved = audioMaintenanceAccountContentHash(plistBytes(@{
+            @"phase" : @"committed",
+            @"created" : @50,
+            @"lastAttempt" : @60,
+            @"legacyRetirement" : @{@"setup" : @{@"status" : @"pending", @"durationMs" : @999}}
+        }));
+        assert([saved isEqual:resaved]);
+        const auto refusalA = audioMaintenanceAccountContentHash(plistBytes(@{
+            @"lastResult" : @{
+                @"code" : @"audio-not-ready",
+                @"ok" : @NO,
+                @"restartRequired" : @NO,
+                @"cause" : @"OS error A",
+                @"detail" : @"old"
+            }
+        }));
+        const auto refusalB = audioMaintenanceAccountContentHash(plistBytes(@{
+            @"lastResult" : @{
+                @"code" : @"audio-not-ready",
+                @"ok" : @NO,
+                @"restartRequired" : @NO,
+                @"cause" : @"OS error B",
+                @"detail" : @"new"
+            }
+        }));
+        assert([refusalA isEqual:refusalB]);
+        assert(![refusalA
+            isEqual:audioMaintenanceAccountContentHash(plistBytes(@{
+                @"lastResult" :
+                    @{@"code" : @"audio-not-ready", @"ok" : @NO, @"restartRequired" : @YES}
+            }))]);
+        assert(!audioMaintenanceAccountContentHash(plistBytes((id) @"top-level scalar")));
+        assert(!audioMaintenanceAccountContentHash(plistBytes(@{@"invalid" : @(NAN)})));
+        char filename[] = "/tmp/loopz-account-content-XXXXXX";
+        int file = mkstemp(filename);
+        assert(file >= 0);
+        close(file);
+        NSData* originalBytes = plistBytes(@{@"phase" : @"committed", @"created" : @1});
+        assert([originalBytes writeToFile:@(filename) atomically:YES]);
+        NSString* firstSave = audioMaintenanceAccountFileEvidence(filename);
+        struct stat firstInfo{};
+        assert(!stat(filename, &firstInfo));
+        NSData* secondBytes = plistBytes(@{@"phase" : @"committed", @"created" : @999999});
+        assert([secondBytes writeToFile:@(filename) atomically:YES]);
+        struct stat secondInfo{};
+        assert(!stat(filename, &secondInfo) && firstInfo.st_ino != secondInfo.st_ino);
+        assert([firstSave isEqual:audioMaintenanceAccountFileEvidence(filename)]);
+        NSData* pendingA = plistBytes(@{
+            @"phase" : @"committed",
+            @"lastResult" : @{@"code" : @"refused", @"ok" : @NO, @"cause" : @"first error"}
+        });
+        assert([pendingA writeToFile:@(filename) atomically:YES]);
+        NSString* refusalFile = audioMaintenanceAccountFileEvidence(filename);
+        NSData* pendingB = plistBytes(@{
+            @"phase" : @"committed",
+            @"lastResult" : @{@"code" : @"refused", @"ok" : @NO, @"cause" : @"second error"}
+        });
+        assert([pendingB writeToFile:@(filename) atomically:YES]);
+        assert([refusalFile isEqual:audioMaintenanceAccountFileEvidence(filename)]);
+        int interruptedReads = 0;
+        assert([refusalFile isEqual:audioMaintenanceAccountFileEvidence(
+                                        filename,
+                                        [&](int fd, void* buffer, size_t size) -> ssize_t {
+                                            if (!interruptedReads++) {
+                                                errno = EINTR;
+                                                return -1;
+                                            }
+                                            return read(fd, buffer, size);
+                                        })] &&
+               interruptedReads >= 2);
+        unlink(filename);
+        assert([audioMaintenanceAccountFileEvidence(filename) isEqual:@"missing"]);
+        assert([audioMaintenanceAccountFileEvidence("/dev/null") isEqual:@"unreadable"]);
+
+        const auto unchanged = audioMaintenanceDiagnosticEvidence(
+            @{@"state" : @"retirement-pending",
+              @"result" : @{@"detail" : @"rewritten"}},
+            @{@"pending" : resaved});
+        const auto original = audioMaintenanceDiagnosticEvidence(
+            @{@"state" : @"retirement-pending",
+              @"result" : @{@"detail" : @"old"}},
+            @{@"pending" : saved});
+        assert(!audioMaintenanceAccountAdvanced(original, unchanged));
+        assert([audioMaintenanceFreshDiagnosticResult(
+            @"continue", @{@"state" : @"retirement-pending"}, 7, 7,
+            audioMaintenanceAccountAdvanced(original, unchanged))[@"code"]
+            isEqual:@"identity-helper-not-invoked"]);
+        assert(![saved
+            isEqual:audioMaintenanceAccountContentHash(plistBytes(@{@"phase" : @"complete"}))]);
+        const auto complete = @{@"state" : @"complete", @"result" : @{@"ok" : @YES}};
+        assert([audioMaintenanceFreshDiagnosticResult(
+            @"continue", complete, 7, 7, audioMaintenanceAccountAdvanced(before, after))
+            isEqual:complete]);
+        assert([audioMaintenanceFreshDiagnosticResult(
+            @"continue", complete, 7, 7, audioMaintenanceAccountAdvanced(before, before))[@"code"]
+            isEqual:@"identity-helper-not-invoked"]);
+        if (argc == 2 && std::string_view(argv[1]) == "--long-restart-fixture") {
+            longRestartTransport();
+            return 0;
+        }
         for (NSString* action in @[ @"status", @"install", @"update", @"repair", @"activate" ]) {
             auto message = audioMaintenanceMessage(action);
             assert(xpc_dictionary_get_count(message) == 2);
@@ -432,6 +663,7 @@ int main() {
         assert(audioMaintenanceReply(reply, 501) == nil);
         registrationRecovery();
         transportDeadlines();
+        longRestartTransport();
         std::puts("PASS: v1 helper liveness, bounded recovery, approval, progress and deadlines");
     }
 }

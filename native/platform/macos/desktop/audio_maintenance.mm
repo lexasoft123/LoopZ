@@ -17,6 +17,8 @@
 #include <CoreAudio/CoreAudio.h>
 #include <libproc.h>
 #include <sys/proc_info.h>
+#include <sys/proc.h>
+#include <sys/sysctl.h>
 #include <sys/file.h>
 #include <dirent.h>
 #include <sys/stat.h>
@@ -32,6 +34,8 @@
 #include <optional>
 #include <set>
 #include <thread>
+#include <tuple>
+#include <mach/mach_time.h>
 
 namespace loopz::macos {
 namespace {
@@ -50,6 +54,114 @@ thread_local bool identitySetupRetirementPending = false;
 thread_local bool identityMachineCleanupPending = false;
 thread_local bool identityDefaultsQuarantined = false;
 thread_local bool identityDefaultsAttempted = false;
+thread_local bool identityDefaultsCancelled = false;
+thread_local std::optional<std::chrono::steady_clock::time_point> audioClientStarted;
+thread_local int64_t audioClientWallStart = 0;
+thread_local std::chrono::milliseconds audioClientBudget{600000};
+thread_local std::chrono::steady_clock::time_point audioRequestStarted;
+thread_local bool audioReloadSignalled = false, audioRecoveryObservation = false;
+thread_local unsigned audioReloadGeneration = 0;
+thread_local std::chrono::milliseconds audioObservedReady{0};
+thread_local std::chrono::milliseconds audioPreReloadWait{0};
+thread_local bool audioMeasuringWait = false;
+thread_local std::string audioBootSessionId;
+thread_local bool audioRequestActive = false;
+void saveIdentityMarker(const fs::path&, NSDictionary*);
+void removeIdentityMarker(const fs::path&);
+std::string readAudioBootSession() {
+    if (fixture)
+        return fixture->bootSession ? fixture->bootSession() : "fixture-boot-A";
+    char value[64]{};
+    size_t length = sizeof(value);
+    if (sysctlbyname("kern.bootsessionuuid", value, &length, nullptr, 0) || !length ||
+        length > sizeof(value))
+        throw AudioNotReady("The current Mac startup could not be verified. Try again later.");
+    NSString* normalized = [[NSUUID alloc] initWithUUIDString:@(value)].UUIDString;
+    if (!normalized)
+        throw AudioNotReady("The current Mac startup identity is invalid.");
+    return normalized.UTF8String;
+}
+bool audioMarkerFromEarlierBoot(const fs::path& path, NSDictionary* marker) {
+    if ([marker[@"bootSession"] isKindOfClass:NSString.class])
+        return ![marker[@"bootSession"] isEqual:@(audioBootSessionId.c_str())];
+    timeval boot{};
+    size_t size = sizeof(boot);
+    struct stat info{};
+    const bool known = fixture ? (fixture->bootTime && (boot.tv_sec = fixture->bootTime()) > 0)
+                               : !sysctlbyname("kern.boottime", &boot, &size, nullptr, 0);
+    if (known && boot.tv_sec > 0 && !lstat(path.c_str(), &info) &&
+        info.st_mtimespec.tv_sec < boot.tv_sec)
+        return true;
+    // Upgrade a legacy/future-dated marker once; wall-clock skew must not keep
+    // it bound to every future boot. Subsequent checks use the boot UUID.
+    NSMutableDictionary* upgraded = [marker mutableCopy];
+    upgraded[@"bootSession"] = @(audioBootSessionId.c_str());
+    saveIdentityMarker(path, upgraded);
+    return false;
+}
+using AudioProgressStage =
+    std::tuple<std::chrono::steady_clock::time_point, int64_t, std::chrono::milliseconds>;
+thread_local std::optional<AudioProgressStage> audioProgressStage;
+auto audioNow() {
+    return fixture && fixture->audioNow ? fixture->audioNow() : std::chrono::steady_clock::now();
+}
+struct PreReloadAudioWait {
+    bool owner{!audioMeasuringWait};
+    std::chrono::steady_clock::time_point start{audioNow()};
+    PreReloadAudioWait() {
+        audioMeasuringWait = true;
+    }
+    ~PreReloadAudioWait() {
+        if (owner) {
+            if (!audioReloadSignalled)
+                audioPreReloadWait += std::max(
+                    0ms, std::chrono::duration_cast<std::chrono::milliseconds>(audioNow() - start));
+            audioMeasuringWait = false;
+        }
+    }
+};
+auto audioRequestRemaining() {
+    return std::max(0ms, std::chrono::duration_cast<std::chrono::milliseconds>(audioRequestStarted +
+                                                                               840s - audioNow()));
+}
+std::chrono::milliseconds audioClientRemainingBudget() {
+    if (!audioClientStarted) {
+        audioClientStarted = audioNow();
+        audioClientBudget = std::min(600000ms, audioRequestRemaining());
+        audioClientWallStart = static_cast<int64_t>(NSDate.date.timeIntervalSince1970 * 1000);
+    }
+    return std::max(0ms, std::chrono::duration_cast<std::chrono::milliseconds>(
+                             *audioClientStarted + audioClientBudget - audioNow()));
+}
+int64_t publishAudioClientProgress(bool waiting = false) {
+    audioClientRemainingBudget();
+    const auto start = audioProgressStage ? std::get<0>(*audioProgressStage) : *audioClientStarted;
+    const auto wall = audioProgressStage ? std::get<1>(*audioProgressStage) : audioClientWallStart;
+    const auto budget =
+        audioProgressStage ? std::get<2>(*audioProgressStage).count() : audioClientBudget.count();
+    const auto elapsed =
+        std::chrono::duration_cast<std::chrono::milliseconds>(audioNow() - start).count();
+    if (!audioReloadSignalled && (!waiting || elapsed < 3000))
+        return elapsed;
+    publishAudioRestartProgress(@{
+        @"maintenancePhase" : @"audio-restarting",
+        @"audioRestartElapsedMs" : @(elapsed),
+        @"audioRestartStartedMs" : @(wall),
+        @"audioRestartDeadlineMs" : @(wall + budget),
+        @"audioRestartBudgetMs" : @(budget)
+    });
+    return elapsed;
+}
+struct AudioClientProgressWindow {
+    std::optional<AudioProgressStage> previous{audioProgressStage};
+    explicit AudioClientProgressWindow(std::chrono::milliseconds budget) {
+        audioProgressStage = AudioProgressStage{
+            audioNow(), static_cast<int64_t>(NSDate.date.timeIntervalSince1970 * 1000), budget};
+    }
+    ~AudioClientProgressWindow() {
+        audioProgressStage = previous;
+    }
+};
 uid_t installOwner() {
     return fixture ? geteuid() : 0;
 }
@@ -246,7 +358,17 @@ void saveSessionContext(NSDictionary* record) {
     syncAudioTree(support / "maintenance-session.plist");
 }
 SessionCommandResult command(std::vector<std::string> args, bool checked = true,
-                             std::chrono::milliseconds timeout = 10s) {
+                             std::chrono::milliseconds timeout = 10s,
+                             SessionCommandBudget budget = SessionCommandBudget::Ordinary) {
+    if (audioRequestActive) {
+        const auto headroom = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  audioRequestStarted + 880s - audioNow()) -
+                              3s;
+        if (headroom <= 0ms)
+            throw AudioNotReady(
+                "Audio recovery reached its reply deadline; recovery files were retained.");
+        timeout = std::min(timeout, headroom);
+    }
     if (fixture) {
         auto result = fixture->command(args, false);
         if (checked && result.exitCode)
@@ -256,7 +378,11 @@ SessionCommandResult command(std::vector<std::string> args, bool checked = true,
     SessionCommandResult result;
     try {
         result = sessionCommand(args, timeout, nullptr, SessionCommandOutput::Combined,
-                                32 * 1024 * 1024);
+                                32 * 1024 * 1024, SessionCommandResponsibility::Inherit, budget);
+    } catch (const SessionCommandError& error) {
+        const auto message = "Audio maintenance: " + fs::path(args.front()).filename().string() +
+                             ": " + error.what();
+        throw SessionCommandError(error.failure, message.c_str(), error.launched);
     } catch (const std::runtime_error& error) {
         throw std::runtime_error("Audio maintenance: " +
                                  fs::path(args.front()).filename().string() + ": " + error.what());
@@ -404,6 +530,30 @@ Process identity(pid_t pid) {
             "An audio process identity could not be verified.");
     return {pid, info.pbi_uid, info.pbi_start_tvsec, info.pbi_start_tvusec, path};
 }
+Process coreAudio();
+std::optional<AirPlayRestartProcess> airPlayProcess();
+bool processIdentityMatches(const Process& expected) {
+    if (fixture) {
+        const auto observed = fixture->processIdentity ? fixture->processIdentity(expected.pid)
+                              : expected.path == "/usr/libexec/AirPlayXPCHelper"
+                                  ? airPlayProcess()
+                                  : std::optional(AirPlayRestartProcess{
+                                        expected.pid, expected.uid, coreAudio().seconds,
+                                        expected.microseconds, expected.path});
+        return observed && Process{observed->pid, observed->uid, observed->seconds,
+                                   observed->microseconds, observed->path} == expected;
+    }
+    return identity(expected.pid) == expected;
+}
+bool coreAudioProcessIsAlive(const Process& expected) {
+    if (!processIdentityMatches(expected))
+        return false;
+    if (fixture)
+        return fixture->coreAudioAlive ? fixture->coreAudioAlive() : true;
+    proc_bsdinfo info{};
+    return proc_pidinfo(expected.pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) == sizeof(info) &&
+           info.pbi_status != SZOMB && processIdentityMatches(expected);
+}
 std::vector<pid_t> pids() {
     const int bytes = proc_listallpids(nullptr, 0);
     require(bytes > 0 && bytes <= 1000000, "Audio process enumeration failed.");
@@ -417,7 +567,10 @@ std::vector<pid_t> pids() {
 }
 Process coreAudio() {
     if (fixture)
-        return {1, geteuid(), 1, 0, "fixture-core-audio"};
+        return {1, geteuid(),
+                fixture->coreAudioGeneration ? fixture->coreAudioGeneration()
+                                             : 1 + fixture->coreAudioReloads,
+                0, "fixture-core-audio"};
     std::optional<Process> found;
     for (const auto pid : pids()) {
         char path[PROC_PIDPATHINFO_MAXSIZE]{};
@@ -431,8 +584,396 @@ Process coreAudio() {
         require(!found, "Core Audio identity is ambiguous.");
         found = candidate;
     }
-    require(found.has_value(), "Core Audio is not available. Try audio repair after signing in.");
+    if (!found)
+        throw AudioNotReady(
+            "Core Audio is not available yet. Its pending restart will not be repeated.");
     return *found;
+}
+std::optional<AirPlayRestartProcess> airPlayProcess() {
+    if (fixture && fixture->airPlayObservation) {
+        const auto observation = fixture->airPlayObservation();
+        return observation ? checkedAirPlayObservation(*observation, kSecCodeStatusPlatform)
+                           : std::nullopt;
+    }
+    if (fixture)
+        return fixture->airPlayProcess ? fixture->airPlayProcess() : std::nullopt;
+    std::optional<AirPlayRestartProcess> found;
+    for (const auto pid : pids()) {
+        char path[PROC_PIDPATHINFO_MAXSIZE]{};
+        if (proc_pidpath(pid, path, sizeof(path)) <= 0 ||
+            std::string_view(path) != "/usr/libexec/AirPlayXPCHelper")
+            continue;
+        const auto process = identity(pid);
+        if (process.uid != 0)
+            continue;
+        require(!found, "AirPlay helper identity is ambiguous.");
+        SecCodeRef code = nullptr;
+        SecRequirementRef requirement = nullptr;
+        CFDictionaryRef information = nullptr;
+        auto status = SecRequirementCreateWithString((__bridge CFStringRef)
+                                                         @(airPlaySigningRequirement.data()),
+                                                     kSecCSDefaultFlags, &requirement);
+        NSDictionary* attributes = @{(__bridge NSString*)kSecGuestAttributePid : @(pid)};
+        if (!status)
+            status = SecCodeCopyGuestWithAttributes(nullptr, (__bridge CFDictionaryRef)attributes,
+                                                    kSecCSDefaultFlags, &code);
+        if (!status)
+            status = SecCodeCheckValidity(code, kSecCSStrictValidate, requirement);
+        if (!status)
+            status = SecCodeCopySigningInformation(code, kSecCSDynamicInformation, &information);
+        NSDictionary* signing = information ? (__bridge NSDictionary*)information : nil;
+        NSNumber* flags = signing[(__bridge NSString*)kSecCodeInfoStatus];
+        const bool signatureValid = !status && [flags isKindOfClass:NSNumber.class];
+        const unsigned dynamicFlags =
+            [flags isKindOfClass:NSNumber.class] ? flags.unsignedIntValue : 0;
+        if (information)
+            CFRelease(information);
+        if (code)
+            CFRelease(code);
+        if (requirement)
+            CFRelease(requirement);
+        const auto job =
+            command({"/bin/launchctl", "print", "system/com.apple.AirPlayXPCHelper"}, false, 2s);
+        const auto after = identity(pid);
+        const auto observed = checkedAirPlayObservation(
+            {{pid, process.uid, process.seconds, process.microseconds, process.path},
+             {after.pid, after.uid, after.seconds, after.microseconds, after.path},
+             signatureValid,
+             dynamicFlags,
+             job.exitCode ? "" : job.output},
+            kSecCodeStatusPlatform);
+        require(observed.has_value(),
+                "The AirPlay helper failed its signing, launchd or process identity checks.");
+        found = observed;
+    }
+    return found;
+}
+struct AirPlayRestartTrace {
+    std::optional<AirPlayRestartProcess> previous;
+    std::chrono::steady_clock::time_point begun{std::chrono::steady_clock::now()};
+};
+AirPlayRestartTrace restartAirPlayBeforeCoreAudio() {
+    AirPlayRestartTrace trace;
+    // A surviving AirPlay helper can multiply registrations across coreaudiod
+    // replacements: https://github.com/openai/codex/issues/58484 . Reset it
+    // before Core Audio so its cleanup burst is not left in the new daemon.
+    // Any active AirPlay stream is interrupted by this explicitly chosen reload.
+    try {
+        trace.previous = airPlayProcess();
+        if (!trace.previous)
+            return trace;
+        const auto signal = [&](int value) {
+            const auto current = airPlayProcess();
+            require(
+                current && *current == *trace.previous && airPlayRestartAllowed(*current),
+                "The AirPlay helper did not pass its Apple platform and launchd identity checks.");
+            if (fixture && fixture->airPlayBeforeSignal)
+                fixture->airPlayBeforeSignal();
+            require(processIdentityMatches({current->pid, current->uid, current->seconds,
+                                            current->microseconds, current->path}),
+                    "AirPlay helper changed immediately before signaling.");
+            return fixture ? fixture->airPlaySignal && fixture->airPlaySignal(*current, value)
+                           : kill(current->pid, value) == 0;
+        };
+        require(signal(SIGTERM), "The AirPlay helper could not be asked to stop.");
+        const auto same = [&] {
+            if (fixture) {
+                const auto current = airPlayProcess();
+                return current && *current == *trace.previous;
+            }
+            try {
+                return identity(trace.previous->pid) ==
+                       Process{trace.previous->pid, trace.previous->uid, trace.previous->seconds,
+                               trace.previous->microseconds, trace.previous->path};
+            } catch (...) {
+                return false;
+            }
+        };
+        const auto deadline = std::chrono::steady_clock::now() + (fixture ? 2ms : 2s);
+        while (same() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(fixture ? 1ms : 100ms);
+        if (same())
+            require(signal(SIGKILL), "The AirPlay helper did not stop within its restart bound.");
+        const auto killed = std::chrono::steady_clock::now() + (fixture ? 2ms : 1s);
+        while (same() && std::chrono::steady_clock::now() < killed)
+            std::this_thread::sleep_for(fixture ? 1ms : 50ms);
+        if (same())
+            throw std::runtime_error(
+                "The AirPlay helper is still stopping; continuing Core Audio recovery.");
+    } catch (const std::exception& error) {
+        AppLog::shared().warn("helper",
+                              "AirPlayXPCHelper restart warning: " + AppLog::redact(error.what()));
+    }
+    return trace;
+}
+void logAirPlayRestart(const AirPlayRestartTrace& trace) {
+    std::string current = "not running";
+    try {
+        const auto process = airPlayProcess();
+        if (process && airPlayRestartAllowed(*process))
+            current = std::to_string(process->pid);
+    } catch (const std::exception& error) {
+        AppLog::shared().warn("helper", "AirPlayXPCHelper observation warning: " +
+                                            AppLog::redact(error.what()));
+    }
+    AppLog::shared().info(
+        "helper", "AirPlayXPCHelper restart " +
+                      (trace.previous ? std::to_string(trace.previous->pid) : "not running") +
+                      " -> " + current + ", elapsed " +
+                      std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                         std::chrono::steady_clock::now() - trace.begun)
+                                         .count()) +
+                      " ms");
+}
+uint64_t audioDeferralNow() {
+    if (fixture)
+        return std::max<int64_t>(
+            0, std::chrono::duration_cast<std::chrono::milliseconds>(audioNow().time_since_epoch())
+                   .count());
+    return audioProductionDeferralNow();
+}
+struct AudioDeferrals {
+    NSInteger count{0};
+    uint64_t resetAt{0}, deferredAt{0};
+    bool present{false}, invalid{false};
+    NSInteger refusals{0}, resets{0};
+};
+void unlinkAudioDeferral(const struct stat& info) {
+    if (fixture && fixture->deferralUnlink)
+        fixture->deferralUnlink();
+    const int parent = open(support.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat directory{};
+    const bool safe = parent >= 0 && !fstat(parent, &directory) && S_ISDIR(directory.st_mode) &&
+                      directory.st_uid == installOwner() && !(directory.st_mode & 0022);
+    const bool removed = safe && !unlinkat(parent, "audio-restart-deferrals.plist",
+                                           S_ISDIR(info.st_mode) ? AT_REMOVEDIR : 0);
+    if (parent >= 0)
+        close(parent);
+    require(removed, "The unsafe audio reset guidance could not be removed.");
+}
+bool clearAudioDeferrals(bool success = false) noexcept {
+    try {
+        const auto path = support / "audio-restart-deferrals.plist";
+        struct stat info{};
+        if (lstat(path.c_str(), &info)) {
+            require(errno == ENOENT, "Audio reset guidance could not be inspected.");
+            return true;
+        }
+        const auto owner = fixture && fixture->installedEntryOwner
+                               ? fixture->installedEntryOwner(path, info.st_uid)
+                               : info.st_uid;
+        const auto rootOwner =
+            fixture && fixture->installedRootOwner ? *fixture->installedRootOwner : installOwner();
+        const bool unsafe = !S_ISREG(info.st_mode) || info.st_nlink != 1 || owner != rootOwner ||
+                            (info.st_mode & 0022);
+        if (unsafe) {
+            try {
+                unlinkAudioDeferral(info); // Remove this name only; never follow/change the inode.
+                AppLog::shared().warn("helper", "Removed unsafe audio reset guidance.");
+                return true;
+            } catch (const std::exception& e) {
+                AppLog::shared().warn("helper", e.what());
+            }
+        }
+        if (success) {
+            if (fixture && fixture->deferralClear)
+                fixture->deferralClear();
+            unlinkAudioDeferral(info);
+            return true;
+        }
+        timeval boot{};
+        size_t size = sizeof(boot);
+        const bool known = fixture ? (fixture->bootTime && (boot.tv_sec = fixture->bootTime()) > 0)
+                                   : !sysctlbyname("kern.boottime", &boot, &size, nullptr, 0);
+        if (known && boot.tv_sec > 0 && info.st_mtimespec.tv_sec < boot.tv_sec) {
+            try {
+                unlinkAudioDeferral(info);
+            } catch (const std::exception& e) {
+                AppLog::shared().warn("helper", e.what());
+            }
+            return true; // Old-boot guidance is retired even when unlink fails.
+        }
+        NSData* bytes = nil;
+        const int input =
+            S_ISREG(info.st_mode) ? open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC) : -1;
+        if (input >= 0) {
+            if (info.st_size >= 0 && info.st_size <= 65536) {
+                NSMutableData* buffer = [NSMutableData dataWithLength:info.st_size];
+                const auto count = pread(input, buffer.mutableBytes, buffer.length, 0);
+                if (count >= 0) {
+                    buffer.length = count;
+                    bytes = buffer;
+                }
+            }
+            close(input);
+        }
+        id record = bytes
+                        ? [NSPropertyListSerialization propertyListWithData:bytes
+                                                                    options:NSPropertyListImmutable
+                                                                     format:nil
+                                                                      error:nil]
+                        : nil;
+        if ([record isKindOfClass:NSDictionary.class] &&
+            [record[@"bootSession"] isKindOfClass:NSString.class] &&
+            ![record[@"bootSession"] isEqual:@(audioBootSessionId.c_str())]) {
+            try {
+                unlinkAudioDeferral(info);
+            } catch (const std::exception& e) {
+                AppLog::shared().warn("helper", e.what());
+            }
+            return true;
+        }
+        validateInstalledEntry(path, false, 0);
+        return false;
+    } catch (const std::exception& error) {
+        AppLog::shared().warn("helper",
+                              "Audio deferral cleanup warning: " + AppLog::redact(error.what()));
+        return false;
+    }
+}
+AudioDeferrals readAudioDeferrals() noexcept {
+    bool trusted = false;
+    try {
+        if (clearAudioDeferrals())
+            return {};
+        const auto path = support / "audio-restart-deferrals.plist";
+        if (!fs::exists(path))
+            return {};
+        validateInstalledEntry(path, false, 0);
+        trusted = true;
+        NSDictionary* record = plist(path);
+        const auto now = audioDeferralNow();
+        for (NSString* key in @[ @"count", @"airPlayResetAt", @"deferredAt" ])
+            require([record[key] isKindOfClass:NSNumber.class], "Invalid audio deferral guidance.");
+        require([record[@"bootSession"] isEqual:@(audioBootSessionId.c_str())] &&
+                    [record[@"count"] integerValue] >= 0 && [record[@"count"] integerValue] <= 2 &&
+                    [record[@"airPlayResetAt"] doubleValue] >= 0 &&
+                    [record[@"deferredAt"] doubleValue] >= 0 &&
+                    [record[@"airPlayResetAt"] doubleValue] <= now &&
+                    [record[@"deferredAt"] doubleValue] <= now,
+                "Invalid audio deferral guidance.");
+        AudioDeferrals value {
+            [record[@"count"] integerValue], [record[@"airPlayResetAt"] unsignedLongLongValue],
+                [record[@"deferredAt"] unsignedLongLongValue], true,
+                [record[@"invalid"] isEqual:@YES]
+        };
+        require(!record[@"refusals"] || [record[@"refusals"] isKindOfClass:NSNumber.class],
+                "Invalid audio refusal budget.");
+        require(!record[@"resets"] || [record[@"resets"] isKindOfClass:NSNumber.class],
+                "Invalid audio reset budget.");
+        value.refusals = record[@"refusals"] ? [record[@"refusals"] integerValue]
+                                             : std::max<NSInteger>(1, value.count);
+        value.resets = record[@"resets"] ? [record[@"resets"] integerValue]
+                                         : std::max<NSInteger>(1, value.count);
+        require(value.refusals >= 0 && value.refusals <= 3 && value.resets >= 0 &&
+                    value.resets <= 2,
+                "Invalid audio reset budget.");
+        // A restart verdict is terminal for this boot; only unfinished count1 expires.
+        if (value.count < 2 && now - value.deferredAt >= 3600000)
+            value.count = 0;
+        return value;
+    } catch (const std::exception& error) {
+        AppLog::shared().warn("helper",
+                              "Invalid audio deferral guidance: " + AppLog::redact(error.what()));
+        if (trusted) {
+            try {
+                const auto now = audioDeferralNow();
+                saveIdentityMarker(
+                    support / "audio-restart-deferrals.plist", @{
+                        @"bootSession" : @(audioBootSessionId.c_str()),
+                        @"count" : @2,
+                        @"airPlayResetAt" : @(now),
+                        @"deferredAt" : @(now),
+                        @"invalid" : @YES
+                    });
+            } catch (...) {
+            } // Guidance stays typed if its repair cannot be saved.
+        }
+        return {2, 0, 0, true, true};
+    }
+}
+std::optional<AudioActivationDeferred> audioDeferralAdmission() {
+    const auto value = readAudioDeferrals();
+    if (value.refusals >= 3)
+        return AudioActivationDeferred("LoopZ could not finish within the time limit three times; "
+                                       "restart your Mac and open LoopZ again.",
+                                       true);
+    if (value.count >= 2)
+        return AudioActivationDeferred(
+            value.invalid
+                ? "Saved audio reset guidance is invalid; restart your Mac before trying again."
+                : "Core Audio stays too slow to restart; restart your Mac. No further automatic "
+                  "reset was performed.",
+            true);
+    if (value.present && audioDeferralNow() - value.resetAt < 300000) {
+        const auto minutes = (300000 - (audioDeferralNow() - value.resetAt) + 59999) / 60000;
+        return AudioActivationDeferred(
+            "Audio is still settling after an automatic reset; try again in about " +
+                std::to_string(minutes) +
+                (minutes == 1 ? " minute. Core Audio was not restarted."
+                              : " minutes. Core Audio was not restarted."),
+            false);
+    }
+    return {};
+}
+bool prepareAudioReset() {
+    const auto value = readAudioDeferrals();
+    if (value.resets >= 2)
+        return false;
+    try {
+        saveIdentityMarker(
+            support / "audio-restart-deferrals.plist", @{
+                @"bootSession" : @(audioBootSessionId.c_str()),
+                @"count" : @(value.count),
+                @"refusals" : @(value.refusals),
+                @"resets" : @(value.resets + 1),
+                @"airPlayResetAt" : @(audioDeferralNow()),
+                @"deferredAt" : @(value.deferredAt)
+            });
+        return true;
+    } catch (const std::exception& error) {
+        AppLog::shared().warn("helper",
+                              "Audio reset reservation failed: " + AppLog::redact(error.what()));
+        throw AudioActivationDeferred(
+            "Audio reset guidance could not be saved; restart your Mac before trying again.", true);
+    }
+}
+AudioActivationDeferred recordAudioDeferral(bool dominant, std::chrono::milliseconds wait,
+                                            std::chrono::milliseconds other, bool resetAttempted) {
+    auto value = readAudioDeferrals();
+    const auto now = audioDeferralNow();
+    const auto refusals = std::min<NSInteger>(3, value.refusals + 1);
+    const auto count = dominant ? std::min<NSInteger>(2, value.count + 1) : value.count;
+    try {
+        saveIdentityMarker(
+            support / "audio-restart-deferrals.plist", @{
+                @"bootSession" : @(audioBootSessionId.c_str()),
+                @"count" : @(count),
+                @"refusals" : @(refusals),
+                @"resets" : @(value.resets),
+                @"airPlayResetAt" : @(value.resetAt),
+                @"deferredAt" : @(dominant || value.count == 0 ? now : value.deferredAt)
+            });
+    } catch (const std::exception& error) {
+        AppLog::shared().warn("helper",
+                              "Audio deferral save warning: " + AppLog::redact(error.what()));
+        return AudioActivationDeferred(
+            "Audio reset guidance could not be saved; restart your Mac before trying again.", true);
+    }
+    const auto cause =
+        std::string(refusals >= 3 ? "LoopZ could not finish within the time limit three times; "
+                                    "restart your Mac and open LoopZ again. "
+                    : count >= 2  ? "Core Audio stays too slow to restart; restart your Mac. "
+                    : dominant    ? "The pre-reload Core Audio wait exhausted the restart budget. "
+                                  : "Other maintenance work exhausted the restart budget. ") +
+        "Pre-reload audio wait " + std::to_string(wait.count()) + " ms; other work " +
+        std::to_string(other.count()) + " ms. " +
+        (resetAttempted ? "The verified best-effort AirPlay reset was attempted; "
+                        : "No additional AirPlay reset was performed; ") +
+        (count >= 2 || refusals >= 3
+             ? "Core Audio was not restarted."
+             : "try again in about 5 minutes. Core Audio was not restarted.");
+    return AudioActivationDeferred(cause, count >= 2 || refusals >= 3);
 }
 struct DriverHost {
     Process process;
@@ -507,7 +1048,21 @@ bool hardwareIntentRestored(NSDictionary* current, NSDictionary* previous) {
 NSString* diagnosticText(id value, NSUInteger bound = 2048) {
     if (![value isKindOfClass:NSString.class])
         return @"";
-    return audioMaintenanceBoundedString(value, bound);
+    return audioMaintenanceBoundedString(
+        audioMaintenanceDiagnosticText(AppLog::redact([value UTF8String])), bound);
+}
+std::string maintenanceLogText(std::string_view value) {
+    NSString* safe = audioMaintenanceDiagnosticText(AppLog::redact(value));
+    NSRegularExpression* identifiers = [NSRegularExpression
+        regularExpressionWithPattern:
+            @"(\"(?:device|source|selector)\"\\s*:\\s*)\"(?:[^\"\\\\]|\\\\.)*\""
+                             options:0
+                               error:nil];
+    safe = [identifiers stringByReplacingMatchesInString:safe
+                                                 options:0
+                                                   range:NSMakeRange(0, safe.length)
+                                            withTemplate:@"$1\"[redacted]\""];
+    return safe.UTF8String;
 }
 std::string diagnosticJSON(NSDictionary* value) {
     NSMutableDictionary* bounded = [value mutableCopy];
@@ -631,6 +1186,7 @@ struct Session {
     NSDictionary* expected{nil};
     NSDictionary* expectedJob{nil};
     bool loaded{false}, paused{false};
+    bool restoreServicesVerified{false};
     NSDictionary* consent{nil};
     NSDictionary* identityRequest{nil};
     NSArray* identityConsentRequired{nil};
@@ -642,9 +1198,10 @@ struct Session {
               "Library/Application Support/LoopZ/Session/" LOOPZ_ID_LAUNCHD_PLISTS_USER_SESSION),
           domain("gui/" + std::to_string(uid)), label(domain + "/" + sessionName) {}
     SessionCommandResult userCommand(std::vector<std::string> args, bool checked = true,
-                                     std::chrono::milliseconds timeout = 10s) {
+                                     std::chrono::milliseconds timeout = 10s,
+                                     SessionCommandBudget budget = SessionCommandBudget::Ordinary) {
         if (fixture)
-            return command(std::move(args), checked, timeout);
+            return command(std::move(args), checked, timeout, budget);
         std::vector<std::string> prefix{"/bin/launchctl",
                                         "asuser",
                                         std::to_string(uid),
@@ -655,7 +1212,10 @@ struct Session {
                                         "#" + std::to_string(uid)};
         prefix.insert(prefix.end(), args.begin(), args.end());
         try {
-            return command(std::move(prefix), checked, timeout);
+            return command(std::move(prefix), checked, timeout, budget);
+        } catch (const SessionCommandError& error) {
+            const auto message = fs::path(args.front()).filename().string() + ": " + error.what();
+            throw SessionCommandError(error.failure, message.c_str(), error.launched);
         } catch (const std::runtime_error& error) {
             throw std::runtime_error(fs::path(args.front()).filename().string() + ": " +
                                      error.what());
@@ -786,6 +1346,7 @@ struct Session {
         bootoutService(label, "LoopZ's background session could not be inspected.");
     }
     void restore(bool verifyState = true) {
+        restoreServicesVerified = false;
         require(audioTreeDigest(home / "Library/Application Support/LoopZ/routes.json") ==
                     savedRoutes,
                 "The saved mix changed during audio maintenance. Retry Repair audio.");
@@ -806,13 +1367,25 @@ struct Session {
                 },
                 "LoopZ's background session could not be inspected.");
         loaded = true;
+        paused = false;
+        restoreServicesVerified = true;
+        if (fixture && fixture->restoreBootstrapped)
+            fixture->restoreBootstrapped();
         if (!verifyState || !expected) {
             paused = false;
             return;
         }
-        const auto end = std::chrono::steady_clock::now() + (fixture ? 20ms : 25s);
+        const auto restoreBudget = audioChildBudget(audioReloadSignalled ? audioObservedReady : 0ms,
+                                                    audioRequestRemaining(), 25s);
+        if (restoreBudget <= 0ms)
+            throw AudioNotReady(
+                "Core Audio graph restoration reached the bounded request deadline.");
+        AudioClientProgressWindow progressWindow(restoreBudget);
+        const auto end = std::chrono::steady_clock::now() + (fixture ? 20ms : restoreBudget);
         std::string lastDiagnostic = "routing-status-not-observed";
         while (std::chrono::steady_clock::now() < end) {
+            if (!fixture)
+                publishAudioClientProgress();
             try {
                 const auto result = userCommand(
                     {"/Applications/LoopZ.app/Contents/MacOS/LoopZ", "--routing-status"}, false,
@@ -841,6 +1414,8 @@ struct Session {
             } catch (EngineConsentLost& consentError) {
                 consentError.diagnostic =
                     std::string(consentError.what()) + "\nRestore diagnostic: " + lastDiagnostic;
+                AppLog::shared().error("helper",
+                                       "Restore diagnostic: " + maintenanceLogText(lastDiagnostic));
                 throw;
             } catch (const std::exception& error) {
                 lastDiagnostic = diagnosticJSON(@{
@@ -848,8 +1423,10 @@ struct Session {
                     @"error" : diagnosticText(audioMaintenanceDiagnosticText(error.what()))
                 });
             }
-            std::this_thread::sleep_for(fixture ? 1ms : 100ms);
+            std::this_thread::sleep_for(fixture ? 1ms : 2000ms);
         }
+        AppLog::shared().error("helper",
+                               "Restore diagnostic: " + maintenanceLogText(lastDiagnostic));
         throw std::runtime_error("The saved audio graph is still reconnecting. Use Repair audio to "
                                  "retry.\nRestore diagnostic: " +
                                  lastDiagnostic);
@@ -901,43 +1478,298 @@ void brokerStart() {
             },
             "The LoopZ audio service could not be checked.");
 }
+struct AudioCatalogConnection {
+    fs::path checker;
+    std::unique_ptr<CatalogChannel> worker;
+    uint64_t sequence{0};
+    bool fixtureReady{false};
+    unsigned generation{0}, replacementGeneration{0};
+    std::optional<unsigned> responsiveGeneration;
+    ~AudioCatalogConnection() {
+        if (worker)
+            worker->cancel();
+    }
+};
+thread_local std::shared_ptr<AudioCatalogConnection> requestCatalog;
 class AudioCatalog {
   public:
-    explicit AudioCatalog(fs::path payload)
-        : checker_(std::move(payload) / "loopz-routing-install-check") {}
-    NSDictionary* read() {
-        if (fixture)
-            return fixture->catalog();
-        if (!worker_)
-            worker_ = std::make_unique<CatalogChannel>(
-                std::vector<std::string>{checker_.string(), "--snapshot-server"});
-        const auto sequence = ++sequence_;
-        NSDictionary* reply = nil;
+    explicit AudioCatalog(fs::path payload) {
+        if (!requestCatalog)
+            requestCatalog = std::make_shared<AudioCatalogConnection>();
+        connection_ = requestCatalog;
+        const auto checker = payload / "loopz-routing-install-check";
+        require(connection_->checker.empty() || connection_->checker == checker,
+                "The audio checker changed during maintenance.");
+        connection_->checker = checker;
+    }
+    NSDictionary* perform(const std::string& action, std::chrono::milliseconds timeout,
+                          NSDictionary* defaults = nil, bool physicalOnly = false,
+                          std::chrono::milliseconds operationBudget = 10min) {
+        PreReloadAudioWait waitMeasurement;
+        const bool responsive = connection_->responsiveGeneration == audioReloadGeneration;
+        std::optional<AudioClientProgressWindow> progressWindow;
+        if (!audioProgressStage && (responsive || audioRecoveryObservation))
+            progressWindow.emplace(
+                std::min(operationBudget, audioRecoveryObservation ? 30000ms : 60000ms));
+        const auto operationDeadline = std::chrono::steady_clock::now() +
+                                       std::min(operationBudget, audioRecoveryObservation ? 30000ms
+                                                                 : responsive ? 60000ms
+                                                                              : operationBudget);
+        const auto fail = [&](const std::exception& error) {
+            connection_->worker.reset(); // Retire pending framing on terminal failure.
+            return AudioNotReady(
+                std::string(operationBudget < 10min || responsive || audioRecoveryObservation ||
+                                    audioClientBudget < 600000ms
+                                ? "Core Audio did not become responsive within this bounded "
+                                  "observation window. "
+                                : "Core Audio did not finish restarting within 10 minutes. ") +
+                std::string([audioMaintenanceBoundedString(
+                    audioMaintenanceDiagnosticText(error.what()), 2048) UTF8String]));
+        };
+        const auto remainingBudget = [&] {
+            return std::min(std::min(audioRecoveryObservation ? 30000ms
+                                     : responsive ? 60000ms
+                                                  : audioClientRemainingBudget() - 2000ms,
+                                     audioRequestRemaining()),
+                            std::chrono::duration_cast<std::chrono::milliseconds>(
+                                operationDeadline - std::chrono::steady_clock::now()));
+        };
         try {
-            reply = dictionary(worker_->exchange("snapshot " + std::to_string(sequence) + "\n"));
-        } catch (...) {
-            worker_.reset();
-            throw;
+            if (!connection_->worker) {
+                connection_->generation = audioReloadGeneration;
+                connection_->worker = std::make_unique<CatalogChannel>(
+                    fixture && !fixture->catalogArguments.empty()
+                        ? fixture->catalogArguments
+                        : std::vector<std::string>{connection_->checker.string(),
+                                                   "--snapshot-server"});
+            }
+            const auto remaining = remainingBudget();
+            if (remaining <= 0ms)
+                throw CatalogChannelTimeout();
+            const auto readyElapsed = connection_->worker->awaitReady(
+                remaining,
+                [](auto) {
+                    AppLog::shared().info(
+                        "helper", "waiting for Core Audio client init, elapsed " +
+                                      std::to_string(publishAudioClientProgress(true)) + " ms");
+                },
+                fixture ? fixture->catalogProgressInterval : 15000ms);
+            if (!audioReloadSignalled || connection_->generation == audioReloadGeneration)
+                audioObservedReady = std::max(audioObservedReady, readyElapsed);
+        } catch (const CatalogChannelTimeout& error) {
+            throw fail(error);
+        } catch (const std::exception& error) {
+            if (connection_->generation < audioReloadGeneration &&
+                connection_->replacementGeneration != audioReloadGeneration) {
+                connection_->replacementGeneration = audioReloadGeneration;
+                connection_->worker.reset();
+                return perform(action, timeout, defaults, physicalOnly, operationBudget);
+            }
+            throw fail(error);
         }
-        require([reply[@"request"] isKindOfClass:NSNumber.class] &&
-                    [reply[@"request"] unsignedLongLongValue] == sequence && reply.count == 2,
-                "The audio catalog checker returned an invalid acknowledgement.");
+        const auto sequence = ++connection_->sequence;
+        std::string request;
+        if (defaults) {
+            NSData* bytes = [NSJSONSerialization dataWithJSONObject:@{
+                @"action" : @"restore-defaults",
+                @"request" : @(sequence),
+                @"defaults" : defaults,
+                @"physicalOnly" : @(physicalOnly)
+            }
+                                                            options:0
+                                                              error:nil];
+            require(bytes && bytes.length < 65536, "Invalid audio defaults request.");
+            request.assign(static_cast<const char*>(bytes.bytes), bytes.length);
+            request += "\n";
+        } else
+            request = action + " " + std::to_string(sequence) + "\n";
+        NSDictionary* reply = nil;
+        while (true) {
+            const auto remaining = remainingBudget();
+            if (remaining <= 0ms)
+                throw fail(CatalogChannelTimeout());
+            publishAudioClientProgress();
+            try {
+                reply = dictionary(connection_->worker->exchange(
+                    request, fixture && fixture->catalogExchangeTimeout
+                                 ? fixture->catalogExchangeTimeout(
+                                       std::clamp(std::min(timeout, remaining), 1ms, 30000ms))
+                                 : std::clamp(std::min(timeout, remaining), 1ms,
+                                              std::chrono::milliseconds(30s))));
+                break;
+            } catch (const CatalogChannelTimeout& error) {
+                AppLog::shared().info("helper",
+                                      "waiting for Core Audio catalog response, elapsed " +
+                                          std::to_string(publishAudioClientProgress(true)) +
+                                          " ms: " + error.what());
+                // No new request or child: exchange resumes the pending frame.
+                timeout = 15s;
+            } catch (const std::exception& error) {
+                if (connection_->generation < audioReloadGeneration &&
+                    connection_->replacementGeneration != audioReloadGeneration) {
+                    connection_->replacementGeneration = audioReloadGeneration;
+                    connection_->worker.reset();
+                    return perform(action, timeout, defaults, physicalOnly, operationBudget);
+                }
+                connection_->worker.reset();
+                throw AudioNotReady("The Core Audio checker failed: " +
+                                    AppLog::redact(error.what()));
+            }
+        }
+        if (![reply[@"request"] isKindOfClass:NSNumber.class] ||
+            [reply[@"request"] unsignedLongLongValue] != sequence || reply.count != 2) {
+            connection_->worker.reset();
+            throw AudioNotReady("The audio catalog checker returned an invalid acknowledgement.");
+        }
         if ([reply[@"error"] isKindOfClass:NSString.class])
             throw std::runtime_error("The audio catalog did not settle: " +
                                      std::string([reply[@"error"] UTF8String]));
+        return reply;
+    }
+    NSDictionary* read(std::chrono::milliseconds timeout = 20s, bool settle = true,
+                       std::chrono::milliseconds operationBudget = 10min) {
+        if (fixture && fixture->catalogArguments.empty()) {
+            PreReloadAudioWait waitMeasurement;
+            if (!connection_->fixtureReady && fixture->catalogAwaitReady) {
+                const auto began = audioNow();
+                try {
+                    fixture->catalogAwaitReady(audioClientRemainingBudget());
+                    audioObservedReady = std::max(
+                        audioObservedReady,
+                        std::chrono::duration_cast<std::chrono::milliseconds>(audioNow() - began));
+                } catch (const std::exception& error) {
+                    throw AudioNotReady("Core Audio did not finish restarting within 10 minutes. " +
+                                        std::string(error.what()));
+                }
+                connection_->fixtureReady = true;
+            }
+            if (fixture->catalogReadTimeout)
+                fixture->catalogReadTimeout(timeout, settle);
+            return fixture->catalog();
+        }
+        NSDictionary* reply =
+            perform(settle ? "snapshot" : "snapshot-once", timeout, nil, false, operationBudget);
         require([reply[@"catalog"] isKindOfClass:NSDictionary.class],
                 "The audio catalog checker returned an invalid snapshot.");
+        connection_->responsiveGeneration = audioReloadGeneration;
         return reply[@"catalog"];
+    }
+    void restoreDefaults(NSDictionary* defaults, bool physicalOnly) {
+        require(
+            [perform("restore-defaults", 15s, defaults, physicalOnly)[@"restored"] isEqual:@YES],
+            "The audio defaults checker returned an invalid acknowledgement.");
+    }
+    void loadDriver() {
+        perform("load-driver", 20s);
+    }
+    NSDictionary* waitAfterActivation() {
+        const auto now = [] {
+            return fixture && fixture->catalogNow ? fixture->catalogNow()
+                                                  : std::chrono::steady_clock::now();
+        };
+        const auto start = now();
+        const auto budget =
+            fixture ? (fixture->catalogActivationBudget ? fixture->catalogActivationBudget()
+                                                        : std::chrono::milliseconds(10min))
+                    : audioClientRemainingBudget();
+        const auto deadline = start + budget;
+        const auto wallStart = static_cast<int64_t>(NSDate.date.timeIntervalSince1970 * 1000);
+        const auto progress = [&] {
+            if (!fixture)
+                return publishAudioClientProgress();
+            const auto elapsed =
+                std::chrono::duration_cast<std::chrono::milliseconds>(now() - start).count();
+            publishAudioRestartProgress(@{
+                @"maintenancePhase" : @"audio-restarting",
+                @"audioRestartElapsedMs" : @(elapsed),
+                @"audioRestartStartedMs" : @(wallStart),
+                @"audioRestartDeadlineMs" : @(wallStart + budget.count()),
+                @"audioRestartBudgetMs" : @(budget.count())
+            });
+            return elapsed;
+        };
+        const auto notReady = [&](const std::exception& error) {
+            if (!fixture && audioClientBudget < 600000ms)
+                return AudioNotReady("Core Audio did not become responsive before the maintenance "
+                                     "request deadline. " +
+                                     std::string(error.what()));
+            const auto minutes =
+                fixture ? std::max<int64_t>(1, (budget.count() + 59999) / 60000) : 10;
+            return AudioNotReady(
+                "Core Audio did not finish restarting within " + std::to_string(minutes) +
+                (minutes == 1 ? " minute. " : " minutes. ") +
+                [audioMaintenanceBoundedString(audioMaintenanceDiagnosticText(error.what()), 2048)
+                    UTF8String]);
+        };
+        // A checker created before the reload can retain the old HAL connection.
+        // Preserve the initialized checker across a Core Audio replacement.
+        // CatalogChannel may spend up to two seconds reaping a timed-out child.
+        // Reserve that cleanup inside the overall restart deadline.
+        const auto cleanupReserve = fixture ? 0ms : 2000ms;
+        const auto sleepFor = [](std::chrono::milliseconds duration) {
+            if (fixture && fixture->catalogSleep)
+                fixture->catalogSleep(duration);
+            else
+                std::this_thread::sleep_for(fixture ? std::min(duration, 1ms) : duration);
+        };
+        auto delay = 2s;
+        while (true) {
+            const auto remaining =
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now());
+            progress();
+            if (!fixture && remaining <= cleanupReserve)
+                throw notReady(std::runtime_error(
+                    "The catalog did not become responsive before the request deadline."));
+            try {
+                NSDictionary* result = read(
+                    std::clamp(remaining - cleanupReserve, 1ms, std::chrono::milliseconds(30s)),
+                    false);
+                AppLog::shared().info("helper", "catalog after reload ready +" +
+                                                    std::to_string(progress()) + " ms");
+                if (audioReloadSignalled)
+                    audioObservedReady = std::max(
+                        audioObservedReady,
+                        std::chrono::duration_cast<std::chrono::milliseconds>(now() - start));
+                return result;
+            } catch (const AudioMaintenanceInterruption&) {
+                throw;
+            } catch (const AudioNotReady&) {
+                throw;
+            } catch (const std::exception& error) {
+                AppLog::shared().warn(
+                    "helper", "catalog after reload retry +" + std::to_string(progress()) +
+                                  " ms: " +
+                                  std::string([[audioMaintenanceBoundedString(
+                                      audioMaintenanceDiagnosticText(error.what()), 2048)
+                                      stringByReplacingOccurrencesOfString:@"\n"
+                                                                withString:@" "] UTF8String]));
+                if (now() >= deadline)
+                    throw notReady(error);
+                const auto sleep = std::min(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(delay),
+                    std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now()));
+                sleepFor(sleep);
+                delay = std::min(delay * 2, 10s);
+                if (now() >= deadline - cleanupReserve) {
+                    const auto tail =
+                        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now());
+                    if (tail > 0ms)
+                        sleepFor(tail);
+                    throw notReady(error);
+                }
+            }
+        }
     }
 
   private:
-    fs::path checker_;
-    uint64_t sequence_{0};
-    std::unique_ptr<CatalogChannel> worker_;
+    std::shared_ptr<AudioCatalogConnection> connection_;
 };
 
 struct DriverNotDiscovered : std::runtime_error {
-    DriverNotDiscovered() : std::runtime_error("macOS has not discovered the new audio driver.") {}
+    std::chrono::milliseconds initialization;
+    explicit DriverNotDiscovered(std::chrono::milliseconds init = 0ms)
+        : std::runtime_error("macOS has not discovered the new audio driver."),
+          initialization(init) {}
 };
 void recordPendingActivation(uid_t uid) {
     const auto marker = support / "activation-required.plist";
@@ -955,27 +1787,85 @@ void recordPendingActivation(uid_t uid) {
     require(!chmod(marker.c_str(), 0644), "The pending audio activation could not be protected.");
     syncAudioTree(marker);
 }
-Process activateAudioService(const Process& previous) {
+Process activateAudioService(const Process& previous, const std::function<void()>& signalled = {},
+                             const std::function<void()>& beforeSignal = {}) {
+    const auto operation = [&](const char* step) {
+        if (fixture && fixture->activationOperation)
+            fixture->activationOperation(step);
+    };
+    operation("verify");
+    verify(previous.path, @"com.apple.audio.coreaudiod", true);
+    const auto recheck = [&] {
+        require(coreAudio() == previous && processIdentityMatches(previous),
+                "The audio service changed before activation. Try again.");
+    };
+    recheck();
+    if (const auto admission = audioDeferralAdmission())
+        throw *admission;
+    std::optional<AirPlayRestartTrace> airPlay;
+    bool resetReserved = false;
+    const auto resetAirPlay = [&] {
+        if (!airPlay && prepareAudioReset()) {
+            resetReserved = true;
+            airPlay = restartAirPlayBeforeCoreAudio();
+            logAirPlayRestart(*airPlay);
+        }
+    };
+    const auto budgetGate = [&] {
+        if (audioRequestRemaining() < audioMinimumAfterSignal(audioObservedReady)) {
+            if (!resetReserved) {
+                if (const auto admission = audioDeferralAdmission())
+                    throw *admission;
+            }
+            const auto elapsed =
+                std::max(0ms, std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  audioNow() - audioRequestStarted));
+            const auto wait = std::min(audioPreReloadWait, elapsed);
+            const auto other = elapsed - wait;
+            const auto previous = readAudioDeferrals();
+            if (previous.refusals < 2)
+                resetAirPlay(); // The third refusal never resets AirPlay.
+            throw recordAudioDeferral(wait > other, wait, other, resetReserved);
+        }
+    };
+    budgetGate();
+    resetAirPlay();
+    operation("recheck");
+    recheck();
+    if (beforeSignal)
+        beforeSignal();
+    recheck();
+    budgetGate();
+    operation("signal");
     if (fixture) {
         fixture->activate();
-        return previous;
+        ++fixture->coreAudioReloads;
+    } else
+        require(kill(previous.pid, SIGKILL) == 0, "macOS did not allow audio activation.");
+    audioReloadSignalled = true;
+    audioObservedReady = 0ms; // Pre-reset HAL cost cannot predict post-reset clients.
+    ++audioReloadGeneration;
+    audioClientStarted.reset();
+    audioClientRemainingBudget();
+    if (signalled)
+        signalled(); // Durable consumption precedes process observation/signature work.
+    clearAudioDeferrals(true);
+    if (fixture) {
+        return coreAudio();
     }
-    verify(previous.path, @"com.apple.audio.coreaudiod", true);
-    require(coreAudio() == previous && identity(previous.pid) == previous,
-            "The audio service changed before activation. Try again.");
-    require(kill(previous.pid, SIGKILL) == 0, "macOS did not allow audio activation.");
-    const auto deadline = std::chrono::steady_clock::now() + 20s;
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::min(std::chrono::milliseconds(20s), audioClientRemainingBudget());
     while (std::chrono::steady_clock::now() < deadline) {
         try {
             const auto current = coreAudio();
-            if (!(current == previous))
+            if (!(current == previous)) {
                 return current;
+            }
         } catch (...) {
         }
         std::this_thread::sleep_for(100ms);
     }
-    throw std::runtime_error(
-        "The audio service is still restarting. Wait, then choose Repair audio.");
+    throw AudioNotReady("The audio service is still restarting. Wait, then choose Repair audio.");
 }
 void restoreAudioDefaults(NSDictionary* before, AudioCatalog& catalog, bool physicalOnly = false,
                           std::chrono::milliseconds budget = 15s) {
@@ -996,57 +1886,44 @@ void restoreAudioDefaults(NSDictionary* before, AudioCatalog& catalog, bool phys
             require([selected[key] isEqual:after[key]], "Fixture audio defaults changed.");
         return; // A fixture can never reach the hardware setter, including on failure.
     }
+    catalog.read(); // Pay any first client initialization before the defaults retry clock.
     const auto deadline = std::chrono::steady_clock::now() + budget;
     while (true) {
         try {
             NSDictionary* after = catalog.read();
-            const std::array<std::pair<NSString*, AudioObjectPropertySelector>, 3> selections{
-                {{@"defaultInput", kAudioHardwarePropertyDefaultInputDevice},
-                 {@"defaultOutput", kAudioHardwarePropertyDefaultOutputDevice},
-                 {@"defaultSystemOutput", kAudioHardwarePropertyDefaultSystemOutputDevice}}};
-            for (const auto& [key, selector] : selections) {
+            NSMutableDictionary* changes = [NSMutableDictionary dictionary];
+            for (NSString* key in @[ @"defaultInput", @"defaultOutput", @"defaultSystemOutput" ]) {
                 if (physicalOnly && loopz_identity::isLoopZDeviceUid(before[key]))
                     continue;
-                if ([after[key] isEqual:before[key]])
-                    continue;
-                require([before[key] isKindOfClass:NSString.class] && [before[key] length],
-                        "The original system audio selection is not available yet.");
-                CFStringRef uid = (__bridge CFStringRef)before[key];
-                AudioObjectID device = 0;
-                UInt32 size = sizeof(device);
-                AudioObjectPropertyAddress lookup{kAudioHardwarePropertyTranslateUIDToDevice,
-                                                  kAudioObjectPropertyScopeGlobal,
-                                                  kAudioObjectPropertyElementMain};
-                require(!AudioObjectGetPropertyData(kAudioObjectSystemObject, &lookup, sizeof(uid),
-                                                    &uid, &size, &device) &&
-                            device,
-                        "The original audio device is still reconnecting.");
-                AudioObjectPropertyAddress selection{selector, kAudioObjectPropertyScopeGlobal,
-                                                     kAudioObjectPropertyElementMain};
-                require(!AudioObjectSetPropertyData(kAudioObjectSystemObject, &selection, 0,
-                                                    nullptr, sizeof(device), &device),
-                        "The original audio selection could not be restored.");
+                if (![after[key] isEqual:before[key]])
+                    changes[key] = before[key];
             }
+            if (changes.count)
+                catalog.restoreDefaults(changes, physicalOnly);
             after = catalog.read();
-            for (const auto& [key, selector] : selections) {
-                (void)selector;
+            for (NSString* key in @[ @"defaultInput", @"defaultOutput", @"defaultSystemOutput" ]) {
                 if (physicalOnly && loopz_identity::isLoopZDeviceUid(before[key]))
                     continue;
                 require([after[key] isEqual:before[key]],
                         "The original audio selection is still reconnecting.");
             }
             return;
+        } catch (const AudioNotReady&) {
+            throw;
         } catch (...) {
             if (std::chrono::steady_clock::now() >= deadline)
                 throw;
-            std::this_thread::sleep_for(100ms);
+            std::this_thread::sleep_for(2000ms);
         }
     }
 }
 NSDictionary* temporaryGraph(Session& session, const fs::path& payload, const fs::path& directory,
-                             bool publish, AudioCatalog& catalog) {
-    if (fixture) {
+                             bool publish, AudioCatalog& catalog,
+                             std::chrono::milliseconds window = 25s) {
+    if (fixture && !fixture->validationCommand) {
         fixture->validateGraph();
+        if (fixture->driverDiscovered && !fixture->driverDiscovered())
+            throw DriverNotDiscovered();
         return @{};
     }
     const auto file = directory / "validation.json";
@@ -1057,12 +1934,39 @@ NSDictionary* temporaryGraph(Session& session, const fs::path& payload, const fs
     require(!chmod(file.c_str(), 0644), "The temporary audio check could not be opened.");
     const auto stopFile = directory / "validation.stop";
     fs::remove(stopFile);
+    const auto seconds = std::clamp<int64_t>((window.count() + 999) / 1000, 1, 25);
+    const auto validationBudget =
+        audioChildBudget(audioReloadSignalled ? audioObservedReady : 0ms, audioRequestRemaining(),
+                         std::chrono::seconds(seconds));
+    if (validationBudget <= 0ms)
+        throw AudioNotReady("Core Audio validation reached the bounded request deadline.");
+    AudioClientProgressWindow progressWindow(validationBudget);
+    publishAudioClientProgress();
+    const auto validation =
+        fixture ? fixture->validationCommand : decltype(fixture->validationCommand){};
+    const std::vector<std::string> validationArguments{
+        (payload / "LoopZ Engine.app/Contents/MacOS/LoopZ Engine").string(),
+        "--routing-document",
+        file.string(),
+        "--installation-validation",
+        "true",
+        "--seconds",
+        std::to_string(seconds),
+        "--validation-stop-file",
+        stopFile.string(),
+        "--validation-parent-watch",
+        "true"};
     auto child = std::async(std::launch::async, [&] {
-        return session.userCommand(
-            {(payload / "LoopZ Engine.app/Contents/MacOS/LoopZ Engine").string(),
-             "--routing-document", file.string(), "--installation-validation", "true", "--seconds",
-             "25", "--validation-stop-file", stopFile.string()},
-            true, 35s);
+        try {
+            return validation ? validation(validationArguments, validationBudget)
+                              : session.userCommand(validationArguments, true, validationBudget,
+                                                    SessionCommandBudget::AudioInitialization);
+        } catch (const SessionCommandError& error) {
+            if (error.failure == SessionCommandFailure::TimedOut)
+                throw AudioNotReady("Core Audio validation did not finish initializing and "
+                                    "verifying within the bounded request window.");
+            throw;
+        }
     });
     struct ValidationStop {
         fs::path path;
@@ -1084,6 +1988,7 @@ NSDictionary* temporaryGraph(Session& session, const fs::path& payload, const fs
     bool catalogVerified = false;
     do {
         NSDictionary* state = catalog.read();
+        publishAudioClientProgress();
         NSArray* devices = state[@"routingDevices"];
         if ([devices isKindOfClass:NSArray.class]) {
             if (!publish && devices.count == 0)
@@ -1101,11 +2006,15 @@ NSDictionary* temporaryGraph(Session& session, const fs::path& payload, const fs
         }
         if (catalogVerified)
             break;
-        std::this_thread::sleep_for(100ms);
+        if (child.wait_for(2s) == std::future_status::ready)
+            break;
     } while (child.wait_for(0ms) != std::future_status::ready);
     require(stop.request(), "The temporary audio check could not be stopped.");
+    while (child.wait_for(2s) != std::future_status::ready)
+        publishAudioClientProgress(true);
     const auto result = child.get();
     bool configured = false;
+    std::chrono::milliseconds initialization{0};
     NSDictionary* last = nil;
     NSString* output = [[NSString alloc] initWithBytes:result.output.data()
                                                 length:result.output.size()
@@ -1117,13 +2026,18 @@ NSDictionary* temporaryGraph(Session& session, const fs::path& payload, const fs
         id state = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
         if ([state isKindOfClass:NSDictionary.class])
             last = state;
+        if ([state isKindOfClass:NSDictionary.class] &&
+            [state[@"phase"] isEqual:@"core-audio-ready"] &&
+            [state[@"elapsedMs"] isKindOfClass:NSNumber.class] &&
+            [state[@"elapsedMs"] doubleValue] >= 0 && [state[@"elapsedMs"] doubleValue] <= 600000)
+            initialization = std::chrono::milliseconds([state[@"elapsedMs"] longLongValue]);
         if ([state isKindOfClass:NSDictionary.class] && [state[@"phase"] isEqual:@"configured"] &&
             [state[@"devices"] isKindOfClass:NSArray.class] &&
             [state[@"devices"] count] == (publish ? 1 : 0))
             configured = true;
     }
     if (!configured && [last[@"phase"] isEqual:@"waitingForDriver"])
-        throw DriverNotDiscovered();
+        throw DriverNotDiscovered(initialization);
     if (!configured)
         throw std::runtime_error(
             "The audio driver did not acknowledge its validation graph: " +
@@ -1131,17 +2045,13 @@ NSDictionary* temporaryGraph(Session& session, const fs::path& payload, const fs
     require(catalogVerified, "The validation device was not visible in the public audio catalog.");
     return visibleDevice;
 }
-void loadDriver() {
-    if (fixture)
+void loadDriver(AudioCatalog& catalog) {
+    if (fixture) {
+        if (fixture->loadDriver)
+            fixture->loadDriver();
         return;
-    CFStringRef bundle = CFSTR(LOOPZ_ID_BUNDLES_DRIVER_COMBINED);
-    AudioObjectID object = 0;
-    UInt32 size = sizeof(object);
-    AudioObjectPropertyAddress address{kAudioHardwarePropertyTranslateBundleIDToPlugIn,
-                                       kAudioObjectPropertyScopeGlobal,
-                                       kAudioObjectPropertyElementMain};
-    AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, sizeof(bundle), &bundle, &size,
-                               &object);
+    }
+    catalog.loadDriver();
 }
 std::vector<AudioInstallEntry> entries(const fs::path& payload) {
     std::vector<AudioInstallEntry> result;
@@ -1226,6 +2136,7 @@ static NSDictionary* maintainAudioComponentsImpl(const fs::path& app, bool allow
     identityMachineCleanupPending = false;
     identityDefaultsQuarantined = false;
     identityDefaultsAttempted = false;
+    identityDefaultsCancelled = false;
     if ([@[ @"identity-account-finish", @"migrate" ] containsObject:request[@"action"] ?: @""] &&
         !(targetIdentityBuild && (fixture ? fixture->migrateIdentity : kMigrateIdentity)))
         return identityPending(@"identity-migration-disabled");
@@ -1270,6 +2181,64 @@ static NSDictionary* maintainAudioComponentsImpl(const fs::path& app, bool allow
             "Sign in to your Mac before repairing audio.");
     require(!expectedUser || console.st_uid == expectedUser,
             "The active user changed. Retry audio maintenance.");
+    const auto restartFailure = support / "audio-restart-failed.plist";
+    clearAudioDeferrals();
+    if (!fs::exists(support / "maintenance.plist") &&
+        !fs::exists(support / "maintenance-session.plist") &&
+        !fs::exists(support / "identity-migration/context.plist")) {
+        if (auto admission = audioDeferralAdmission()) {
+            admission->legacyRestored = true;
+            return admission
+                ->result(); // No client startup or reset during settling/terminal guidance.
+        }
+    }
+    if (fs::exists(restartFailure)) {
+        validateInstalledEntry(restartFailure, false, console.st_uid);
+        if (audioMarkerFromEarlierBoot(restartFailure, plist(restartFailure))) {
+            AppLog::shared().info("helper",
+                                  "Retired the audio restart marker after a Mac startup change.");
+            removeIdentityMarker(restartFailure);
+        }
+    }
+    if (fs::exists(restartFailure) && !fs::exists(support / "maintenance.plist") &&
+        !fs::exists(support / "maintenance-session.plist") &&
+        !fs::exists(support / "identity-migration/context.plist")) {
+        validateInstalledEntry(restartFailure, false, console.st_uid);
+        NSDictionary* failed = plist(restartFailure);
+        NSString* cause = failed[@"cause"];
+        require([cause isKindOfClass:NSString.class] && cause.length && cause.length <= 4096,
+                "Invalid saved audio restart failure.");
+        Process current;
+        try {
+            current = coreAudio();
+        } catch (const AudioNotReady&) {
+            return AudioNotReady(cause.UTF8String, true, true).result();
+        }
+        require([failed[@"pid"] isKindOfClass:NSNumber.class] &&
+                    [failed[@"seconds"] isKindOfClass:NSNumber.class] &&
+                    [failed[@"microseconds"] isKindOfClass:NSNumber.class],
+                "Invalid saved audio restart process.");
+        if ([failed[@"processUnavailable"] isEqual:@YES]) {
+            verify(current.path, @"com.apple.audio.coreaudiod", true);
+            NSMutableDictionary* observed = [failed mutableCopy];
+            observed[@"pid"] = @(current.pid);
+            observed[@"seconds"] = @(current.seconds);
+            observed[@"microseconds"] = @(current.microseconds);
+            observed[@"bootSession"] = @(audioBootSessionId.c_str());
+            [observed removeObjectForKey:@"processUnavailable"];
+            saveIdentityMarker(restartFailure, observed);
+            failed = observed;
+        }
+        if ([failed[@"pid"] isEqual:@(current.pid)] &&
+            [failed[@"seconds"] isEqual:@(current.seconds)] &&
+            [failed[@"microseconds"] isEqual:@(current.microseconds)]) {
+            return AudioNotReady(cause.UTF8String, true, true).result();
+        }
+        verify(current.path, @"com.apple.audio.coreaudiod", true);
+        require(coreAudio() == current, "Core Audio changed while observing recovery.");
+        // A process replacement within this boot does not refund a failed reload.
+        return AudioNotReady(cause.UTF8String, true, true).result();
+    }
     const auto requireSameUser = [&] {
         if (fixture)
             return;
@@ -1315,9 +2284,24 @@ static NSDictionary* maintainAudioComponentsImpl(const fs::path& app, bool allow
             jobDirectory.fd = next;
         }
     }
-    const auto originalCore = coreAudio();
+    Process originalCore;
+    try {
+        originalCore = coreAudio();
+    } catch (const AudioNotReady&) {
+        const auto pendingReload = support / "identity-rollback-reload.plist";
+        if (targetIdentityBuild && (fixture ? fixture->migrateIdentity : kMigrateIdentity) &&
+            fs::exists(pendingReload)) {
+            validateInstalledEntry(pendingReload, false, console.st_uid);
+            NSDictionary* pending = plist(pendingReload, 32 * 1024 * 1024);
+            if ([pending[@"audioRestartFailed"] isEqual:@YES] &&
+                [pending[@"uid"] isEqual:@(console.st_uid)])
+                return identityAudioNotReady(pending);
+        }
+        throw;
+    }
     auto expectedCore = originalCore;
     bool audioServiceActivated = false;
+    bool audioRestartNotReady = false;
     const auto snapshot = support / (".payload-" + std::string(NSUUID.UUID.UUIDString.UTF8String));
     require(fs::create_directory(snapshot), "The audio maintenance payload could not be prepared.");
     chmod(snapshot.c_str(), 0700);
@@ -1346,6 +2330,7 @@ static NSDictionary* maintainAudioComponentsImpl(const fs::path& app, bool allow
     chmod(snapshot.c_str(), 0711); // Signed, root-owned binaries may run as the console account.
     const auto staleLocationContext = support / "maintenance-session.plist";
     if (fs::exists(staleLocationContext) && !fs::exists(support / "maintenance.plist") &&
+        !fs::exists(restartFailure) &&
         !(targetIdentityBuild && (fixture ? fixture->migrateIdentity : kMigrateIdentity) &&
           identityLocationContext(plist(staleLocationContext)))) {
         validateInstalledEntry(staleLocationContext, false, console.st_uid);
@@ -1758,8 +2743,47 @@ static NSDictionary* maintainAudioComponentsImpl(const fs::path& app, bool allow
             require(allowAudioActivation && !audioServiceActivated,
                     "Audio activation needs your explicit choice in Settings.");
             requireSameUser();
-            expectedCore = activateAudioService(expectedCore);
-            audioServiceActivated = true;
+            const auto failedRestart = support / "audio-restart-failed.plist";
+            if (fs::exists(failedRestart)) {
+                validateInstalledEntry(failedRestart, false, session.uid);
+                NSDictionary* failed = plist(failedRestart);
+                require([failed[@"pid"] isKindOfClass:NSNumber.class] &&
+                            [failed[@"seconds"] isKindOfClass:NSNumber.class] &&
+                            [failed[@"microseconds"] isKindOfClass:NSNumber.class] &&
+                            [failed[@"pid"] longLongValue] > 0 &&
+                            [failed[@"seconds"] unsignedLongLongValue] > 0 &&
+                            [failed[@"microseconds"] unsignedLongLongValue] < 1000000,
+                        "Invalid saved audio restart process.");
+                if (!audioMarkerFromEarlierBoot(failedRestart, failed)) {
+                    audioRestartNotReady = true;
+                    NSString* cause = failed[@"cause"];
+                    require([cause isKindOfClass:NSString.class] && cause.length &&
+                                cause.length <= 4096,
+                            "Invalid saved audio restart failure.");
+                    throw AudioNotReady(cause.UTF8String);
+                }
+            }
+            expectedCore = activateAudioService(expectedCore, [&] {
+                audioServiceActivated = true;
+                record[@"audioServiceSignalled"] = @YES;
+                saveSessionContext(record);
+            });
+            try {
+                catalog.waitAfterActivation();
+            } catch (const AudioNotReady& error) {
+                audioRestartNotReady = true;
+                saveIdentityMarker(
+                    failedRestart, @{
+                        @"pid" : @(expectedCore.pid),
+                        @"seconds" : @(expectedCore.seconds),
+                        @"microseconds" : @(expectedCore.microseconds),
+                        @"bootSession" : @(audioBootSessionId.c_str()),
+                        @"cause" : @(error.what())
+                    });
+                throw;
+            }
+            if (fs::exists(failedRestart))
+                removeIdentityMarker(failedRestart);
             restoreAudioDefaults(originalCatalog, catalog, true);
         };
         const bool activationPending = fs::exists(support / "activation-required.plist");
@@ -1772,12 +2796,27 @@ static NSDictionary* maintainAudioComponentsImpl(const fs::path& app, bool allow
         NSDictionary* validatedDevice = nil;
         auto discoveryDeadline = std::chrono::steady_clock::now() + 30s;
         while (true) {
-            loadDriver();
+            loadDriver(catalog);
             try {
-                validatedDevice = temporaryGraph(session, payload, snapshot, true, catalog);
+                validatedDevice =
+                    temporaryGraph(session, payload, snapshot, true, catalog,
+                                   std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       discoveryDeadline - std::chrono::steady_clock::now()));
                 break;
-            } catch (const DriverNotDiscovered&) {
-                const auto state = catalog.read();
+            } catch (const DriverNotDiscovered& failure) {
+                discoveryDeadline += failure.initialization;
+                const auto discoveryFailure = std::current_exception();
+                NSDictionary* state = nil;
+                try {
+                    state = catalog.read();
+                } catch (const AudioNotReady&) {
+                    throw;
+                } catch (const std::exception& error) {
+                    AppLog::shared().warn("helper",
+                                          "Driver discovery catalog observation failed: " +
+                                              maintenanceLogText(error.what()));
+                    std::rethrow_exception(discoveryFailure);
+                }
                 const bool missing = !host && [state[@"routingPlugIn"][@"registered"] isEqual:@NO];
                 if (missing && allowAudioActivation && !audioServiceActivated) {
                     activate();
@@ -1840,7 +2879,19 @@ static NSDictionary* maintainAudioComponentsImpl(const fs::path& app, bool allow
     } catch (const AudioMaintenanceInterruption&) {
         throw;
     } catch (...) {
-        const auto error = std::current_exception();
+        auto error = std::current_exception();
+        NSString* restartCause = nil;
+        bool rollbackDefaultsRestored = false;
+        bool legacyServicesRestored = false;
+        bool rollbackObservationNotReady = false;
+        try {
+            std::rethrow_exception(error);
+        } catch (const AudioNotReady& failure) {
+            audioRestartNotReady = true;
+            restartCause = audioMaintenanceBoundedString(
+                audioMaintenanceDiagnosticText(AppLog::redact(failure.what())), 4096);
+        } catch (...) {
+        }
         if (targetRepairCommitted)
             std::rethrow_exception(error); // Retain committed journal proof for the next request.
         try {
@@ -1874,25 +2925,71 @@ static NSDictionary* maintainAudioComponentsImpl(const fs::path& app, bool allow
                 session.applicationCapture = false;
                 try {
                     session.restore(false);
+                    legacyServicesRestored = true;
+                    if (fixture && fixture->rollbackObservation)
+                        fixture->rollbackObservation();
                 } catch (...) {
+                    legacyServicesRestored = session.restoreServicesVerified;
                     restoreError = std::current_exception();
                 }
                 try {
-                    restoreAudioDefaults(originalCatalog, catalog);
+                    if (!audioRestartNotReady || !audioServiceActivated) {
+                        audioRecoveryObservation = true;
+                        restoreAudioDefaults(originalCatalog, catalog);
+                        audioRecoveryObservation = false;
+                        rollbackDefaultsRestored = true;
+                    }
                 } catch (...) {
+                    audioRecoveryObservation = false;
                     if (!restoreError)
                         restoreError = std::current_exception();
                 }
             }
-            if (!fs::exists(support / "maintenance.plist") &&
+            if (restoreError) {
+                try {
+                    std::rethrow_exception(restoreError);
+                } catch (const AudioNotReady& failure) {
+                    rollbackObservationNotReady = true;
+                    audioRestartNotReady = true;
+                    restartCause = diagnosticText(@(failure.what()));
+                    error = restoreError;
+                } catch (...) {
+                }
+            }
+            if (audioRestartNotReady && audioServiceActivated) {
+                auto current = expectedCore;
+                bool unavailable = false;
+                try {
+                    current = coreAudio();
+                } catch (const AudioNotReady&) {
+                    unavailable = true;
+                }
+                saveIdentityMarker(
+                    support / "audio-restart-failed.plist", @{
+                        @"pid" : @(current.pid),
+                        @"seconds" : @(current.seconds),
+                        @"microseconds" : @(current.microseconds),
+                        @"processUnavailable" : @(unavailable),
+                        @"bootSession" : @(audioBootSessionId.c_str()),
+                        @"cause" : restartCause
+                            ?: @"Core Audio did not finish initializing within the request "
+                               @"deadline."
+                    });
+            }
+            if ((!restoreError || rollbackDefaultsRestored ||
+                 (audioServiceActivated && rollbackObservationNotReady &&
+                  legacyServicesRestored)) &&
+                !fs::exists(support / "maintenance.plist") &&
                 (createdContext || rollbackCompleted || recovered))
                 fs::remove(context);
-            if (restoreError)
+            if (restoreError && !rollbackObservationNotReady)
                 std::rethrow_exception(restoreError);
         } catch (const EngineConsentLost&) {
             throw;
+        } catch (const AudioNotReady&) {
+            throw;
         } catch (...) {
-            if (!fs::exists(support / "maintenance.plist"))
+            if (!fs::exists(support / "maintenance.plist") && !fs::exists(context))
                 throw std::runtime_error("Audio maintenance could not finish.");
             throw std::runtime_error("Audio repair could not finish. Recovery files were retained; "
                                      "choose Repair audio again.");
@@ -1903,6 +3000,11 @@ static NSDictionary* maintainAudioComponentsImpl(const fs::path& app, bool allow
             } catch (EngineConsentLost& consent) {
                 consent.rollbackCompleted = true;
                 throw; // Preserve the specific permission-loss diagnosis.
+            } catch (const AudioNotReady& failure) {
+                throw AudioNotReady(failure.what(), legacyServicesRestored,
+                                    failure.restartRequired ||
+                                        fs::exists(support / "audio-restart-failed.plist"),
+                                    rollbackDefaultsRestored, failure.noReload);
             } catch (const std::exception& cause) {
                 throw AudioMaintenanceRolledBack(cause.what());
             }
@@ -1923,6 +3025,45 @@ NSDictionary* maintainAudioComponents(const fs::path& app, bool activate, uid_t 
     if (request)
         if (NSDictionary* invalid = validateAudioMaintenanceRequest(request))
             return invalid;
+    auto bootSession = readAudioBootSession();
+    require(!requestCatalog, "An audio maintenance request is already active.");
+    requestCatalog = std::make_shared<AudioCatalogConnection>();
+    audioClientStarted.reset();
+    audioRequestStarted = audioNow();
+    audioRequestActive = true;
+    audioBootSessionId = std::move(bootSession);
+    audioObservedReady = 0ms;
+    audioPreReloadWait = 0ms;
+    audioMeasuringWait = false;
+    audioReloadSignalled = audioRecoveryObservation = false;
+    audioReloadGeneration = 0;
+    audioProgressStage.reset();
+    struct CatalogRequest {
+        ~CatalogRequest() {
+            audioRequestActive = false;
+            requestCatalog.reset();
+            audioClientStarted.reset();
+            publishAudioRestartProgress(nil);
+        }
+    } catalogRequest;
+#if defined(LOOPZ_IDENTITY_FAULT_INJECTION)
+    if (fixture && !fixture->catalogReviewOperations.empty()) {
+        require(fixture->catalogReviewOperations.size() <= 4, "Invalid catalog review sequence.");
+        AudioCatalog catalog(app / "Contents/Resources/AudioComponents");
+        NSMutableArray* results = [NSMutableArray array];
+        for (const auto budget : fixture->catalogReviewOperations) {
+            try {
+                [results addObject:catalog.read(20s, false, budget)];
+            } catch (const std::exception& error) {
+                [results addObject:@{@"error" : @(error.what())}];
+                audioRecoveryObservation = true;
+            }
+            if (results.count == 1 && fixture->catalogReviewReload)
+                activateAudioService(coreAudio());
+        }
+        return @{@"ok" : @YES, @"results" : results};
+    }
+#endif
     activate = activate || [request[@"allowActivation"] isEqual:@YES] ||
                [request[@"action"] isEqual:@"activate"];
     NSMutableDictionary* result =
@@ -1941,6 +3082,11 @@ NSDictionary* maintainAudioComponents(const fs::path& app, bool activate, uid_t 
     }
     if (identityDefaultsQuarantined)
         [notices addObject:@"audio-defaults-marker-quarantined"];
+    if (identityDefaultsCancelled) {
+        result[@"audioDefaultsRestorationCancelled"] = @YES;
+        result[@"audioDefaultsPreserved"] = @NO;
+        [notices addObject:@"audio-default-restoration-cancelled"];
+    }
     if (notices.count)
         result[@"notices"] = notices;
     return result;

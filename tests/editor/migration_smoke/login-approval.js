@@ -12,7 +12,7 @@ await S.click(S.T("Update LoopZ"));
 
 //=== phase 2: the banner offers Open Login Items, and Continue does not skip approval
 await S.expectScreen("login-approval");
-for (const name of ["Open Login Items", "Continue", "Keep it off"])
+for (const name of ["Open Login Items & Extensions", "Continue", "Keep it off"])
     if (!S.isEnabled(S.T(name)))
         throw new Error(`${name} is not usable on the approval banner`);
 await S.shot("01-approval");
@@ -29,7 +29,7 @@ await S.expectScreen("login-approval");
 facts = await S.native("facts");
 if (facts.legacyLogin.removals !== 0)
     throw new Error("Continue without approval removed the old login item");
-await S.click(S.T("Open Login Items"));
+await S.click(S.T("Open Login Items & Extensions"));
 await S.waitFor(
     async () => (await S.native("facts")).loginSettingsOpened === 1,
     "System Settings to open",

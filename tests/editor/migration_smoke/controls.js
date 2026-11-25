@@ -1,6 +1,6 @@
 // Controls the other scenarios do not click: the login switch (before and after
 // preparing), Open microphone privacy settings, Start over on the prepared sheet,
-// the disabled Start over on the recovery screen, and the failure alert's Retry.
+// the unavailable Start over on an unknown outcome, and the failure alert's Retry.
 //=== phase 1: login switch, microphone privacy settings, Start over on the sheet
 await S.native("consent", {
     kind: "microphone",
@@ -52,7 +52,7 @@ if (facts.current.status === 1 || facts.current.status === 2)
     );
 await S.shot("01-started-over");
 
-//=== phase 2: Start over on the recovery screen is disabled with its reason; Retry resends a refused request
+//=== phase 2: unknown outcome offers repair directly; Retry resends a refused repair
 await S.native("helper", {
     action: "migrate",
     mode: "timeout",
@@ -62,27 +62,18 @@ await S.toPrepared();
 await S.allow("microphone");
 await S.allow("application-capture");
 await S.click(S.T("Update LoopZ"));
-await S.expectScreen("failed");
-await S.click(S.T("Try again"));
 await S.expectScreen("recovery");
-const reason = S.T(
-    "Start over is unavailable while the update is interrupted.",
+S.expectNotice(
+    "LoopZ is still working or could not confirm how the update ended. Wait a few minutes, then check again.",
 );
 S.expectNotice("Start over is unavailable while the update is interrupted.");
-const startOver = S.find(S.T("Start over"));
-if (startOver.enabled)
-    throw new Error("Start over can never succeed here: it must be disabled");
-const described = document.getElementById(
-    startOver.element.getAttribute("aria-describedby"),
-);
-if (S.name(described) !== reason)
-    throw new Error(
-        "Start over must point at its reason: " + described?.outerHTML,
-    );
+if (S.has(S.T("Start over")) && S.isEnabled(S.T("Start over")))
+    throw new Error("unknown outcome must not offer an enabled Start over");
 await S.shot("02-start-over-disabled");
 // A refused request keeps the screen and offers Retry: here the app was moved.
 await S.native("installed", { value: false });
-await S.click(S.T("Recover"), document, { refuses: true });
+await S.click(S.T("Check again"));
+await S.click(S.T("Restore and reload"), document, { refuses: true });
 await S.waitFor(() => S.has(S.T("Retry")), "the failure alert with Retry");
 await S.shot("03-refused-request");
 S.invariants("recovery");

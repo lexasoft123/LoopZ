@@ -19,6 +19,17 @@ from types import SimpleNamespace
 
 
 class DistributionTests(unittest.TestCase):
+    def test_diagnostic_build_cannot_use_normal_release_packaging(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            (folder / "CMakeCache.txt").write_text(
+                "CMAKE_BUILD_TYPE:STRING=Release\nLOOPZ_IDENTITY_DIAGNOSTIC_DRIVER:BOOL=ON\n"
+            )
+            with patch.object(build_release, "run") as run:
+                with self.assertRaisesRegex(ValueError, "explicit --diagnostic"):
+                    build_release.build(folder, folder / "out", {})
+                run.assert_not_called()
+
     def test_release_identity_validation_rejects_stale_or_wrong_builds(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -78,6 +89,7 @@ class DistributionTests(unittest.TestCase):
                 "commit": "a" * 40,
                 "tag": "v" + build_release.VERSION,
                 "notarized": False,
+                "diagnosticOnly": False,
             }
             (output / f"LoopZ-{build_release.VERSION}-arm64.json").write_text(json.dumps(record))
             with (
@@ -97,7 +109,7 @@ class DistributionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary)
             (output / f"LoopZ-{build_release.VERSION}-arm64.json").write_text(
-                json.dumps({"commit": "a" * 40})
+                json.dumps({"commit": "a" * 40, "diagnosticOnly": False})
             )
             with (
                 patch.object(
@@ -122,6 +134,7 @@ class DistributionTests(unittest.TestCase):
                 "commit": "a" * 40,
                 "tag": "v" + build_release.VERSION,
                 "notarized": True,
+                "diagnosticOnly": False,
                 "sha256": hashlib.sha256(image.read_bytes()).hexdigest(),
                 "sourceDirty": True,
                 "firstInstallVerified": True,
@@ -140,13 +153,66 @@ class DistributionTests(unittest.TestCase):
                     publish_release.main()
                 run.assert_not_called()
 
+    def test_publish_refuses_a_diagnostic_record_even_when_notarized(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            image = output / "LoopZ-diag.dmg"
+            image.write_bytes(b"diagnostic")
+            record = {
+                "artifact": str(image),
+                "commit": "a" * 40,
+                "tag": "v" + build_release.VERSION,
+                "sourceDirty": False,
+                "notarized": True,
+                "diagnosticOnly": True,
+                "sha256": hashlib.sha256(b"diagnostic").hexdigest(),
+            }
+            name = f"LoopZ-{build_release.VERSION}-diag-macOS-arm64.json"
+            (output / name).write_text(json.dumps(record))
+            with (
+                patch.object(
+                    sys,
+                    "argv",
+                    ["publish", "--tag", "v" + build_release.VERSION, "--output", str(output)],
+                ),
+                patch.object(subprocess, "check_output", return_value="a" * 40),
+                patch.object(subprocess, "run") as run,
+            ):
+                with self.assertRaisesRegex(SystemExit, "Diagnostic builds"):
+                    publish_release.main()
+                run.assert_not_called()
+
+    def test_notary_refuses_a_diagnostic_record_without_submitting(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            image = output / "LoopZ-diag.dmg"
+            image.write_bytes(b"diagnostic")
+            digest = hashlib.sha256(b"diagnostic").hexdigest()
+            record = output / "release.json"
+            record.write_text(
+                json.dumps({"artifact": str(image), "sha256": digest, "diagnosticOnly": True})
+            )
+            with (
+                patch.object(
+                    sys,
+                    "argv",
+                    ["notary", "--record", str(record), "--sha256", digest, "--submit"],
+                ),
+                patch.object(notarize_image, "invoke") as invoke,
+            ):
+                with self.assertRaisesRegex(SystemExit, "Diagnostic builds"):
+                    notarize_image.main()
+                invoke.assert_not_called()
+
     def test_notary_refuses_changed_image_without_submitting(self):
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary)
             image = output / "LoopZ.dmg"
             image.write_bytes(b"changed")
             record = output / "release.json"
-            record.write_text(json.dumps({"artifact": str(image), "sha256": "a" * 64}))
+            record.write_text(
+                json.dumps({"artifact": str(image), "sha256": "a" * 64, "diagnosticOnly": False})
+            )
             with (
                 patch.object(
                     sys,

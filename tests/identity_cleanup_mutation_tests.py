@@ -3,6 +3,13 @@
 
 Run alone: this temporarily edits the task-owned identity/recovery sources.
 All executable checks use private fixtures, never installed jobs/audio devices.
+
+STALE ANCHORS (2026-11): the helper rework that added persistent catalog readiness,
+boot-keyed failure/deferral records and the signal-admission gate rewrote code that
+several mutations here anchor on. The generator aborts with an AssertionError at the
+first anchor that no longer matches (the 'finish_reloads_twice' anchor was re-pointed;
+a later 'audioReloaded' anchor still needs it). Re-anchor each mutation to the current
+source before relying on this audit; it is not part of CTest or CI.
 """
 
 import argparse
@@ -44,8 +51,8 @@ void retryIdentityDefaults""",
     )
     yield "finish_reloads_twice", replace_once(
         source,
-        'if (![pending[@"audioReloaded"] isEqual:@YES]) {',
-        "if (true) {",
+        'const bool freshReload = ![pending[@"audioReloaded"] isEqual:@YES];',
+        "const bool freshReload = true;",
     )
     yield "reload_bound_to_initiating_account", replace_once(
         source,

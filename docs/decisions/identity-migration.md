@@ -60,7 +60,7 @@ path is skipped and reported through `identityAccountScanWarnings`; it does not
 prevent this account's Repair. A positively recognized legacy account still
 defers shared migration. The warnings do not claim that skipped accounts migrated.
 
-Per the coordinator's review decision, **shared migration is deferred while any
+Per the review decision, **shared migration is deferred while any
 other account is legacy**. Neither account may win by flipping the shared driver
 under the other. Accounts with session jobs leave their state unchanged in this
 case. An inactive account with neither a session job nor a running session may
@@ -165,12 +165,28 @@ hardware/default and consent checks precede delayed legacy retirement.
 | Approval still pending                                                           | Keep the account snapshot/item; report pending/compatible-repair availability with legacy services untouched.                                                                                                                                                                                                                                                                                                     |
 | Prepared/user-stopped/brokers-stopped                                            | Recover staged files and restore originally loaded legacy jobs.                                                                                                                                                                                                                                                                                                                                                   |
 | Each changing/backup/publish window                                              | Progress is durable before either rename. Root files remain hash checked; a newer user graph/job is moved beside its original as `<filename>.identity-edit-<UUID>` through a pinned directory before restoring the legacy snapshot. Results report `preservedUserEdits`. Remaining root restores are attempted even if one file fails, and legacy service restoration is attempted before returning that failure. |
-| Activating/activated                                                             | Record possible activation before the OS call. Failure restores files/services and records an explicit legacy reload requirement.                                                                                                                                                                                                                                                                                 |
+| Activating/activated                                                             | Record possible activation before the OS call. Failure restores files/services and records an explicit legacy reload requirement. A ten-minute catalog-readiness deadline instead retains `audioRestartFailed`, the failed Core Audio process identity and the cause: repeat requests cannot reload that process. After an independently observed Core Audio restart, finish catalog/default recovery without another helper reload.                                                                                                                                                                                                                                                                                 |
 | User-started/verified/retired                                                    | Stop known target jobs, reverse files, then restore legacy services **before** account rollback, even if that rollback throws/conflicts.                                                                                                                                                                                                                                                                          |
 | Identity-committing, file commit digest fails                                    | Save identity-rolling-back and clear commit evidence durably before reverse renames. Missing journal alone never proves commit.                                                                                                                                                                                                                                                                                   |
 | File journal observed committed                                                  | Persist `commitObserved` and target digests before journal cleanup. Recovery may use this durable observation receipt, never journal absence.                                                                                                                                                                                                                                                                     |
 | Committed recovery after reboot                                                  | Verify root component digests; accept mutable graph/known job rewrites; validate persisted target definitions/argv, bootstrap missing broker/session jobs and recheck that they loaded before account retirement.                                                                                                                                                                                                 |
 | Account rollback unavailable                                                     | Legacy services are already restored; retain the user snapshot for genuine I/O/BTM failure and report account-rollback-pending. A newer preference value is preserved, not an endless conflict.                                                                                                                                                                                                                   |
+
+Legacy reload intent is saved as `reloadAttempted`, `reloadAttemptedAt`, `reloadAttempts` and the old Core Audio PID/start identity immediately before signaling, after AirPlay reset and the final identity checks. `audioReloaded` is synced immediately after the signal succeeds, before new-process observation or signature checks. A known pre-signal failure downgrades the intent; an interrupted intent waits three seconds. If that same verified, non-zombie process is still running, SIGKILL cannot have taken effect: allow one retry, with a maximum of two interrupted intents. A different process consumes observation debt without another signal. Exhausting the interrupted-intent retry limit produces an explicit restart instruction, rather than an indefinite “still restarting” cause. A changed installed driver/broker invalidates all intent, failure and observation fields only after the existing explicit verified-recovery admission; that is a new payload debt, not reuse of the old reload allowance. These are marker attributes, not new journal phases.
+
+`audio-not-ready` never carries `rollbackCompleted`, `activationRequired` or `audioReloadRequired`. A restart failure marker is written only after this request actually signaled Core Audio; `audioServiceSignalled` records that observation. A restored failure with that marker carries `restartRequired: true`, `legacyServicesRestored: true`, `savedGraphPreserved: true`, and `audioDefaultsPreserved: false`. Reading an existing marker preserves its restart requirement without repeating the signal. If nothing was signaled, no marker is created and `restartRequired` is absent: retry later is safe. Ordinary rollback still attempts defaults restoration and reports its actual result. A failed defaults observation retains recovery metadata when it is needed. Rollback observation timeouts cannot bypass marker publication or the restored-state reply.
+
+If Core Audio is absent when rollback finishes, ordinary `processUnavailable` or identity `restartProcessUnavailable` retains the failed-reload marker using the last known identity. The first later verified process is bound to that marker without another reload; only a subsequent independent process change clears it. This conservatively avoids refunding a signal whose replacement could not be observed. A marker for an already independently replaced process is removed before non-activating repair, so stale marker presence cannot manufacture `restartRequired` on a new failure.
+
+Readiness starts at the first Core Audio wait and restarts its ten-minute clock after a successful reload signal. Fresh validation/restore clients have an independent initialization floor: `min(max(remainingRestart, 60 s), 120 s)`, plus useful validation (1–25 s) and 10 s overhead, clamped to remaining request work. Audio work has an 840-second ceiling from request entry; the XPC operation cap remains 900 seconds. At checker-ready +590 s, each 25-second validation receives exactly 95 seconds, enough for a 30-second client warmup. An already responsive checker gets a separate at-most-60-second operation window; ordinary per-exchange waits remain at most 30 seconds, with 15-second re-waits on the same pending frame. Terminal budget failure retires the child/framing. A pre-reload checker that exits after the reload may be replaced once; timeouts never trigger replacement and repeated exits fail.
+
+The five status fields remain `maintenancePhase: "audio-restarting"`, `audioRestartElapsedMs`, `audioRestartStartedMs`, `audioRestartDeadlineMs`, and `audioRestartBudgetMs`. The deadline/budget describe the current checker or child-client window, not the whole XPC action; a child window can follow the ten-minute checker window. Publish only after an actual reload or an initialization wait of at least three seconds, retain the phase through request completion, and clear it on exit. Consumers must use the returned budget rather than assume 600000 for every stage.
+
+The diagnostic driver accepts `--retry-failed-attempt` only with `--allow-activation`, mapping to `retryFailedAttempt: true`. Continue/recover results are accepted only when a process-local mutation transmission sequence advanced during that invocation; an old account `lastResult` is not a new helper reply. The envelope exposes `helperInvoked`; a known refused/stale attempt does not consume the collector's activation cap, while an uncertain transmission does. Failed or timed-out identity-status is uncertain and never authorizes collector recovery.
+
+`legacyServicesRestored` is saved before optional defaults work, so retrying rollback does not stop a legacy session that has already been restored. If a later selection cannot safely be identified as an OS fallback, preserve it and return `audioDefaultsRestorationCancelled: true`, `audioDefaultsPreserved: false` and the `audio-default-restoration-cancelled` notice.
+
+`maintenancePhase: audio-restarting` is ephemeral helper status, not a new journal phase. The existing activating/rolling-back phases retain their replay order. A readiness timeout preserves the saved graph and restores legacy files/jobs before replying `audio-not-ready`; defaults remain pending when the catalog cannot be observed.
 
 Publishing driver files followed by a crash/reboot can load the target driver
 before the activation call. The driver publication callback durably records
@@ -409,3 +425,368 @@ click behavior while a prompt is pending, and whether
 `applicationCaptureRestored` detects a revoked grant. JSON status or connected
 sources alone cannot supply this hardware evidence. The detailed unperformed
 procedure is kept in the WP5 artifacts, not presented as release qualification.
+
+## P7: legacy BTM retirement after a successful identity migration
+
+The 2026-11-24 MacBook diagnostic report (macOS 27.2.1,
+`diagnose-20261124T060622.357470Z`) reports a successful ten-second machine
+transaction, preserved defaults/graph, verified target identity and target jobs
+running. Account retirement then failed with Operation not permitted, including
+when driven inside the desktop session. The precise SMAppService statuses and
+NSError domain/code were not captured by that build. The later user observation
+found no old publisher items in Login Items & Extensions and no prompts or
+notifications during the run. These are recorded hardware observations; the
+retirement fix was confirmed on the same MacBook afterwards (see Hardware
+acceptance at the end of this record).
+
+The editor must not infer an active leftover from that error description. BTM
+registration is associated with the registering app identity; the new app's
+notFound view need not be a removable old registration. The installed SDK says
+unregister returns kSMErrorJobNotFound for an already unregistered service, but
+current reports also identify SMAppServiceErrorDomain codes 1 and 113. P7 records
+fresh numeric before/after statuses, attempted/skipped disposition, and bounded
+error domain/code/description separately for both old items. The next diagnostic
+hardware run must establish the actual values rather than assuming error 1.
+
+The policy is status-first: 0/3 skips unregister and completes silently; fresh
+0/3 after an attempt likewise completes silently. Only an old item still observed
+as 1/2 after an accepted unregister or a recognized legacy refusal produces
+`legacy-items-remain`, a non-blocking completed result with one optional Login
+Items note. Both items are diagnosed even when one fails. Unknown errors with an
+active item remain retriable failures. Target registration failures and helper
+failures retain the account pending record and never use the legacy-only result.
+
+Machine proof and final account commit remain prerequisites. A user-owned,
+versioned completion receipt binds the retirement id, observations and one-time
+note before the pending record is cleared. Matching receipts settle a crash in
+the final deletion window. Later launches only observe, once per item and
+silently; they neither retry unregister forever nor re-ask the user. The editor
+contract documents the fields and bounds. The receipt is not a root authorization
+or evidence that an old launchd job can never be eligible again after reboot.
+
+This editor change does not alter launchd overrides, register an old identity,
+reset BTM, or remove another app identity's data. The reported enabled legacy
+Setup override needs a separate P5-C helper decision: disable only the known old
+job after verified commit, record prior override intent for recovery, and verify
+its unloaded/disabled disposition. Reboot/login behavior, exact old/new BTM
+ownership and the note's hardware applicability remain acceptance work.
+
+## P8: incomplete audio restart and bounded legacy removal
+
+The account/UI review found that an old failed-attempt marker could hide a new
+audio-not-ready result or verified machine generation. Audio failure now has its
+own persisted stop; restoration debt is separate from a successful rollback.
+Both helper shapes are handled: restartRequired demands a Mac restart with no
+further reload action, while a no-reload readiness failure permits an explicit,
+counted retry. Defaults uncertainty is stated and never converted into success.
+A native boot-session identity gates rearming after a restart; this account-owned
+metadata does not replace the helper's root-owned failure marker. New machine
+proof supersedes old-generation failed-attempt UI, without inventing account
+completion. The editor contract defines the exact fields and requests.
+
+Unknown legacy unregister failures were previously unbounded. Their first actual
+failure remains visible/retriable; the second active failure settles as the same
+optional legacy-items-remain note. Per-item counters and refusal observations
+are durable even on a machine-only launch without an account pending record.
+Only old items use this policy. Target component or helper failures still block
+completion. The note no longer claims that an old entry does nothing or proves
+anything about reboot; it only identifies the optional settings action.
+
+The Login Items opener again uses SMAppService's dedicated API first, with the
+previous URL retained only for an observable API exception. The API returns no
+success value, so no asynchronous failure is guessed. Russian labels use the
+system setting's name. The misleading Send details action was removed; the
+existing localized Show logs control performs that action directly.
+
+Display watchdogs keep the real request owned after their cap. Tests cover the
+170-second Continue/Recover and 70-second Ask transitions with fake time, without
+sleeping or resending a native mutation. Completion receipt validation covers
+unsafe modes, uid metadata, symlinks, hardlinks and oversized files. These are
+hermetic convergence checks, not installed audio or reboot acceptance.
+
+
+## P5-E: admission, boot identity and diagnostic account progress
+
+The slow-client review requires an initialization estimate that grows with the
+checker’s observed startup cost. Child initialization is `max(60s, 1.5*ready +
+10s)`, with its useful window and 10 seconds overhead, capped by remaining request
+time and 660 seconds. A Core Audio signal needs at least the bounded post-signal
+reserve defined in `audioMinimumAfterSignal`; a slow pre-reload wait therefore
+returns retryable audio-not-ready before any signal rather than forcing a Mac
+restart. P5-F supersedes the old cost-scaled admission with fixed floors and a bounded cure-on-refusal policy described below.
+The full arithmetic, command headroom and unbounded OS-call caveat are in
+[validation](../validation.md#p5-e-timing-and-restart-failure-review).
+
+Failed-restart markers belong to the helper-observed boot UUID. Only a boot
+change retires a failure; a same-boot process replacement does not rearm it.
+A signal-less intent may retry once after a verified live/non-zombie identity
+settles; a second interrupted intent returns restartRequired and actual saved
+legacy/graph state. A possibly signalled inherited intent is never removed just
+because its retry’s final process recheck failed. Rollback tracks verified job
+bootstrap separately from later catalog/default observations, so reaching the
+work ceiling does not erase true legacy-services-restored evidence.
+
+The diagnostic driver distinguishes helper transmission (`helperInvoked`) from
+fresh account progress (`accountStateAdvanced`). It compares the meaningful
+pre-perform semantic state/pending/retirement snapshot and canonical pending/receipt
+content hashes, excluding volatile times, after resume has loaded persisted account state. Changed account
+completion can succeed with helperInvoked false. Identical stale results and
+gate refusals still fail identity-helper-not-invoked. The collector continues a
+verified machine’s pending account retirement once, without activation or
+recovery, and records the retirement classification, per-item object and receipt
+metadata only. This follows the 2026-11-24 MacBook observation recorded in the P7
+section.
+
+The UI contract remains audio-not-ready with separate restartRequired,
+legacyServicesRestored, savedGraphPreserved and audioDefaultsPreserved booleans.
+Exhausted same-boot reloads demand restart; a first pre-signal budget refusal is
+retryable and a second consecutive refusal guides a restart without a reload-failure marker. Existing audio-restarting phase and
+elapsed/deadline fields are unchanged. No account or UI source changes are
+required by this helper revision; the diagnostic envelope adds
+`accountStateAdvanced: boolean` without redefining helperInvoked.
+
+
+## P5-F: old HAL cost cannot veto its cure
+
+Signal admission reserves 380s of fixed post-signal floors inside the 840s work
+ceiling; it never scales from old Core Audio readiness. With other work o, a
+pre-reload wait r is admitted if r+o<=460s. Old readiness may measure accumulated
+AirPlay registrations, so even a time refusal attempts the existing verified
+best-effort AirPlay reset exactly once. A boot-keyed root counter makes the
+second consecutive deferral give explicit Mac-restart guidance. No Core Audio
+failure marker is created for a signal that never happened; success or a new
+boot clears the counter. The child-cost estimate still scales from post-signal
+readiness, and floors apply otherwise. The detailed arithmetic and hardware
+limits are in the validation inventory.
+
+Known time refusals restore any prior durable signal intent, including its
+attempt count and date. Generic uncertain failures continue retaining conservative
+intent. Core Audio identity is rechecked before the first gate and again when
+classifying a time deferral; a promoted driver followed by an independently
+replaced Core process must keep legacy reload debt. Defaults flags describe
+actual restoration, separately from no-reload restart advice.
+
+Legacy markers whose mtime appears current or future are upgraded once to the
+helper's current boot UUID. Thereafter wall-clock skew cannot keep them alive
+across boots. Diagnostic account progress uses stable content, so atomic saves
+and timestamp-only changes cannot turn a repeated retirement refusal into fresh
+progress. Concurrent helper children use close-on-exec-by-default spawn
+attributes with explicit standard descriptor actions; the parent liveness pipe
+cannot leak via the raw pipe-to-fcntl window into another helper child.
+## P9: restoration must converge independently of migration admission
+
+Review of the P8 policy exposed a permanent dead end after rollback followed by
+a no-reload readiness failure during repair: both migration slots were consumed,
+while restoration debt prevented Start over. Restoration now has its own durable
+diagnostic counter and is exempt from the migration cap. Form B always retains
+one explicit repair action; form A keeps the restart instruction and trusts the
+helper's root marker to prevent another reload. A new boot re-arms both forms.
+When boot identity cannot be read, one explicit no-reload check per launch gives
+an escape without silently granting activation. Machine proof and successful
+recovery clear the debt at their respective boundaries; phase changes do not.
+Cancel also refuses prepared records with debt, so a phase checkpoint cannot
+discard an owed restoration.
+
+The page describes restored files/services as the previous version being put
+back, without claiming the loaded audio component is legacy. Copy naming an
+action is tested against the actual controls across locales, debt and cap states.
+A lost bridge response can release the client gate only after ten continuous
+seconds of positively idle native status after the display cap. Busy or missing
+status never unlocks it, and an old promise cannot unlock a newer request.
+
+Old-item removal now journals its bounded intent before calling SMAppService;
+a crash inside that call cannot cause an endless launch retry. Clean fresh
+accounts do not need a shared-setup receipt or a support directory merely to
+observe an absent item. Required receipt directory creation uses private mode
+and no-follow validation. These changes affect account-owned bookkeeping only;
+no root helper, audio reload, launchd override or installed hardware was changed
+or exercised here. The P7 hardware observations remain the motivation, not
+acceptance evidence for these P9 paths.
+
+
+## P5-G: do not count the cure's settling as another failure
+
+Keep the P5-F fixed 380s floor, but give a verified best-effort AirPlay reset
+five minutes to settle. Store reset/refusal times on the boot-relative monotonic
+clock. Early retries return a bounded wait estimate before catalog startup,
+without another reset or count increment. Expire unfinished counts after one
+hour; a count 2 restart verdict remains terminal until boot changes. Repeated
+Repair clicks after that verdict do no reset/probe work. Only audio-wait-dominant
+budget refusals advance the bound; causes distinguish that wait from other
+maintenance work. This is a local extension of the existing guidance record,
+with no new phase or recovery state machine.
+
+Invalid guidance fails conservatively as typed current-boot restart advice,
+is safely normalized when possible, and cannot turn post-signal cleanup into a
+failed audio transaction. Legacy rollback rechecks its recorded expected Core
+identity after restoring files before deciding that no reload debt is needed.
+
+Diagnostic account comparison excludes lastResult cause/detail churn, retains
+its structured outcome and boolean flags, validates JSON, retries EINTR, and
+distinguishes unreadable from absent files. No account/UI source or transport
+field change is needed. See the validation inventory for exact windows, tests
+and the unverified assumption that post-reset clients fit the 60–95s floors.
+## P10: an offered action must agree with native admission
+
+Question: how do interrupted retries converge without inviting a new activation
+or putting an already committed machine back into an old-generation UI?
+
+The reviews repeatedly found pages inferred from stale helper results while
+native admission used the pending phase. Admitting Continue in every phase would
+blur recovery and activation ownership; hiding rejected buttons alone could
+leave no forward path. Instead, normalize interrupted no-reload readiness/check
+records to prepared, preserve charged failure counts, and distinguish unknown
+mutation outcomes from confirmed rollback. Unknown outcomes resume recovery;
+consent answers stay on their sheet and continue the operation they interrupted.
+
+Native publishes actionPolicy as advice while independently revalidating each
+request. The page selects the matching request and refuses to enable it against
+a supplied false/absent capability. A generated native-plus-JSX invariant drives
+the real callbacks through LZBridge, rather than duplicating the page's request
+mapping. It also requires a forward action or explicit wait/restart instruction.
+The helper's root admission still owns every actual audio reload.
+
+An intent-only first slot is not a failed activation. The user journal marks
+dispatch on adapter entry and treats old records without that field conservatively.
+Legacy unregister persistence commits its candidate count only after the save;
+a failed save cannot consume an API attempt. Shared Setup refusals receive the
+same one-time informational note as account retirement, without inventing account
+commit or debt. If a second account still needs admission, the note stays inside
+that account’s Finish updating sheet. Its shared refusal and delivered bit carry
+into the fresh account journal; neither unregister nor the note repeats at
+account completion. Directory-security negative controls exercise both real unsafe
+directories and injected ownership metadata without privileged file operations.
+
+Preservation uncertainty is displayed by one rule on every result-bearing screen
+and banner, including cancelled restoration and committed outcomes. Durable
+result evidence survives later retirement errors. Neutral restoration copy is
+translated and makes no claim about which audio component is loaded. Form A's
+copy covers both a failed reload and boot-keyed no-signal deferral. After a new
+boot, Finish restoring first requests a repair with no activation permission;
+the integrated helper can consume already satisfied reload debt without another
+sound pause, or explicitly ask for activation if it is still needed.
+
+This changes the account/UI contract and its hermetic verification. It does not
+alter the root helper, restart audio, register jobs, or establish hardware
+acceptance. A signed run on hardware must still confirm the failure reply shapes
+(restart-required, too-slow deferral), reboot debt consumption, defaults and
+audible behavior; the success path is recorded under Hardware acceptance.
+
+
+## P5-H: every repeated time refusal must converge
+
+Keep the distinction between audio wait and other work for diagnosis, but cap
+total refusals independently at three and reserve at most two AirPlay resets
+before successful signal/new boot clears the record. The third refusal gives
+honest time-limit/restart guidance and performs no reset. Save each reset's
+reservation and monotonic timestamp before its external side effect. Existing
+audio-dominant count 2 and settling behavior remain unchanged.
+
+An unsafe entry for this guidance file is removed by name under the protected
+parent, using no-follow metadata and unlinkat. It is treated as absent rather
+than permanently requiring a reboot that cannot repair its link count/mode.
+Other hard-link data and symlink targets are preserved. Removal failures keep
+typed guidance but retain previous-boot retirement before validation. This is
+specific to advisory reset guidance; signed payload, consent, rollback and
+consumed-reload proof remain independent. The existing install lock serializes
+its read-modify-write. See validation for clock-step and hardware evidence limits.
+### P11: wait and check before recovering an unknown outcome
+
+Review found that a timeout may leave the helper running. A busy or other
+non-final reply cannot prove restoration, even when an older attempt rolled
+back. Keep the request journal in requesting and display an unknown outcome.
+The first action is a read-only identity-status check, with an explicit wait
+instruction. Only a successful check admits the separate Restore and reload
+choice; a new dispatch or launch requires another observation. Helper-unavailable
+has Login Items & Extensions guidance and a read-only Try again. Neither polling
+nor that check registers components or repairs audio. Restore wording allows for
+several minutes and makes file-restoration claims only from positive evidence.
+
+A crash-normalised readiness retry carries interrupted:true until a fresh reply.
+An earlier successful preservation flag is not fresh evidence that nothing changed.
+Publication is a pure projection: file writes stay in load/action/reply handling;
+status refresh failures are logged. Explicitly never-dispatched intents cannot
+be charged by a later rollback reply.
+
+The action invariant now covers every structural key under all three boot kinds,
+including accountFinish in every phase, real consent, missing boot IDs, false or
+absent dispatch flags and non-final replies. It asserts exact bridge/helper
+permissions, treats busy as deferred, and follows the next screen without reseeding.
+The coverage table itself is asserted. Matrix failures exposed stale consent
+controls after Start over and historical account counts blocking account finish;
+the UI and native admission now agree on both. This retains the existing migration
+and helper admission rules; it adds no automatic recovery or reload path.
+
+## Hardware acceptance observed (2026-11-24)
+
+Signed developer-diagnostic builds (Developer ID, not notarized) of this change set
+were exercised on two Apple-silicon Macs running macOS 27.x. These are observations
+of what ran, not a release qualification.
+
+- **Legacy retirement, MacBook.** On a Mac whose machine migration had already
+  committed, the new app found the old Login Item `notFound(3)` and skipped it,
+  found the old Setup item `enabled(1)`, unregistered it successfully (now
+  `notRegistered(0)`), cleared the pending record and wrote the retirement receipt.
+  No prompt appeared and Core Audio did not restart. The earlier `Operation not
+  permitted` came from unregistering an item the new identity could not see.
+- **Full upgrade from the published 0.2.3, Mac mini.** Starting from a 0.2.3 driver,
+  broker, app and Engine, the update needed one user action (approving the setup
+  helper in Login Items & Extensions) and then completed in 13.7 s: the helper
+  restarted `AirPlayXPCHelper` (2.4 s), restarted Core Audio, saw the catalog ready
+  2.8 s later after one transient retry, validated, verified consent, retired the
+  old items and committed. Defaults and the saved graph were preserved (the routing
+  document was re-serialised with identical content; this run was driven through the
+  diagnostic driver, with no visual check of the window), the 0.2.3 Engine and launch
+  daemon were removed, and a fresh checker snapshot took 0.3 s with a single AirPlay
+  registration since the new Core Audio started.
+- **Real update window, Mac mini.** After re-seeding the published 0.2.3 over the
+  migrated state, the update was driven through the real window by accessibility
+  automation (no commands to the helper). Observed: the "Finish updating LoopZ" sheet
+  with its six steps; "Blocked" until the setup helper was allowed in Login Items; a
+  helper that could not start after the app bundle had been replaced (launchd
+  `last exit code = 78`), shown first as the Login Items instruction and then as the
+  "still working, wait" screen; a refusal by the helper because the re-seeded old
+  broker job was registered through ServiceManagement ("A foreign job occupies a
+  LoopZ identity"); and, once the stale jobs were unloaded, Restore and reload
+  completing the update in 14.5 s (AirPlay helper restarted, Core Audio reloaded,
+  catalog ready 2.7 s later, committed, old setup item retired) with the normal
+  workspace, the saved device restored and the "LoopZ is up to date" card. The routing
+  document's SHA-256 (prefix `0a884e7a`) was unchanged before and after, and the default
+  output was unchanged. The re-seeded
+  state was not a realistic 0.2.3 machine (the 0.2.3 Repair ran over new components),
+  which is why the first attempts failed; it is evidence of the failure screens, not
+  of a normal update.
+- **Not yet observed on hardware:** rollback and restart-required/too-slow failure
+  paths (the interruption screens above were reached through a helper that never
+  started, not through a failed reload), the too-slow admission refusal, behaviour
+  across a reboot, a first install on a clean Mac, accounts other than the one that
+  updated, microphone consent, a live audio graph across the update, and Intel Macs.
+
+## Known limits of this change set
+
+- **Ordinary repair does not read back its signal record.** The ordinary maintenance
+  path stores `audioServiceSignalled` in `maintenance-session.plist` immediately after
+  it signals Core Audio, but only the identity paths read their own copy. If the helper
+  crashes after the signal and before `audio-restart-failed.plist` is written, a later,
+  explicitly authorised activation in the same boot could signal Core Audio again. The
+  same window existed before this change and needs a user-initiated activation to hit.
+- **Two opt-in mutation audits are not re-validated.**
+  `tests/identity_cleanup_mutation_tests.py` still aborts at its 28th mutation, whose
+  anchor the helper rework rewrote, and is marked stale.
+  `tests/identity_migration_mutation_tests.py` now generates every mutation after one
+  anchor was re-pointed, but nobody has re-run it to confirm each mutant is still
+  detected. Neither is part of CTest or CI.
+- **A definite helper refusal is shown as an unknown outcome.** When the helper
+  replies with a failure code that is not one of the named restart/deferral codes
+  (for example `audio-maintenance-failed: A foreign job occupies a LoopZ identity`),
+  the window keeps the "still working or could not confirm, wait a few minutes" screen
+  and only the logs carry the reason. The reply proves the helper ran and refused, so
+  the screen should say the update could not continue and give the reason category.
+- **A helper job bound to a replaced app bundle fails to start.** After
+  `/Applications/LoopZ.app` is replaced by a different bundle, launchd can refuse to
+  spawn `io.s-dev.loopz.setup` (`last exit code = 78: EX_CONFIG`) until the user turns
+  LoopZ off and on in Login Items & Extensions. The read-only status check now reports
+  `helper-unavailable` when no helper ever answers, so the window shows the Login Items
+  guidance instead of "wait". A helper that answers the start probe and then stalls or
+  dies is reported as `maintenance-timeout` or `maintenance-interrupted` and still gets the
+  "wait" screen, as intended; only the stall case has a test.

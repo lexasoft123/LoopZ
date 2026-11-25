@@ -51,7 +51,7 @@ await S.native("helper", { action: "migrate", mode: "ok", otherActive: [] });
 await S.click(S.T("Try again"));
 await S.expectScreen("login-approval");
 await S.shot("05-login-approval");
-await S.click(S.T("Open Login Items"));
+await S.click(S.T("Open Login Items & Extensions"));
 await S.waitFor(
     async () => (await S.native("facts")).loginSettingsOpened === 1,
     "System Settings to open",

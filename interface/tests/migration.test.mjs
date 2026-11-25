@@ -41,12 +41,12 @@ const section11 = [
     "Allow LoopZ Engine to use app audio to continue.",
     "If you skip, microphone sources stay silent until you allow LoopZ Engine in Privacy settings.",
     "If you skip, app audio sources stay silent until you allow LoopZ Engine in Privacy settings.",
-    "Reload audio to finish. Sound from all apps pauses briefly.",
+    "Reload audio to finish. Sound from all apps pauses, and this can take several minutes.",
     "Allow LoopZ in Login Items to start it at login.",
     "macOS could not add LoopZ to Login Items. You can turn it on later in Settings.",
     "Finish the update for this account.",
     "An update was interrupted. Recover to continue.",
-    "The update did not finish. LoopZ restored the previous version. Nothing was lost.",
+    "LoopZ cleaned up an earlier update that did not finish. Nothing was lost. Continue to update LoopZ.",
     "LoopZ Engine was not allowed to use the microphone, so LoopZ restored the previous version.",
     "LoopZ Engine was not allowed to use app audio, so LoopZ restored the previous version.",
     "The previous LoopZ Engine is missing, so there is no earlier version to return to. Your mixes are kept.",
@@ -58,7 +58,7 @@ const section11 = [
     "LoopZ kept a copy of a mix you changed during the update: {path}.",
     "LoopZ is up to date.",
     // Buttons the brief names.
-    "Open Login Items",
+    "Open Login Items & Extensions",
     "Keep it off",
     "Reload audio",
     "Allow",
@@ -112,7 +112,7 @@ const extras = [
     "Allow the LoopZ setup helper in System Settings, then continue.",
     "LoopZ could not finish the update. Show logs for details.",
     "An unreadable update record was set aside. You can start the update again.",
-    "The update was applied, but LoopZ has not confirmed it yet. Continue to check again.",
+    "The update was applied, but LoopZ has not confirmed it yet. Wait a few minutes, then choose Continue to check again.",
 ];
 
 const temporary = await mkdtemp(join(tmpdir(), "loopz-migration-"));
@@ -131,7 +131,7 @@ export function render(state, language = 'en') {
     const html = renderToStaticMarkup(React.createElement(React.Fragment, null,
         React.createElement(MigrationPanel, {state, transport, refresh() {}, onShowLogs() {}}),
         React.createElement(MigrationBanners, {state, transport, refresh() {}, onShowLogs() {}})));
-    return {html, calls};
+    return {html:html.replace(/&amp;/g, "&"), calls};
 }
 export function renderSetup(state) {
     setLanguage('en');
@@ -191,6 +191,367 @@ export function renderSetup(state) {
     });
     const screen = (migration, probe) =>
         migrationView(state(migration, probe))?.id ?? null;
+    test("P7 legacy-only completion is nonblocking, localized and has no retry", () => {
+        const value = state(
+            snapshot(
+                "legacy-items-remain",
+                {},
+                { ok: true, accountCommitted: true, legacyItemsRemain: true },
+            ),
+        );
+        assert.equal(blocksMaintenance(value), false);
+        for (const language of ["en", "ru", "zh-CN"]) {
+            const html = render(value, language).html;
+            assert(html.includes('data-screen="legacy-items-remain"'));
+            assert(
+                !html.includes('class="lz-migration"') &&
+                    !html.includes('data-act="retry"'),
+            );
+            assert(html.includes('data-act="done"'));
+            assert(!html.includes('role="alert"'));
+        }
+        const html = render(value).html;
+        assert(
+            html.includes("LoopZ is updated.") &&
+                html.includes("Open Login Items & Extensions"),
+        );
+        assert(
+            !html.includes("Finish updating LoopZ") &&
+                !html.includes("Try again"),
+        );
+    });
+
+    test("P7 helper failures cannot impersonate completed legacy retirement", () => {
+        for (const result of [
+            { ok: false, accountCommitted: true, legacyItemsRemain: true },
+            { ok: true, accountCommitted: false, legacyItemsRemain: true },
+            { ok: true, accountCommitted: true, legacyItemsRemain: false },
+        ]) {
+            const value = state(snapshot("legacy-items-remain", {}, result));
+            assert.equal(migrationView(value).id, "failed");
+            assert(
+                !render(value).html.includes(
+                    "An old LoopZ item may still be listed",
+                ),
+            );
+        }
+    });
+    test("P8 audio failures outrank old rollback markers and never assert unverified defaults", () => {
+        for (const language of ["en", "ru", "zh-CN"])
+            for (const restart of [false, true]) {
+                const identity = snapshot(
+                    "audio-not-ready",
+                    {
+                        pendingPhase: "requesting",
+                        audioRestoreRequired: true,
+                        failedAttempt: {
+                            version: 1,
+                            attemptCount: 1,
+                            cause: "old failure",
+                        },
+                    },
+                    {
+                        ok: false,
+                        code: "audio-not-ready",
+                        restartRequired: restart,
+                        legacyServicesRestored: true,
+                        savedGraphPreserved: true,
+                        audioDefaultsPreserved: false,
+                    },
+                );
+                const value = state(identity);
+                assert.equal(migrationView(value).id, "audio-not-ready");
+                assert.equal(migrationView(value).restoreRequired, true);
+                const { html } = render(value, language);
+                assert(
+                    html.includes(
+                        language === "en"
+                            ? "default sound devices may have changed"
+                            : language === "ru"
+                              ? "могли измениться"
+                              : "默认声音设备可能已更改",
+                    ),
+                );
+                assert(
+                    !html.includes(
+                        language === "en"
+                            ? "Nothing was changed"
+                            : language === "ru"
+                              ? "Ничего не изменилось"
+                              : "未作任何更改",
+                    ),
+                );
+                assert(!html.includes('data-act="retry-update"'));
+                assert(!html.includes('data-act="restore-audio"'));
+                assert.equal(
+                    html.includes('data-act="try-audio-again"'),
+                    !restart,
+                );
+                identity.failedAttempt.attemptCount = 2;
+                assert.equal(
+                    render(state(identity), language).html.includes(
+                        'data-act="try-audio-again"',
+                    ),
+                    !restart,
+                );
+            }
+        const verified = snapshot(
+            "account-finish-required",
+            {
+                failedAttempt: { attemptCount: 1 },
+                pendingPhase: "account-pending",
+            },
+            { identityMachineMigrated: true, targetIdentityVerified: true },
+        );
+        assert.equal(migrationView(state(verified)).id, "account-finish");
+    });
+    test("P9 action copy and debt controls agree across reply types, limits and locales", () => {
+        for (const language of ["en", "ru", "zh-CN"])
+            for (const restart of [false, true])
+                for (const debt of [false, true])
+                    for (const capped of [false, true])
+                        for (const code of [
+                            "audio-not-ready",
+                            "legacy-reload-required",
+                            "activation-required",
+                        ])
+                            for (const phase of ["prepared", "requesting"]) {
+                                const value = state(
+                                    snapshot(
+                                        code,
+                                        {
+                                            pendingPhase: phase,
+                                            audioRestoreRequired: debt,
+                                            failedAttempt: {
+                                                attemptCount: capped ? 2 : 1,
+                                            },
+                                        },
+                                        {
+                                            ok: false,
+                                            code,
+                                            restartRequired: restart,
+                                            legacyServicesRestored: true,
+                                            savedGraphPreserved: true,
+                                            activationRequired:
+                                                code !== "audio-not-ready",
+                                        },
+                                    ),
+                                );
+                                const { html } = render(value, language);
+                                const restore =
+                                    debt ||
+                                    (phase === "requesting" &&
+                                        code !== "audio-not-ready");
+                                const expected = restart
+                                    ? []
+                                    : code === "audio-not-ready"
+                                      ? !debt && capped
+                                          ? phase === "prepared"
+                                              ? ["cancel"]
+                                              : []
+                                          : ["try-audio-again"]
+                                      : restore
+                                        ? ["restore-audio"]
+                                        : capped
+                                          ? ["cancel"]
+                                          : ["retry-update", "cancel"];
+                                const actual = [
+                                    ...html.matchAll(/<button\b([^>]*)>/g),
+                                ]
+                                    .filter(
+                                        (match) =>
+                                            !/(?:^|\s)disabled(?:=|\s|$)/.test(
+                                                match[1],
+                                            ),
+                                    )
+                                    .map(
+                                        (match) =>
+                                            match[1].match(
+                                                /data-act="([^"]+)"/,
+                                            )?.[1],
+                                    )
+                                    .filter(Boolean);
+                                assert.deepEqual(
+                                    actual.sort(),
+                                    expected.sort(),
+                                    `${language}/${restart}/${debt}/${capped}/${code}/${phase}`,
+                                );
+                                const sentence = restart
+                                    ? "Audio is still too slow to start. The previous version of LoopZ was put back and your mixes are safe. Restart your Mac, then open LoopZ to finish updating."
+                                    : code === "audio-not-ready"
+                                      ? !debt && capped
+                                          ? "Audio was too slow to start."
+                                          : "Audio was too slow to start. Try again in a few minutes."
+                                      : restore
+                                        ? "The previous version" +
+                                          String.fromCharCode(39) +
+                                          "s files are back. Audio needs one more reload to finish restoring. Sound from all apps pauses, and this can take several minutes."
+                                        : capped
+                                          ? "The previous version of LoopZ was put back. Your mixes were kept."
+                                          : "The previous version of LoopZ was put back. Your mixes were kept. You can try the update again.";
+                                assert(
+                                    html
+                                        .replace(
+                                            /&#x27;/g,
+                                            String.fromCharCode(39),
+                                        )
+                                        .includes(
+                                            language === "en"
+                                                ? sentence
+                                                : copy[sentence][
+                                                      language === "ru" ? 0 : 1
+                                                  ],
+                                        ),
+                                    sentence,
+                                );
+                                const act = (id) =>
+                                    html.includes('data-act="' + id + '"');
+                                if (restart) {
+                                    assert(
+                                        !act("try-audio-again") &&
+                                            !act("restore-audio") &&
+                                            !act("retry-update"),
+                                    );
+                                    continue;
+                                }
+                                if (debt) assert(!act("cancel"));
+                                if (debt)
+                                    assert.equal(
+                                        Number(act("try-audio-again")) +
+                                            Number(act("restore-audio")),
+                                        1,
+                                    );
+                                if (
+                                    html.includes(
+                                        language === "en"
+                                            ? "Try again in a few minutes"
+                                            : language === "ru"
+                                              ? "Повторите попытку через несколько минут"
+                                              : "请过几分钟重试",
+                                    )
+                                )
+                                    assert(act("try-audio-again"));
+                                const capSentence =
+                                    language === "en"
+                                        ? "Choose Start over"
+                                        : language === "ru"
+                                          ? "Выберите «Начать заново»"
+                                          : "请选择“重新开始”";
+                                if (html.includes(capSentence))
+                                    assert(act("cancel"));
+                                if (act("restore-audio"))
+                                    assert(!act("retry-update"));
+                            }
+        const missingBoot = state(
+            snapshot(
+                "audio-not-ready",
+                {
+                    pendingPhase: "requesting",
+                    audioRestoreRequired: true,
+                    restartCheckAvailable: true,
+                    failedAttempt: { attemptCount: 2 },
+                },
+                { ok: false, restartRequired: true },
+            ),
+        );
+        for (const language of ["en", "ru", "zh-CN"]) {
+            const { html } = render(missingBoot, language);
+            assert(html.includes('data-act="check-restart"'));
+            assert(!html.includes('data-act="try-audio-again"'));
+        }
+    });
+    test("P6 rollback offers an explicit retry, restored debt and a durable cap in every locale", () => {
+        const failedAttempt = {
+            version: 1,
+            cause: "The validation device was not visible in the public audio catalog.",
+            attemptCount: 1,
+        };
+        const page = (extra, result) =>
+            render(
+                state(
+                    snapshot(
+                        "update-rolled-back",
+                        { failedAttempt, pendingPhase: "prepared", ...extra },
+                        result,
+                    ),
+                ),
+            ).html;
+        const retry = page();
+        assert(retry.includes("Retry and reload"));
+        assert(!retry.includes(">Reload audio<"));
+        assert(
+            retry.includes(
+                "macOS did not make the updated audio components ready in time.",
+            ),
+        );
+        const capped = page({
+            failedAttempt: { ...failedAttempt, attemptCount: 2 },
+        });
+        assert(!capped.includes('data-act="retry-update"'));
+        assert(capped.includes("Start over") && capped.includes("Show logs"));
+        const debt = page(
+            { pendingPhase: "requesting" },
+            { rollbackCompleted: true, activationRequired: true },
+        );
+        assert(debt.includes("Restore and reload"));
+        assert(!debt.includes("Retry and reload"));
+        assert(
+            debt.includes("Audio needs one more reload to finish restoring"),
+        );
+    });
+    test("P6 busy view describes reload and contains no choices or settings opener", () => {
+        const html = render(
+            state(
+                snapshot("migrating", {
+                    busy: true,
+                    progress: {
+                        state: "migrating",
+                        phase: "audio-restarting",
+                        elapsed: 35,
+                    },
+                    requiredConsent: ["microphone"],
+                    consent: { microphone: "denied" },
+                }),
+            ),
+        ).html;
+        assert(
+            html.includes(
+                "Reloading audio. Sound from all apps pauses for a moment",
+            ),
+        );
+        assert(!html.includes('role="switch"') && !html.includes("data-kind="));
+        assert(
+            !html.includes("Open settings") &&
+                !html.includes("Your audio keeps playing"),
+        );
+        assert(html.includes("Show logs"));
+    });
+    test("P6 recovered, restored and retry feedback are neutral", () => {
+        const recovered = render(state(snapshot("identity-recovered"))).html;
+        assert(recovered.includes("LoopZ cleaned up an earlier update"));
+        assert(recovered.includes(">Continue<"));
+        const restored = render(
+            state(snapshot("identity-restored", {}, { ok: true })),
+        ).html;
+        assert(
+            restored.includes("The previous version of LoopZ was put back."),
+        );
+        assert(!restored.includes("LoopZ could not finish"));
+        const choices = render(
+            state(
+                snapshot("awaiting-choices", {
+                    choicesKept: true,
+                    legacyLoginKnown: true,
+                }),
+            ),
+        ).html;
+        assert(
+            choices.includes(
+                "Your choices are kept. Select Update LoopZ to try again.",
+            ),
+        );
+        assert(!choices.includes("We could not read your previous setting."));
+    });
 
     test("every section 11 string has copy in en, ru and zh, and none is orphaned", async () => {
         for (const key of [...section11, ...extras]) {
@@ -500,7 +861,7 @@ export function renderSetup(state) {
             assert(!denied.includes(">Try again<"), status);
             assert(
                 denied.includes(
-                    "Allow it in System Settings → Privacy &amp; Security → Microphone, or skip for now.",
+                    "Allow it in System Settings → Privacy & Security → Microphone, or skip for now.",
                 ),
                 status,
             );
@@ -563,7 +924,7 @@ export function renderSetup(state) {
             ),
         ).html;
         // Helper text, not a button caption.
-        assert(html.includes("If you skip, app audio sources stay silent"));
+        assert(html.includes("Skipped. App audio sources stay silent"));
         // The denied microphone explains the block instead (which already offers Skip).
         assert(!html.includes("If you skip, microphone sources stay silent"));
         assert(html.includes("or skip for now."));
@@ -705,7 +1066,7 @@ export function renderSetup(state) {
         });
         for (const text of [
             "Allow LoopZ in Login Items to start it at login.",
-            "Open Login Items",
+            "Open Login Items & Extensions",
             ">Keep it off<",
             ">Continue<",
         ])
@@ -724,7 +1085,7 @@ export function renderSetup(state) {
         assert(recovery.includes(">Recover<"));
         assert(
             page("identity-recovered", { ok: false }).includes(
-                "The update did not finish. LoopZ restored the previous version. Nothing was lost.",
+                "LoopZ cleaned up an earlier update that did not finish. Nothing was lost. Continue to update LoopZ.",
             ),
         );
         const reload = page("activation-required", {
@@ -732,7 +1093,7 @@ export function renderSetup(state) {
         });
         assert(
             reload.includes(
-                "Reload audio to finish. Sound from all apps pauses briefly.",
+                "Reload audio to finish. Sound from all apps pauses, and this can take several minutes.",
             ),
         );
         assert(reload.includes(">Reload audio<"));
@@ -1152,17 +1513,15 @@ export function renderSetup(state) {
             assert.equal(calls.length, 0, code);
         }
     });
-    test("effects only log: no effect reaches a mutating request", async () => {
+    test("the component installs the behaviourally tested read-only probe lifecycle", async () => {
         const source = await readFile(
             new URL("../src/Migration.jsx", import.meta.url),
             "utf8",
         );
-        const effects = [
-            ...source.matchAll(/useEffect\(([\s\S]*?)\n    \}, \[/g),
-        ].map((match) => match[1]);
-        assert(effects.length >= 2);
-        for (const body of effects)
-            assert(!/send\(|requests\.|identity-migration/.test(body), body);
+        assert.match(
+            source,
+            /useEffect\(\s*\(\) =>\s*startIdentityStatusProbes\(requestGate.current/,
+        );
     });
     test("Repair and Update on a legacy install cannot reach the maintenance path with the gate on", () => {
         for (const probe of [
@@ -1498,7 +1857,7 @@ export function renderSetup(state) {
         const OPENERS = [
             "Show logs",
             "Open settings",
-            "Open Login Items",
+            "Open Login Items & Extensions",
             "Open microphone privacy settings",
             "Open app audio privacy settings",
         ];
@@ -1924,7 +2283,12 @@ export function renderSetup(state) {
                         if (!caption) continue;
                         captions.add(language + ":" + caption);
                         assert(
-                            caption.split(/\s+/).length <= 3,
+                            caption.split(/\s+/).length <=
+                                (caption === "Open Login Items & Extensions"
+                                    ? 5
+                                    : caption === "Объекты входа и расширения"
+                                      ? 4
+                                      : 3),
                             `${language} caption too long: ${caption}`,
                         );
                         assert(
@@ -1932,7 +2296,13 @@ export function renderSetup(state) {
                             `${language} sentence caption: ${caption}`,
                         );
                         assert(
-                            caption.length <= 26,
+                            caption.length <=
+                                ([
+                                    "Open Login Items & Extensions",
+                                    "Объекты входа и расширения",
+                                ].includes(caption)
+                                    ? 30
+                                    : 26),
                             `${language} caption too wide: ${caption}`,
                         );
                     }

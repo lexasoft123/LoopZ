@@ -1,5 +1,6 @@
 // macOS drops the new login item while the helper is migrating and refuses to add
-// it again: an informational banner, no blocked workspace, and a way forward later.
+// it again: a genuine retirement-pending banner with Retry/Keep it off. The
+// committed account record remains, and the workspace stays usable.
 //=== phase 1: the banner
 await S.native("login", { dropDuringMigrate: true });
 await S.toPrepared();
@@ -9,10 +10,14 @@ let facts = await S.native("facts");
 if (facts.current.status !== 1)
     throw new Error("the new login item should start enabled");
 await S.click(S.T("Update LoopZ"));
-await S.expectScreen("login-unavailable");
+await S.expectScreen("retirement-pending");
 S.expectNotice(
-    "macOS could not add LoopZ to Login Items. You can turn it on later in Settings.",
+    "LoopZ is updated, but start at login is not ready. Try again or keep it off.",
 );
+if (!S.isEnabled(S.T("Retry")) || !S.isEnabled(S.T("Keep it off")))
+    throw new Error(
+        "a target registration failure must offer a real way forward",
+    );
 await S.shot("01-login-unavailable");
 facts = await S.native("facts");
 if (facts.legacyLogin.removals !== 0)
@@ -24,7 +29,10 @@ if (document.querySelector(".lz-migration"))
 if (!S.isEnabled(S.T("Settings")))
     throw new Error("the workspace must stay usable");
 await S.openLogs();
-await S.expectLogs(["state=login-item-unavailable"]);
+await S.expectLogs([
+    "state=retirement-pending",
+    "code=target-login-unavailable",
+]);
 await S.closeLogs();
 await S.native("login", { registerMode: 0 });
 return "relaunch";

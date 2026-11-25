@@ -19,12 +19,20 @@
       "displayName": "Release with target identities and migration enabled",
       "binaryDir": "${sourceDir}/build/release-target",
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "LOOPZ_IDENTITY_SET": "target", "LOOPZ_MIGRATE_IDENTITY": "ON" }
+    },
+    {
+      "name": "release-target-diag",
+      "inherits": "release-target",
+      "displayName": "Developer diagnostics only (never a release)",
+      "binaryDir": "${sourceDir}/build/release-target-diag",
+      "cacheVariables": { "LOOPZ_IDENTITY_DIAGNOSTIC_DRIVER": "ON" }
     }
   ],
   "buildPresets": [
     { "name": "release", "configurePreset": "release", "jobs": 4 },
     { "name": "target-identities", "configurePreset": "target-identities", "jobs": 4 },
-    { "name": "release-target", "configurePreset": "release-target", "jobs": 4 }
+    { "name": "release-target", "configurePreset": "release-target", "jobs": 4 },
+    { "name": "release-target-diag", "configurePreset": "release-target-diag", "jobs": 4 }
   ],
   "testPresets": [
     {
@@ -43,6 +51,13 @@
     {
       "name": "release-target",
       "configurePreset": "release-target",
+      "environment": { "LOOPZ_IDENTITY_SET": "target" },
+      "output": { "outputOnFailure": true },
+      "execution": { "jobs": 2 }
+    },
+    {
+      "name": "release-target-diag",
+      "configurePreset": "release-target-diag",
       "environment": { "LOOPZ_IDENTITY_SET": "target" },
       "output": { "outputOnFailure": true },
       "execution": { "jobs": 2 }

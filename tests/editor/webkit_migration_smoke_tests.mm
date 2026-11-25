@@ -104,6 +104,9 @@ std::string jsonString(id value) {
 @property int removals;
 // Unregistering fails and leaves the item registered (a stuck legacy item).
 @property bool failRemove;
+@property NSInteger removeFailureCode;
+@property bool changeAfterFailure;
+@property int failedStatus;
 @end
 @implementation SmokeLoginItem
 - (SMAppServiceStatus)status {
@@ -128,10 +131,12 @@ std::string jsonString(id value) {
 - (BOOL)unregisterAndReturnError:(NSError**)error {
     ++_removals;
     if (_failRemove) {
+        if (_changeAfterFailure)
+            _fakeStatus = static_cast<SMAppServiceStatus>(_failedStatus);
         if (error)
             *error = [NSError
                 errorWithDomain:@"SMAppServiceErrorDomain"
-                           code:kSMErrorInternalFailure
+                           code:_removeFailureCode ?: kSMErrorInternalFailure
                        userInfo:@{
                            NSLocalizedDescriptionKey : @"Operation not permitted (SMOKE-RAW-retire)"
                        }];
@@ -157,6 +162,8 @@ struct World {
     std::mutex mutex;
     fs::path root, home, support, artifacts, sealedEngine;
     std::string scenario, language, variant;
+    bool defaultsWarning{false};
+    std::string bootSession{"fixture-boot"};
     std::vector<std::string> sentinels;
     SmokeLoginItem *current{nil}, *legacyLogin{nil}, *legacySetup{nil};
     // Modelled machine state behind the faked probe and helper.
@@ -242,13 +249,14 @@ std::string mode(World& w, const std::string& action) {
     const auto found = w.helperMode.find(action);
     return found == w.helperMode.end() ? "ok" : found->second;
 }
-NSDictionary* fakeHelper(NSDictionary* request) {
+NSDictionary* fakeHelperResult(NSDictionary* request) {
     World& w = *gWorld;
     NSString* action = request[@"action"];
     // The mutating actions take long enough for the page to observe a busy screen.
     const bool mutating =
         [@[ @"migrate", @"repair", @"identity-account-finish" ] containsObject:action ?: @""];
-    std::this_thread::sleep_for(std::chrono::milliseconds(mutating ? 500 : 60));
+    std::this_thread::sleep_for(
+        std::chrono::milliseconds(mutating ? (w.scenario.starts_with("p6-") ? 1500 : 500) : 60));
     std::lock_guard lock(w.mutex);
     w.helperCalls.push_back(str(action));
     w.lastHelperRequest = request;
@@ -268,8 +276,14 @@ NSDictionary* fakeHelper(NSDictionary* request) {
     // Everything else crosses the real helper request boundary.
     if (NSDictionary* invalid = validateAudioMaintenanceRequest(request))
         tripwire("the real helper boundary rejected a request: " + jsonString(invalid));
-    if ([action isEqual:@"identity-status"])
+    if ([action isEqual:@"identity-status"]) {
+        const std::string choice = mode(w, "identity-status");
+        if (choice == "busy")
+            return @{@"ok" : @NO, @"code" : @"audio-maintenance-busy"};
+        if (choice == "unavailable")
+            return @{@"ok" : @NO, @"code" : @"helper-unavailable"};
         return helperFixture(w.machineMigrated ? @"identity-status" : @"identity-status-legacy");
+    }
     NSString* login = request[@"loginChoice"];
     NSDictionary* consent = request[@"consent"] ?: @{};
     NSDictionary* waived = request[@"consentWaived"] ?: @{};
@@ -282,6 +296,46 @@ NSDictionary* fakeHelper(NSDictionary* request) {
         if (![consent[kind] isEqual:@"authorized"] && ![waived[kind] isEqual:@YES])
             [missing addObject:kind];
     const std::string m = mode(w, str(action));
+    if (m == "audio-slow" || m == "audio-slow-cancelled" || m == "audio-restart-failed")
+        return @{
+            @"ok" : @NO,
+            @"code" : @"audio-not-ready",
+            @"restartRequired" : @(m == "audio-restart-failed"),
+            @"legacyServicesRestored" : @YES,
+            @"savedGraphPreserved" : @YES,
+            @"audioDefaultsPreserved" : @(m == "audio-slow"),
+            @"audioDefaultsRestorationCancelled" : @(m != "audio-slow"),
+            @"notices" : m == "audio-slow" ? @[] : @[ @"audio-default-restoration-cancelled" ]
+        };
+    if (m == "recovered-once") {
+        w.helperMode[str(action)] = "ok";
+        return @{
+            @"ok" : @NO,
+            @"code" : @"identity-recovered",
+            @"rollbackCompleted" : @YES,
+            @"lastStep" : @"identity-prepared"
+        };
+    }
+    if ((m == "activation-two-step" || m == "activation-rollback") &&
+        ![request[@"allowActivation"] isEqual:@YES])
+        return @{@"ok" : @NO, @"code" : @"activation-required", @"activationRequired" : @YES};
+    if (m == "activation-rollback")
+        return @{
+            @"ok" : @NO,
+            @"code" : @"activation-required",
+            @"activationRequired" : @YES,
+            @"rollbackCompleted" : @YES,
+            @"legacyServicesRestored" : @YES,
+            @"audioReloadRequired" : @YES,
+            @"cause" : @"The validation device was not visible in the public audio catalog.",
+            @"lastStep" : @"identity-user-started"
+        };
+    if (m == "busy")
+        return @{@"ok" : @NO, @"code" : @"audio-maintenance-busy"};
+    if (m == "unavailable")
+        return @{@"ok" : @NO, @"code" : @"helper-unavailable"};
+    if (m == "restore-ok")
+        return @{@"ok" : @YES, @"legacyReloadCompleted" : @YES};
     if (m == "timeout") {
         if (w.timeoutCompletesInBackground) {
             w.machineMigrated = true;
@@ -328,6 +382,18 @@ NSDictionary* fakeHelper(NSDictionary* request) {
     w.accountLegacy = false;
     w.legacyDaemon = false;
     return reply;
+}
+NSDictionary* fakeHelper(NSDictionary* request) {
+    NSDictionary* result = fakeHelperResult(request);
+    if (gWorld->defaultsWarning && [@[ @"migrate", @"repair", @"identity-account-finish" ]
+                                       containsObject:request[@"action"]]) {
+        NSMutableDictionary* warning = [result mutableCopy];
+        warning[@"audioDefaultsPreserved"] = @NO;
+        warning[@"audioDefaultsRestorationCancelled"] = @YES;
+        warning[@"notices"] = @[ @"audio-default-restoration-cancelled" ];
+        return warning;
+    }
+    return result;
 }
 
 // ---- the faked Engine consent edge (signature check + launch + TCC) ---------------------
@@ -508,6 +574,14 @@ void installEdgeTripwires() {
     });
     swizzleInstance(NSWorkspace.class, @selector(openURL:), ^BOOL(id, NSURL* url) {
         const std::string value = str(url.absoluteString);
+        if (value == "x-apple.systempreferences:com.apple.LoginItems-Settings.extension") {
+            std::lock_guard lock(gWorld->mutex);
+            ++gWorld->loginSettingsOpened;
+            if (gWorld->approveLoginOnOpen &&
+                gWorld->current.fakeStatus == SMAppServiceStatusRequiresApproval)
+                gWorld->current.fakeStatus = SMAppServiceStatusEnabled;
+            return YES;
+        }
         const bool allowed =
             value == "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone" ||
             value == "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture";
@@ -591,7 +665,8 @@ NSDictionary* requestAudioMaintenance(NSString*) {
                                 ? body[@"request"]
                                 : nil;
     // Status polls are not user actions.
-    const bool action = request && ![request[@"action"] isEqual:@"status"];
+    const bool action = request && (![request[@"action"] isEqual:@"status"] ||
+                                    [request[@"checkHelper"] isEqual:@YES]);
     size_t index = 0;
     if (action) {
         std::lock_guard lock(w.mutex);
@@ -641,6 +716,9 @@ NSDictionary* requestAudioMaintenance(NSString*) {
         script.clear();
         for (NSString* outcome in body[@"outcomes"])
             script.push_back(str(outcome));
+        reply(@{@"ok" : @YES}, nil);
+    } else if ([cmd isEqual:@"defaults-warning"]) {
+        w.defaultsWarning = [body[@"value"] boolValue];
         reply(@{@"ok" : @YES}, nil);
     } else if ([cmd isEqual:@"helper"]) {
         std::lock_guard lock(w.mutex);
@@ -712,6 +790,9 @@ NSDictionary* requestAudioMaintenance(NSString*) {
         reply(@{@"ok" : @YES}, nil);
     } else if ([cmd isEqual:@"facts"]) {
         std::lock_guard lock(w.mutex);
+        NSDictionary* pendingRecord = [NSDictionary
+            dictionaryWithContentsOfFile:ns((w.support / "identity-account-pending.plist")
+                                                .string())];
         NSMutableArray* helper = [NSMutableArray array];
         for (const auto& call : w.helperCalls)
             [helper addObject:ns(call)];
@@ -723,6 +804,7 @@ NSDictionary* requestAudioMaintenance(NSString*) {
             [privacy addObject:ns(url)];
         reply(@{
             @"helperCalls" : helper,
+            @"lastHelperRequest" : w.lastHelperRequest ?: @{},
             @"consentCalls" : consent,
             @"privacyOpened" : privacy,
             @"lastMigrateRequest" : (id)(w.helperRequests["migrate"] ?: w.helperRequests["identity-account-finish"] ?: w.helperRequests["repair"] ?: (id)NSNull.null),
@@ -738,6 +820,7 @@ NSDictionary* requestAudioMaintenance(NSString*) {
             // The saved record's phase, read from the real pending file (an oracle that
             // does not go through the page): the driver derives what Update must send.
             @"pendingPhase" : pendingPhase(w),
+            @"audioRestoreRequired": pendingRecord[@"audioRestoreRequired"] ?: @NO,
             @"machineMigrated" : @(w.machineMigrated),
             @"variant" : ns(w.variant),
             @"size" : @[ @(w.width), @(w.height) ],
@@ -890,7 +973,11 @@ IdentityEditorOperations productionOperations(World& w) {
     login.invalidate = [] {};
     login.maintenance = fakeHelper;
     login.consent = makeMigrationConsentRequest(fakeEngineValidate, fakeEngineCommand);
-    return makeIdentityEditorOperations(w.support, std::move(login), true);
+    auto editor = makeIdentityEditorOperations(w.support, std::move(login), true);
+    editor.bootSession = [&w]() -> NSString* {
+        return w.scenario == "p9-unknown-boot" ? @"" : ns(w.bootSession);
+    };
+    return editor;
 }
 
 App launch(World& w, const fs::path& interfaceDirectory, const std::string& driver) {
@@ -1058,6 +1145,96 @@ std::vector<std::string> phasesOf(const std::string& script) {
 void configure(World& w) {
     writeRoutes(w, {"microphone", "application-capture"});
     const auto& s = w.scenario;
+    if (s.starts_with("p11-")) {
+        writeRoutes(w, {});
+        w.current.fakeStatus = SMAppServiceStatusEnabled;
+        if (s == "p11-interrupted") {
+            NSDictionary* record = @{
+                @"version" : @1,
+                @"uid" : @(getuid()),
+                @"targetBefore" : @1,
+                @"registeredTarget" : @NO,
+                @"loginChoice" : @"on",
+                @"accountFinish" : @NO,
+                @"legacyLoginKnown" : @YES,
+                @"phase" : @"requesting",
+                @"lastResult" :
+                    @{@"ok" : @NO, @"code" : @"audio-not-ready", @"audioDefaultsPreserved" : @YES},
+                @"activationIntent" : @{@"attemptCount" : @1, @"dispatched" : @YES}
+            };
+            [record writeToFile:ns((w.support / "identity-account-pending.plist").string())
+                     atomically:YES];
+            chmod((w.support / "identity-account-pending.plist").c_str(), 0600);
+        }
+        return;
+    }
+    if (s.starts_with("p10-")) {
+        writeRoutes(w, {});
+        w.current.fakeStatus = SMAppServiceStatusEnabled;
+        if (s == "p10-shared-note" || s == "p10-shared-account") {
+            w.machineMigrated = true;
+            w.accountLegacy = s == "p10-shared-account";
+            w.legacyDaemon = false;
+            w.legacySetup.failRemove = true;
+            w.legacySetup.removeFailureCode = 1;
+        } else {
+            const bool debt = s == "p10-after-boot";
+            NSDictionary* last = @{
+                @"ok" : @NO,
+                @"code" : @"audio-not-ready",
+                @"restartRequired" : @(debt),
+                @"audioDefaultsPreserved" : @NO,
+                @"legacyServicesRestored" : @YES,
+                @"savedGraphPreserved" : @YES
+            };
+            NSDictionary* record = @{
+                @"version" : @1,
+                @"uid" : @(getuid()),
+                @"targetBefore" : @0,
+                @"registeredTarget" : @YES,
+                @"loginChoice" : @"on",
+                @"accountFinish" : @NO,
+                @"phase" : @"requesting",
+                @"audioRestoreRequired" : @(debt),
+                @"lastResult" : last,
+                @"restartBootSession" : debt ? @"before-boot" : @"fixture-boot",
+                @"activationIntent" : @{@"attemptCount" : @2, @"dispatched" : @YES},
+                @"failedAttempt" : @{
+                    @"version" : @1,
+                    @"cause" : @"validation device not ready",
+                    @"lastStep" : @"identity-user-started",
+                    @"attemptCount" : @1,
+                    @"failedAt" : @1
+                }
+            };
+            const auto path = w.support / "identity-account-pending.plist";
+            assert([record writeToFile:ns(path.string()) atomically:YES]);
+            chmod(path.c_str(), 0600);
+        }
+    }
+    if (s.starts_with("p7-")) {
+        writeRoutes(w, {});
+        w.legacyLogin.failRemove = true;
+        w.legacyLogin.removeFailureCode = 1;
+        w.legacySetup.failRemove = true;
+        w.legacySetup.removeFailureCode = 113;
+        w.legacySetup.fakeStatus = SMAppServiceStatusRequiresApproval;
+        if (s == "p7-legacy-absent") {
+            w.legacyLogin.fakeStatus = SMAppServiceStatusNotFound;
+            w.legacySetup.fakeStatus = SMAppServiceStatusNotRegistered;
+        }
+        if (s == "p7-legacy-race") {
+            w.legacyLogin.changeAfterFailure = true;
+            w.legacyLogin.failedStatus = 0;
+            w.legacySetup.changeAfterFailure = true;
+            w.legacySetup.failedStatus = 3;
+        }
+    }
+    if ((s.starts_with("p6-") && s != "p6-relaunch-waiver") || s.starts_with("p8-") ||
+        s.starts_with("p9-"))
+        writeRoutes(w, {});
+    if (s == "p6-relaunch-waiver")
+        writeRoutes(w, {"microphone"});
     if (s == "login-approval" || s == "login-keep-off" || s == "tour")
         w.current.registerMode = 1; // Registering needs the user's approval.
     if (s == "second-account") {

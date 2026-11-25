@@ -59,6 +59,8 @@ const kindText = {
         blocked:
             "macOS has this blocked for LoopZ Engine. Allow it in System Settings → Privacy & Security → Microphone, or skip for now.",
         pane: "microphone",
+        skipped:
+            "Skipped. Microphone sources stay silent until you allow LoopZ Engine in System Settings → Privacy & Security → Microphone.",
     },
     "application-capture": {
         name: "App audio",
@@ -74,9 +76,39 @@ const kindText = {
         blocked:
             "macOS has this blocked for LoopZ Engine. Allow it in System Settings → Privacy & Security → System Audio Recording, or skip for now.",
         pane: "audio",
+        skipped:
+            "Skipped. App audio sources stay silent until you allow LoopZ Engine in System Settings → Privacy & Security → System Audio Recording.",
     },
 };
 export const kindCopy = (kind) => kindText[kind] || null;
+
+// Helper exception text remains in logs. Summarize known causes in user language
+// rather than rendering paths, protocol names or an unbounded native message.
+export function rollbackReason(cause) {
+    const text = String(cause || "").toLowerCase();
+    if (text.includes("consent") || text.includes("permission"))
+        return "LoopZ could not confirm access to your audio sources.";
+    if (text.includes("graph") || text.includes("reconnect"))
+        return "Your saved audio connections did not reconnect in time.";
+    if (
+        text.includes("catalog") ||
+        text.includes("validation") ||
+        text.includes("driver")
+    )
+        return "macOS did not make the updated audio components ready in time.";
+    return "LoopZ could not confirm that the updated audio components were ready. Show logs for the cause.";
+}
+export function progressText(snapshot) {
+    if (snapshot?.progress?.phase === "checking-update")
+        return "Checking the update.";
+    const phase = snapshot?.maintenancePhase || snapshot?.progress?.phase;
+    if (phase === "audio-restarting")
+        return "Reloading audio. Sound from all apps pauses for a moment, and it can take a few minutes on some Macs.";
+    if (phase === "restoring" || snapshot?.state === "rolling-back")
+        return "Restoring the previous version.";
+    if (snapshot?.state === "retiring") return "Removing old background items.";
+    return "Updating audio components. This can take up to a minute.";
+}
 
 // Final-state copy for helper codes that need only a sentence.
 const codeCopy = {
@@ -89,7 +121,9 @@ const codeCopy = {
         "LoopZ could not read what it saved for this update. Start over to try again.",
     "recovery-required": "An update was interrupted. Recover to continue.",
     "identity-recovered":
-        "The update did not finish. LoopZ restored the previous version. Nothing was lost.",
+        "LoopZ cleaned up an earlier update that did not finish. Nothing was lost. Continue to update LoopZ.",
+    "identity-restored":
+        "The previous version of LoopZ was put back. You can try the update again.",
     "legacy-reload-state-changed":
         "The previous audio components changed. Reinstall LoopZ before finishing setup.",
     "engine-location-recovery-required":
@@ -107,7 +141,9 @@ const codeCopy = {
     "identity-account-pending-quarantined":
         "An unreadable update record was set aside. You can start the update again.",
     "committed-pending-proof":
-        "The update was applied, but LoopZ has not confirmed it yet. Continue to check again.",
+        "The update was applied, but LoopZ has not confirmed it yet. Wait a few minutes, then choose Continue to check again.",
+    "target-login-unavailable":
+        "LoopZ is updated, but start at login is not ready. Try again or keep it off.",
 };
 const failedCopy = "LoopZ could not finish the update. Show logs for details.";
 // Non-blocking notices that sit beside any other screen.
@@ -184,16 +220,44 @@ export const consentReason = (row, last) =>
 // that needs a consent answer is resumed with "recover": an ordinary "continue"
 // would start a new transaction over the interrupted one.
 // Native cancel ("Start over") is accepted only while the saved record is still
-// "prepared"; an interrupted, committed or account-pending update rejects it
+// "prepared" with no restoration debt; an interrupted or committed update rejects it
 // with recovery-required (docs/editor-control.md). The same fact decides what
 // the recovery screen offers: a prepared record has nothing to recover (native
 // recover is refused for it) and can only be started over.
 export const cancelAvailable = (snapshot) =>
-    snapshot?.pendingPhase === "prepared";
+    snapshot?.pendingPhase === "prepared" &&
+    snapshot.audioRestoreRequired !== true;
 export const resumesRecovery = (snapshot) =>
-    !!snapshot?.pendingPhase &&
-    snapshot.pendingPhase !== "prepared" &&
-    snapshot.pendingPhase !== "account-pending";
+    snapshot?.audioRestoreRequired === true ||
+    (!!snapshot?.pendingPhase &&
+        snapshot.pendingPhase !== "prepared" &&
+        snapshot.pendingPhase !== "account-pending");
+export const consentContinuation = (snapshot) =>
+    resumesRecovery(snapshot)
+        ? requests.recover(false)
+        : requests.continue(false, !!snapshot?.failedAttempt);
+export const allowsRequest = (snapshot, message) => {
+    const action = message?.request?.action;
+    return (
+        !snapshot?.actionPolicy ||
+        action === "status" ||
+        snapshot.actionPolicy[action] === true
+    );
+};
+export const defaultsUncertain = (snapshot) => {
+    const relevant = [
+        snapshot?.result,
+        snapshot?.lastResult,
+        snapshot?.committedResult,
+        snapshot?.result?.migrationResult,
+    ];
+    return relevant.some(
+        (result) =>
+            result?.audioDefaultsPreserved === false ||
+            result?.audioDefaultsRestorationCancelled === true ||
+            result?.notices?.includes("audio-default-restoration-cancelled"),
+    );
+};
 export const consentLine = (row) =>
     ({
         allowed: "Allowed",
@@ -241,7 +305,9 @@ export function stepRows(snapshot) {
 
 // Unknown unless the contract says the previous setting was read: a missing
 // field is unknown too. Callers only ask once the sheet has been prepared.
-export const loginUnknown = (snapshot) => snapshot?.legacyLoginKnown !== true;
+export const loginUnknown = (snapshot) =>
+    snapshot?.legacyLoginKnown !== true &&
+    snapshot?.loginObserved !== "enabled";
 
 // The Settings "Start at login" row: on, needs approval or off.
 export function loginRowState(login) {
@@ -324,12 +390,93 @@ export function migrationView(state) {
     )
         return make("busy", snapshot, { busy: true });
     if (busyStates.has(code)) return make("busy", snapshot);
+    if (code === "committed-pending-proof")
+        return result.code === "helper-unavailable"
+            ? make("recovery", snapshot, {
+                  uncertain: true,
+                  blocking: true,
+                  helperUnavailable: true,
+                  checkedIdle: false,
+              })
+            : make("committed-pending-proof", snapshot, { blocking: true });
+    if (
+        snapshot.outcomeUnknown === true &&
+        !["consent-required", "awaiting-choices"].includes(code)
+    )
+        return make("recovery", snapshot, {
+            uncertain: true,
+            blocking: true,
+            checkedIdle: snapshot.recoveryCheckedIdle === true,
+            helperUnavailable:
+                result.code === "helper-unavailable" &&
+                snapshot.recoveryCheckedIdle !== true,
+        });
+    const machineVerified =
+        result.identityMachineMigrated === true &&
+        result.targetIdentityVerified === true;
+    const audioStop =
+        snapshot.lastResult?.restartRequired === true
+            ? snapshot.lastResult
+            : result;
+    if (
+        code === "audio-not-ready" ||
+        (audioStop.restartRequired === true && !machineVerified)
+    )
+        return make("audio-not-ready", snapshot, {
+            result: audioStop,
+            restartRequired: audioStop.restartRequired === true,
+            restartCheckAvailable: snapshot.restartCheckAvailable === true,
+            restoreRequired: snapshot.audioRestoreRequired === true,
+            retryLimit:
+                snapshot.accountFinish !== true &&
+                snapshot.audioRestoreRequired !== true &&
+                (snapshot.failedAttempt?.attemptCount || 0) >= 2,
+        });
+    if (
+        ((snapshot.failedAttempt || snapshot.audioRestoreRequired === true) &&
+            !(
+                snapshot.pendingPhase === "account-pending" &&
+                snapshot.accountFinish === true
+            ) &&
+            !machineVerified &&
+            code !== "consent-required" &&
+            code !== "awaiting-choices") ||
+        [
+            "update-rolled-back",
+            "legacy-reload-required",
+            "audio-update-rolled-back",
+        ].includes(code)
+    )
+        return make("rolled-back", snapshot, {
+            restoreRequired:
+                snapshot.audioRestoreRequired === true ||
+                (snapshot.pendingPhase === "requesting" &&
+                    (result.activationRequired === true ||
+                        result.audioReloadRequired === true ||
+                        code === "legacy-reload-required")),
+            retryLimit: (snapshot.failedAttempt?.attemptCount || 0) >= 2,
+        });
     if (code === "awaiting-choices")
         return make("sheet-prepared", snapshot, {
-            accountFinish: result.accountFinish === true,
+            accountFinish:
+                snapshot.accountFinish === true ||
+                result.accountFinish === true,
             waiverRequired: result.consentWaiverRequired === true,
         });
     if (code === "complete") return make("success", snapshot);
+    if (code === "legacy-items-remain")
+        return result.ok === true &&
+            (result.accountCommitted === true || result.sharedSetup === true) &&
+            result.legacyItemsRemain === true &&
+            !snapshot.pendingPhase
+            ? result.sharedSetup === true && probe === "account-finish-required"
+                ? make("sheet", snapshot, {
+                      accountFinish: true,
+                      blocking: true,
+                      sharedLegacyNotice: true,
+                  })
+                : make("legacy-items-remain", snapshot, { blocking: false })
+            : make("failed", snapshot, { blocking: true });
     if (code === "committed-pending-proof")
         return make("committed-pending-proof", snapshot, { blocking: true });
     if (code === "other-account-active")
@@ -337,6 +484,13 @@ export function migrationView(state) {
             names: activeNames(result),
             blocking: true,
         });
+    if (
+        (result.activationRequired === true &&
+            result.activationAttempted === true &&
+            result.rollbackCompleted !== true) ||
+        code === "audio-not-ready"
+    )
+        return make("audio-not-ready", snapshot);
     if (result.activationRequired === true && result.ok !== true)
         return make("activation-required", snapshot, {
             blocking: true,
@@ -350,7 +504,9 @@ export function migrationView(state) {
     )
         return make("sheet-prepared", snapshot, {
             waiverRequired: result.consentWaiverRequired === true,
-            accountFinish: result.accountFinish === true,
+            accountFinish:
+                snapshot.accountFinish === true ||
+                result.accountFinish === true,
         });
     if (
         code === "consent-reprompt-expected" &&
@@ -381,6 +537,8 @@ export function migrationView(state) {
             snapshot,
             { blocking: true, recovery: true },
         );
+    if (code === "identity-restored") return make("restored", snapshot);
+    if (code === "audio-not-ready") return make("audio-not-ready", snapshot);
     if (
         code === "activation-required" ||
         (result.activationRequired === true && result.ok !== true)
@@ -430,6 +588,7 @@ export function migrationView(state) {
 // Screens that leave the editor usable (banners). Everything else takes over
 // the workspace and also stops the old audio maintenance buttons.
 export const bannerScreens = new Set([
+    "legacy-items-remain",
     "success",
     "login-approval",
     "login-unavailable",
@@ -464,11 +623,20 @@ export const requests = {
         }),
     ask: (kind) => request({ action: "ask", kind }),
     waive: (kind) => request({ action: "waive", kind }),
-    continue: (allowActivation = false) =>
-        request({ action: "continue", allowActivation }),
-    recover: (allowActivation = false) =>
-        request({ action: "recover", allowActivation }),
+    continue: (allowActivation = false, retryFailedAttempt = false) =>
+        request({
+            action: "continue",
+            allowActivation,
+            ...(retryFailedAttempt ? { retryFailedAttempt: true } : {}),
+        }),
+    recover: (allowActivation = false, retryFailedAttempt = false) =>
+        request({
+            action: "recover",
+            allowActivation,
+            ...(retryFailedAttempt ? { retryFailedAttempt: true } : {}),
+        }),
     cancel: () => request({ action: "cancel" }),
+    check: () => request({ action: "status", checkHelper: true }),
 };
 
 // One line for the Logs panel. Codes and paths belong here, not on screen.
@@ -482,6 +650,10 @@ export function logLine(snapshot) {
         "forwardOnly",
         "activationRequired",
         "consentWaiverRequired",
+        "rollbackCompleted",
+        "legacyReloadCompleted",
+        "cause",
+        "lastStep",
     ])
         if (result[key] !== undefined) parts.push(`${key}=${result[key]}`);
     for (const kind of consentKinds) {
@@ -491,6 +663,12 @@ export function logLine(snapshot) {
             parts.push(`waived=${kind}`);
     }
     if (snapshot?.notice?.code) parts.push(`notice=${snapshot.notice.code}`);
+    if (snapshot?.failedAttempt)
+        parts.push(
+            `attemptCount=${snapshot.failedAttempt.attemptCount}`,
+            `cause=${snapshot.failedAttempt.cause}`,
+            `lastStep=${snapshot.failedAttempt.lastStep}`,
+        );
     if (snapshot?.notice?.path) parts.push(`path=${snapshot.notice.path}`);
     for (const path of strings(result.preservedUserEdits))
         parts.push(`preserved=${path}`);

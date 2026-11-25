@@ -285,7 +285,7 @@ test(
         assert.equal(replies[10].consent.microphone, "unverified");
         assert.equal(replies[13].pendingPhase, "requesting");
         assert.equal(replies[13].result.activationRequired, true);
-        assert.equal(replies[15].state, "identity-recovered");
+        assert.equal(replies[15].state, "update-rolled-back");
         for (const reply of replies)
             assert.notEqual(reply.code, "invalid-identity-request");
         const recovery = spawnSync(bridge, ["--ui-dispatch-fixture"], {
@@ -298,7 +298,7 @@ test(
         });
         assert.equal(recovery.status, 0, recovery.stderr);
         const recovered = recovery.stdout.trim().split("\n").map(JSON.parse);
-        assert.equal(recovered[1].state, "activation-required");
+        assert.equal(recovered[1].state, "legacy-reload-required");
         assert.equal(recovered[1].result.activationRequired, true);
         const startup = spawnSync(bridge, ["--ui-dispatch-fixture"], {
             input:
@@ -327,6 +327,31 @@ test(
     },
 );
 
+test(
+    "recover ok without a code remains successful through the bridge",
+    { skip: missing },
+    () => {
+        const bridge = resolve(exe, "../loopz-identity-bridge-tests");
+        const messages = [
+            { fixture: "required", value: 1 },
+            requests.prepare(false),
+            { fixture: "mode", value: 2 },
+            requests.continue(false),
+            { fixture: "mode", value: 5 },
+            requests.recover(true),
+        ];
+        const result = spawnSync(bridge, ["--ui-dispatch-fixture"], {
+            input: messages.map(JSON.stringify).join("\n") + "\n",
+            encoding: "utf8",
+            timeout: 60000,
+        });
+        assert.equal(result.status, 0, result.stderr);
+        const reply = result.stdout.trim().split("\n").map(JSON.parse).at(-1);
+        assert.equal(reply.state, "update-rolled-back");
+        assert.equal(reply.result.ok, true);
+        assert.equal(reply.result.code, undefined);
+    },
+);
 test(
     "recovery that newly requires consent can be answered and resumes recover",
     { skip: missing },
@@ -359,7 +384,7 @@ test(
                 requests.continue(false), // 3: interrupted, phase requesting
                 { fixture: "required", value: 0 }, // 4: the mix now needs the microphone
                 requests.recover(false), // 5: consent-required
-                requests.continue(false), // 6: an ordinary continue is refused
+                requests.continue(false), // 6: debt may resume repair, but consent still blocks it
                 ...answering, // 7..
                 { fixture: "mode", value: 3 },
                 requests.recover(false),
@@ -379,7 +404,7 @@ test(
                 }).id,
                 "sheet-prepared",
             );
-            assert.equal(replies[6].code, "recovery-required");
+            assert.equal(replies[6].state, "consent-required");
             const first = 7;
             for (let i = first; i < first + answering.length; i++) {
                 assert.notEqual(
@@ -401,7 +426,7 @@ test(
             // Resolving every kind resumes the interrupted transaction: the
             // helper receives "repair" with the answers, never "migrate".
             const done = replies[first + answering.length + 1];
-            assert.equal(done.state, "identity-recovered", answer);
+            assert.equal(done.state, "update-rolled-back", answer);
             assert.equal(done.result.fixtureAction, "repair");
             assert.equal(
                 answer === "ask"

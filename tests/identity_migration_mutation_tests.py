@@ -3,6 +3,13 @@
 
 This edits task-owned source files temporarily and restores their exact bytes
 in finally. Do not register it in CTest or run it alongside another source edit.
+
+ANCHORS RE-POINTED, DETECTION NOT RE-CHECKED (2026-11): the helper rework that added
+persistent catalog readiness, boot-keyed failure/deferral records and the signal-admission
+gate rewrote code these mutations anchor on. The rollback-order anchor was re-pointed and
+every chain (wp4b, machine-first, opus, second, third, rereview) now generates its
+mutations, but nobody has re-run the audit to confirm each mutant is still detected by the
+current tests. Do that before relying on it; it is not part of CTest or CI.
 """
 
 import argparse
@@ -167,8 +174,8 @@ def third_review_mutations(sources):
     )
     yield "rollback_error_prevents_service_restore", "identity_maintenance.hpp", replace_once(
         im,
-        "restoreOldJobs();\n        if (rollbackFailure)\n            std::rethrow_exception(rollbackFailure);",
-        "if (rollbackFailure) std::rethrow_exception(rollbackFailure);\n        restoreOldJobs();",
+        'restoreOldJobs();\n        record[@"legacyServicesRestored"] = @YES;\n        saveIdentityRecord(directory, record);\n        if (rollbackFailure)\n            std::rethrow_exception(rollbackFailure);',
+        'if (rollbackFailure) std::rethrow_exception(rollbackFailure);\n        restoreOldJobs();\n        record[@"legacyServicesRestored"] = @YES;\n        saveIdentityRecord(directory, record);',
     )
     prefs = sources["identity_account.mm"]
     yield "preference_conflict_never_resolves", "identity_account.mm", replace_once(

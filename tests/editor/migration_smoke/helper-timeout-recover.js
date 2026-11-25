@@ -11,19 +11,23 @@ await S.allow("microphone");
 if (S.row("application-capture"))
     throw new Error("this graph needs no app audio yet");
 await S.click(S.T("Update LoopZ"));
-await S.expectScreen("failed");
-S.expectNotice("LoopZ could not finish the update. Show logs for details.");
-await S.shot("01-failed");
-await S.click(S.T("Try again"));
+await S.expectScreen("recovery");
+S.expectNotice(
+    "LoopZ is still working or could not confirm how the update ended. Wait a few minutes, then check again.",
+);
+await S.shot("01-unknown-outcome");
 
 //=== phase 2: interrupted update: Recover
 await S.expectScreen("recovery");
-S.expectNotice("An update was interrupted. Recover to continue.");
+S.expectNotice(
+    "LoopZ is still working or could not confirm how the update ended. Wait a few minutes, then check again.",
+);
 await S.shot("02-recovery");
 // While the update was stuck the saved graph gained an app binding.
 await S.native("routes", { kinds: ["microphone", "application-capture"] });
 await S.native("helper", { action: "migrate", mode: "ok" });
-await S.click(S.T("Recover"));
+await S.click(S.T("Check again"));
+await S.click(S.T("Restore and reload"));
 
 //=== phase 3: the new kind must be answered before recovery continues
 await S.expectScreen("sheet-prepared");

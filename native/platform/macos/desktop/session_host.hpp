@@ -16,6 +16,7 @@ struct SessionCommandResult {
 };
 enum class SessionCommandOutput { Combined, StandardOutput };
 enum class SessionCommandResponsibility { Inherit, Disclaim };
+enum class SessionCommandBudget { Ordinary, AudioInitialization };
 enum class SessionCommandFailure { Cancelled, TimedOut, InvalidResponse, LaunchFailed };
 class SessionCommandError : public std::runtime_error {
   public:
@@ -32,7 +33,11 @@ sessionCommand(const std::vector<std::string>& arguments,
                const std::atomic<bool>* running = nullptr,
                SessionCommandOutput output = SessionCommandOutput::Combined,
                size_t maximumOutputBytes = 65536,
-               SessionCommandResponsibility responsibility = SessionCommandResponsibility::Inherit);
+               SessionCommandResponsibility responsibility = SessionCommandResponsibility::Inherit,
+               SessionCommandBudget budget = SessionCommandBudget::Ordinary,
+               // Native fixture seam: at most five seconds to become ready,
+               // then apply timeout. Production callers leave this empty.
+               const std::function<bool()>& ready = {});
 struct SessionPaths {
     std::filesystem::path engine, document, directory;
     std::string label, service;

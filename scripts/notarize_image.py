@@ -38,6 +38,8 @@ def main():
     parser.add_argument("--submit", action="store_true")
     args = parser.parse_args()
     record = json.loads(args.record.read_text())
+    if record.get("diagnosticOnly") is not False:
+        raise SystemExit("Diagnostic builds are developer-only and are never notarized")
     image = Path(record["artifact"])
     if (
         not re.fullmatch(r"[a-f0-9]{64}", args.sha256)

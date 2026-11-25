@@ -208,15 +208,36 @@
             // Check again on a denied row asks once, like Allow (macOS shows no prompt).
             recheck: ({ kind }) => [[`ask:${kind}`]],
             skip: ({ kind }) => [[`waive:${kind}`]],
-            update: ({ phase }) => [[resumes(phase) ? "recover" : "continue"]],
+            update: ({ phase, debt }) => [
+                [resumes(phase) || debt ? "recover" : "continue"],
+            ],
             cancel: only("cancel"),
         },
         busy: { cancel: only("cancel") },
-        recovery: { recover: only("recover"), cancel: only("cancel") },
+        recovery: {
+            recover: only("recover"),
+            "check-unknown": only("status"),
+            "login-settings": only(),
+            "restore-unknown": only("recover"),
+            cancel: only("cancel"),
+        },
         failed: { "try-again": only("prepare") },
         "other-account-active": { "try-again": only("continue") },
         "consent-rolled-back": { "try-again": only("prepare") },
         recovered: { "try-again": only("prepare") },
+        restored: { "try-again": only("prepare") },
+        "rolled-back": {
+            "finish-restoring": only("recover"),
+            "restore-audio": only("recover"),
+            "retry-update": only("continue"),
+            cancel: only("cancel"),
+        },
+        "audio-not-ready": {
+            cancel: only("cancel"),
+            recover: only("recover"),
+            "try-audio-again": () => [["continue"], ["recover"]],
+            "check-restart": () => [["continue"], ["recover"]],
+        },
         "account-finish": { continue: only("continue") },
         "committed-pending-proof": { continue: only("continue") },
         "activation-required": {
@@ -229,14 +250,21 @@
             "keep-off": only("login-choice", "continue"),
         },
         success: { done: only() }, // dismissing the banner sends nothing
+        "legacy-items-remain": { done: only() },
+        "retirement-pending": {
+            continue: only("continue"),
+            "keep-off": only("login-choice", "continue"),
+        },
     };
     const key = (request) =>
         request.kind ? `${request.action}:${request.kind}` : request.action;
     const sequences = async (element, screen) => {
         const act = element.getAttribute("data-act");
+        const facts = await S.native("facts");
         const context = {
             kind: element.closest("[data-kind]")?.dataset?.kind,
-            phase: (await S.native("facts")).pendingPhase,
+            phase: facts.pendingPhase,
+            debt: facts.audioRestoreRequired === true,
         };
         if (act === "retry") {
             // The product re-sends only the single request that failed (never a whole batch),
@@ -473,9 +501,43 @@
             throw new Error(`expected screen ${expected} but on ${screen}`);
         const region = S.region();
         if (!region) throw new Error("no migration screen is mounted");
+        const halted =
+            screen === "audio-not-ready" &&
+            ["mac-restart", "retry-limit"].includes(region.dataset.waitReason);
         const logs = S.T("Show logs");
         const inRegion = S.controls(region);
-        if (BUSY.has(screen)) {
+        for (const row of region.querySelectorAll("[data-kind]")) {
+            if (row.querySelector('[data-group="waived"]')) {
+                const text = row.textContent;
+                const key =
+                    row.dataset.kind === "microphone"
+                        ? "Allow LoopZ Engine to use the microphone to continue."
+                        : "Allow LoopZ Engine to use app audio to continue.";
+                if (
+                    text.includes(S.T(key)) ||
+                    S.controls(row).some((c) => c.name === S.T("Skip for now"))
+                )
+                    throw new Error(
+                        "a skipped row still asks the user to allow or skip",
+                    );
+            }
+        }
+        if (
+            screen !== "busy" &&
+            region.querySelector('[data-status="running"]')
+        )
+            throw new Error("settled screen still shows an in-progress step");
+        if (
+            screen === "sheet-prepared" &&
+            region.querySelector('[data-status="blocked"]')
+        )
+            throw new Error("prepared sheet retains a blocked step");
+        if (
+            region.querySelector(".lz-mig-progress") &&
+            region.querySelector('[role="switch"], [data-kind]')
+        )
+            throw new Error("progress contains choices");
+        if (BUSY.has(screen) || halted) {
             if (!inRegion.some((c) => c.name === logs && c.enabled))
                 throw new Error(`busy screen without an enabled "${logs}"`);
         } else if (INFORMATIONAL.has(screen)) {
@@ -510,7 +572,7 @@
             throw new Error(`screen ${screen} leaks: ${leaks.join("; ")}`);
         // Native checks, at the end of the run, that a forward control was driven and
         // accepted on every such screen (see S.click).
-        if (NEEDS_FORWARD(screen)) S.native("visit", { screen });
+        if (NEEDS_FORWARD(screen) && !halted) S.native("visit", { screen });
         return screen;
     };
     S.expectScreen = async (id, ms) => {

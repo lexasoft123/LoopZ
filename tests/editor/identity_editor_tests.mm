@@ -39,6 +39,7 @@ struct Fixture {
     // or invalid routes.json), so requiredConsent() fails.
     bool requiredThrows{false};
     NSString* crash{nil};
+    NSString* boot{@"test-boot-1"};
     NSArray* required {
         @[]
     };
@@ -50,6 +51,9 @@ struct Fixture {
     Fixture() {
         fs::create_directory(root);
         op.pending = root / "identity-account-pending.plist";
+        op.bootSession = [this] {
+            return boot;
+        };
         op.installed = [this] {
             return available;
         };
@@ -321,7 +325,10 @@ void consentAndFinalStates() {
         f.helperResult = @{@"ok" : @NO, @"code" : code};
         auto m = f.migration();
         prepare(*m);
-        assert([proceed(*m)[@"state"] isEqual:code] && f.requests == 1 && fs::exists(f.op.pending));
+        NSDictionary* value = proceed(*m);
+        assert([value[@"state"] isEqual:@"outcome-unknown"] &&
+               [value[@"result"][@"code"] isEqual:code] && f.requests == 1 &&
+               fs::exists(f.op.pending));
         assert(!f.legacyRemovals && !f.helperRemovals);
     }
 }
@@ -333,7 +340,10 @@ void rollbackAndRetirement() {
         auto m = f.migration();
         prepare(*m);
         auto result = proceed(*m);
-        assert([result[@"state"] isEqual:@"audio-update-rolled-back"]);
+        assert([result[@"state"] isEqual:@"update-rolled-back"]);
+        assert([result[@"failedAttempt"][@"attemptCount"] isEqual:@1]);
+        assert(fs::exists(f.op.pending));
+        m->perform(@{@"action" : @"cancel"});
         assert(f.targetRemovals == (before == 0 || before == 3 ? 1 : 0) && !f.legacyRemovals &&
                !f.helperRemovals);
         assert(!fs::exists(f.op.pending));
@@ -382,7 +392,7 @@ void rollbackAndRetirement() {
         {
             auto m = f.migration();
             prepare(*m);
-            assert([proceed(*m)[@"state"] isEqual:code]);
+            assert([proceed(*m)[@"state"] isEqual:@"outcome-unknown"]);
         }
         auto restarted = f.migration();
         auto result = restarted->launchRetry();
@@ -410,7 +420,12 @@ void rollbackAndRetirement() {
         auto m = f.migration();
         prepare(*m);
         assert([proceed(*m)[@"state"] isEqual:@"retirement-pending"]);
-        assert(!f.helperRemovals); // Never remove Setup before the old Login Item.
+        assert(f.helperRemovals == 1); // Diagnose Setup even when the old Login Item failed.
+        assert([m->perform(@{@"action" : @"continue"})[@"state"] isEqual:@"retirement-pending"]);
+        assert(fs::exists(f.op.pending));
+        f.legacyRetireFails = false;
+        assert([m->perform(@{@"action" : @"continue"})[@"state"] isEqual:@"complete"]);
+        assert(!fs::exists(f.op.pending) && f.requests == 1);
     }
     {
         Fixture f;
@@ -437,7 +452,7 @@ void rollbackAndRetirement() {
             }
         }
         auto restarted = f.migration();
-        assert([restarted->launchRetry()[@"state"] isEqual:@"recovery-required"]);
+        assert([restarted->launchRetry()[@"state"] isEqual:@"outcome-unknown"]);
         assert(!f.legacyRemovals && !f.targetRemovals && !f.helperRemovals && f.requests == 1);
         f.crash = nil;
         restarted->perform(@{@"action" : @"recover"});
@@ -449,7 +464,7 @@ void rollbackAndRetirement() {
         auto m = f.migration();
         prepare(*m);
         proceed(*m);
-        assert(f.legacyRemovals == 1); // Unknown old status still attempts unregister.
+        assert(f.legacyRemovals == 0); // Not found is already retired from this identity's view.
     }
     {
         Fixture f;
@@ -492,7 +507,7 @@ void committedStatusPublishesBusy() {
             f.target = 1;
             checking = true;
             NSDictionary* result = proceed(*m);
-            assert([result[@"state"] isEqual:(throws ? @"failed" : @"complete")]);
+            assert([result[@"state"] isEqual:(throws ? @"retirement-pending" : @"complete")]);
             assert(![result[@"busy"] boolValue]);
         }
     }
@@ -841,7 +856,7 @@ void launchReadFailure() {
         } else {
             f.verified = false;
             auto result = restarted->launchRetry();
-            assert([result[@"state"] isEqual:@"recovery-required"]);
+            assert([result[@"state"] isEqual:@"outcome-unknown"]);
             assert([result[@"pendingPhase"] isEqual:@"requesting"]);
         }
         NSDictionary* cancel = restarted->perform(@{@"action" : @"cancel"});
@@ -982,7 +997,8 @@ void seamRegressions() {
               @"rollbackCompleted" : @YES};
         m->perform(@{@"action" : @"recover", @"allowActivation" : @YES});
         assert([f.sent[@"action"] isEqual:@"repair"] && [f.sent[@"allowActivation"] isEqual:@YES]);
-        assert(!fs::exists(f.op.pending));
+        assert(fs::exists(f.op.pending)); // Retain the failed-attempt stop after restore.
+        assert([m->snapshot()[@"state"] isEqual:@"update-rolled-back"]);
     }
     {
         Fixture f;
@@ -1058,6 +1074,42 @@ void seamRegressions() {
         assert(![m->snapshot()[@"state"] isEqual:@"preparing"]);
     }
 }
+#if defined(LOOPZ_IDENTITY_DIAGNOSTIC_DRIVER)
+void diagnosticResume() {
+    Fixture f;
+    f.required = @[ @"microphone" ];
+    auto m = f.migration();
+    m->perform(@{@"action" : @"prepare", @"loginChoice" : @"off"});
+    m->perform(@{@"action" : @"waive", @"kind" : @"microphone"});
+    auto* saved = [NSData dataWithContentsOfFile:@(f.op.pending.c_str())];
+    const auto requests = f.requests;
+    const auto order = f.order.count;
+    auto resumed = f.migration();
+    auto* snapshot = resumed->diagnosticResume();
+    assert([snapshot[@"state"] isEqual:@"awaiting-choices"]);
+    assert([snapshot[@"loginChoice"] isEqual:@"off"]);
+    assert([snapshot[@"consentWaived"][@"microphone"] isEqual:@YES]);
+    assert(f.requests == requests && f.order.count == order && !f.prompts);
+    assert([saved isEqual:[NSData dataWithContentsOfFile:@(f.op.pending.c_str())]]);
+    f.helperResult = @{@"ok" : @NO, @"code" : @"maintenance-timeout"};
+    resumed->perform(@{@"action" : @"continue"});
+    auto uncertain = f.migration();
+    assert([uncertain->diagnosticResume()[@"pendingPhase"] isEqual:@"requesting"]);
+    f.helperResult = @{@"ok" : @NO, @"code" : @"activation-required"};
+    uncertain->perform(@{@"action" : @"recover"});
+    assert([f.sent[@"action"] isEqual:@"repair"]);
+    assert([f.sent[@"consentWaived"][@"microphone"] isEqual:@YES] && !f.prompts);
+
+    [@"invalid" writeToFile:@(f.op.pending.c_str())
+                 atomically:NO
+                   encoding:NSUTF8StringEncoding
+                      error:nil];
+    auto invalid = f.migration();
+    assert([invalid->diagnosticResume()[@"ok"] isEqual:@NO]);
+    assert(fs::exists(f.op.pending));
+    assert(std::distance(fs::directory_iterator(f.root), fs::directory_iterator{}) == 1);
+}
+#endif
 int fixtureRunner() {
     Fixture f;
     f.required = @[ @"microphone", @"application-capture" ];
@@ -1077,11 +1129,1329 @@ int fixtureRunner() {
     return 0;
 }
 } // namespace
+void p6SeamRegressions() {
+    // Polling sees a descriptive busy phase while the synchronous helper waits.
+    for (bool activation : {false, true}) {
+        Fixture f;
+        IdentityEditorMigration* current = nullptr;
+        auto helper = f.op.helper;
+        f.op.helper = [helper, &current, activation](NSDictionary* message) {
+            if ([message[@"action"] isEqual:@"migrate"]) {
+                NSDictionary* state = current->snapshot();
+                assert([state[@"progress"][@"state"] isEqual:@"migrating"]);
+                assert([state[@"progress"][@"phase"]
+                    isEqual:activation ? @"audio-restarting" : @"updating"]);
+                assert([state[@"progress"][@"elapsed"] doubleValue] >= 0);
+            }
+            return helper(message);
+        };
+        auto m = f.migration();
+        current = m.get();
+        prepare(*m);
+        NSDictionary* state = m->perform(
+            @{@"action" : @"continue",
+              @"allowActivation" : @(activation)});
+        assert([state[@"state"] isEqual:@"complete"] && !state[@"progress"]);
+    }
+    // T4: a prepared record survives a process restart with known login and waiver.
+    {
+        Fixture f;
+        f.verified = false;
+        f.required = @[ @"microphone" ];
+        f.consentStatus = @"denied";
+        auto m = f.migration();
+        prepare(*m);
+        m->perform(@{@"action" : @"ask", @"kind" : @"microphone"});
+        m->perform(@{@"action" : @"waive", @"kind" : @"microphone"});
+        m = f.migration();
+        NSDictionary* state = m->launchRetry();
+        assert([state[@"legacyLoginKnown"] isEqual:@YES]);
+        for (NSUInteger i : {0, 1, 2, 3})
+            assert([state[@"steps"][i][@"status"] isEqual:@"done"]);
+        state = m->perform(@{@"action" : @"ask", @"kind" : @"microphone"});
+        assert([state[@"consentWaived"][@"microphone"] isEqual:@YES]);
+        assert([state[@"steps"][3][@"status"] isEqual:@"done"]);
+    }
+    // T1: cleaning an older pre-activation attempt is neutral and can continue.
+    {
+        Fixture f;
+        f.helperResult =
+            @{@"ok" : @NO,
+              @"code" : @"identity-recovered",
+              @"rollbackCompleted" : @YES};
+        auto m = f.migration();
+        prepare(*m);
+        NSDictionary* state = proceed(*m);
+        assert([state[@"state"] isEqual:@"identity-recovered"]);
+        assert(
+            !state[@"failedAttempt"]); // Old pre-activation cleanup is not our failed activation.
+        assert([state[@"steps"][4][@"status"] isEqual:@"pending"]);
+        state = prepare(*m);
+        assert([state[@"choicesKept"] isEqual:@YES]);
+        assert([state[@"steps"][4][@"status"] isEqual:@"pending"]);
+        f.helperResult = nil;
+        assert([proceed(*m)[@"state"] isEqual:@"complete"]);
+    }
+    // T2: the first reload is an expected checkpoint, never a refusal.
+    {
+        Fixture f;
+        f.helperResult =
+            @{@"ok" : @NO,
+              @"code" : @"activation-required",
+              @"activationRequired" : @YES};
+        auto m = f.migration();
+        prepare(*m);
+        NSDictionary* state = m->perform(@{@"action" : @"continue"});
+        assert([state[@"steps"][4][@"status"] isEqual:@"waiting"]);
+        assert(!state[@"failedAttempt"]);
+    }
+    // T3/F1/C5: rollback, restore ok without a code, relaunch, explicit retry,
+    // second rollback, and an absolute native retry cap (even forged requests).
+    {
+        Fixture f;
+        f.verified = false;
+        NSDictionary* rollback = @{
+            @"ok" : @NO,
+            @"code" : @"activation-required",
+            @"activationRequired" : @YES,
+            @"rollbackCompleted" : @YES,
+            @"cause" : @"The validation device was not visible in the public audio catalog.",
+            @"lastStep" : @"identity-user-started"
+        };
+        f.helperResult = rollback;
+        auto m = f.migration();
+        prepare(*m);
+        NSDictionary* state = proceed(*m);
+        assert([state[@"state"] isEqual:@"legacy-reload-required"]);
+        assert([state[@"steps"][6][@"status"] isEqual:@"done"]);
+        assert([state[@"failedAttempt"][@"attemptCount"] isEqual:@1]);
+        m = f.migration();
+        assert([m->launchRetry()[@"state"] isEqual:@"legacy-reload-required"]);
+        f.helperResult = @{@"ok" : @YES}; // Real repair success has NO code.
+        state = m->perform(@{@"action" : @"recover", @"allowActivation" : @YES});
+        assert([state[@"result"][@"ok"] isEqual:@YES]);
+        assert([state[@"state"] isEqual:@"update-rolled-back"]);
+        assert([state[@"pendingPhase"] isEqual:@"prepared"]);
+        assert([state[@"failedAttempt"][@"cause"] isEqual:rollback[@"cause"]]);
+        const int calls = f.requests;
+        proceed(*m); // A normal Continue MUST NOT reload again.
+        prepare(*m); // Nor can prepare erase the stop.
+        assert(f.requests == calls);
+        m = f.migration();
+        state = m->launchRetry();
+        assert([state[@"failedAttempt"][@"attemptCount"] isEqual:@1]);
+        f.helperResult = rollback;
+        state = m->perform(
+            @{@"action" : @"continue",
+              @"allowActivation" : @YES,
+              @"retryFailedAttempt" : @YES});
+        assert(f.requests == calls + 1);
+        assert([state[@"failedAttempt"][@"attemptCount"] isEqual:@2]);
+        f.helperResult = @{@"ok" : @YES};
+        m->perform(@{@"action" : @"recover", @"allowActivation" : @YES});
+        const int capped = f.requests;
+        m->perform(
+            @{@"action" : @"continue",
+              @"allowActivation" : @YES,
+              @"retryFailedAttempt" : @YES});
+        assert(f.requests == capped);
+        m->perform(@{@"action" : @"cancel"});
+        assert(!fs::exists(f.op.pending) && !m->snapshot()[@"failedAttempt"]);
+    }
+    // F1 without a prior failed marker: success must precede any failed fallback.
+    {
+        Fixture f;
+        f.helperResult = @{@"ok" : @NO, @"code" : @"maintenance-timeout"};
+        auto m = f.migration();
+        prepare(*m);
+        m->perform(@{@"action" : @"continue"});
+        f.helperResult = @{@"ok" : @YES};
+        assert([m->perform(@{@"action" : @"recover"})[@"state"] isEqual:@"identity-restored"]);
+    }
+    // An activation reply can be lost before its failed marker is saved. The
+    // pre-send intent must survive; a successful repair cannot erase the stop.
+    {
+        Fixture f;
+        f.helperResult = @{@"ok" : @NO, @"code" : @"maintenance-timeout"};
+        auto m = f.migration();
+        prepare(*m);
+        m->perform(@{@"action" : @"continue"});
+        f.required = @[ @"microphone" ];
+        NSDictionary* state = m->perform(@{@"action" : @"recover"});
+        assert([state[@"state"] isEqual:@"consent-required"]);
+        assert([state[@"steps"][3][@"status"] isEqual:@"waiting"]);
+        assert([state[@"steps"][4][@"status"] isEqual:@"pending"]);
+    }
+    {
+        Fixture f;
+        f.verified = false;
+        f.helperResult = @{@"ok" : @NO, @"rollbackCompleted" : @YES, @"activationRequired" : @YES};
+        f.crash = @"E5-replied";
+        auto m = f.migration();
+        prepare(*m);
+        try {
+            proceed(*m);
+            assert(false);
+        } catch (const Crash&) {
+        }
+        f.crash = nil;
+        m = f.migration();
+        assert([m->launchRetry()[@"state"] isEqual:@"outcome-unknown"]);
+        f.helperResult = @{@"ok" : @YES};
+        NSDictionary* state = m->perform(@{@"action" : @"recover", @"allowActivation" : @YES});
+        assert([state[@"state"] isEqual:@"update-rolled-back"]);
+        assert([state[@"failedAttempt"][@"attemptCount"] isEqual:@1]);
+        const int before = f.requests;
+        proceed(*m);
+        assert(f.requests == before);
+    }
+}
+void p7RetirementRegressions() {
+    {
+        Fixture f;
+        f.afterRegister = 2;
+        int unregisters = 0, observations = 0;
+        f.op.retireLegacy = [&](bool setup, bool observeOnly) {
+            if (setup)
+                observeOnly ? ++observations : ++unregisters;
+            return @{
+                @"before" : setup ? @1 : @0,
+                @"after" : setup ? @1 : @0,
+                @"attempted" : @(setup && !observeOnly),
+                @"ok" : @YES,
+                @"legacyItemsRemain" : @(setup),
+                @"outcome" : observeOnly ? @"observed"
+                : setup                  ? @"legacy-items-remain"
+                                         : @"absent"
+            };
+        };
+        auto m = f.migration();
+        prepare(*m);
+        assert([proceed(*m)[@"state"] isEqual:@"login-item-approval-required"]);
+        assert(unregisters == 1);
+        m = f.migration();
+        assert([m->launchRetry()[@"state"] isEqual:@"login-item-approval-required"]);
+        assert(unregisters == 1 && observations == 1);
+        f.target = 1;
+        assert([proceed(*m)[@"state"] isEqual:@"legacy-items-remain"]);
+        assert(unregisters == 1 && observations == 1 && !fs::exists(f.op.pending));
+    }
+    for (bool badVersion : {false, true}) {
+        Fixture f;
+        const auto path = f.root / "identity-account-retirement.plist";
+        NSDictionary* invalid = @{
+            @"version" : badVersion ? @99 : @1,
+            @"uid" : @(getuid()),
+            @"retirementId" : @"fixture",
+            @"noticeDelivered" : @YES,
+            @"accountCommitted" : @YES,
+            @"legacyItemsRemain" : @YES,
+            @"legacyRetirement" : badVersion ? @{} : @{@"login" : @"not an item"}
+        };
+        NSData* bytes =
+            [NSPropertyListSerialization dataWithPropertyList:invalid
+                                                       format:NSPropertyListBinaryFormat_v1_0
+                                                      options:0
+                                                        error:nil];
+        assert([bytes writeToFile:@(path.c_str()) atomically:YES]);
+        chmod(path.c_str(), 0600);
+        auto m = f.migration();
+        NSDictionary* state = m->perform(@{@"action" : @"status"});
+        assert(state[@"legacyRetirementReceiptError"]);
+        assert([state[@"state"] isEqual:@"idle"]);
+        assert(f.legacyRemovals == 0 && f.helperRemovals == 0 && f.requests == 0);
+        assert([bytes isEqual:[NSData dataWithContentsOfFile:@(path.c_str())]]);
+    }
+    {
+        Fixture f;
+        f.helperApproved = false;
+        auto m = f.migration();
+        assert([prepare(*m)[@"state"] isEqual:@"approval-required"]);
+        assert(!fs::exists(f.op.pending) &&
+               !fs::exists(f.root / "identity-account-retirement.plist"));
+        assert(!f.legacyRemovals && !f.helperRemovals && !f.requests);
+    }
+    {
+        Fixture f;
+        f.legacyRetireFails = true;
+        auto m = f.migration();
+        prepare(*m);
+        assert([proceed(*m)[@"state"] isEqual:@"retirement-pending"]);
+        const int removals = f.legacyRemovals;
+        auto helper = f.op.helper;
+        f.op.helper = [helper](NSDictionary* request) {
+            if ([request[@"action"] isEqual:@"identity-status"])
+                return @{
+                    @"ok" : @NO,
+                    @"identityMachineMigrated" : @YES,
+                    @"targetIdentityVerified" : @YES,
+                    @"code" : @"helper-failed"
+                };
+            return helper(request);
+        };
+        auto resumed = f.migration();
+        NSDictionary* failed = resumed->launchRetry();
+        assert([failed[@"state"] isEqual:@"retirement-pending"]);
+        assert([failed[@"result"][@"ok"] isEqual:@NO]);
+        assert(fs::exists(f.op.pending) && f.legacyRemovals == removals);
+        assert(!fs::exists(f.root / "identity-account-retirement.plist"));
+    }
+    {
+        Fixture f;
+        int unregisters = 0, observations = 0;
+        f.op.retireLegacy = [&](bool, bool observeOnly) {
+            observeOnly ? ++observations : ++unregisters;
+            return @{
+                @"before" : @1,
+                @"after" : @1,
+                @"attempted" : @(!observeOnly),
+                @"ok" : @YES,
+                @"legacyItemsRemain" : @YES,
+                @"outcome" : observeOnly ? @"observed" : @"legacy-items-remain"
+            };
+        };
+        f.crash = @"E6-retirement-recorded";
+        auto m = f.migration();
+        prepare(*m);
+        try {
+            proceed(*m);
+            assert(false);
+        } catch (const Crash&) {
+        }
+        assert(fs::exists(f.op.pending) && unregisters == 2);
+        f.crash = nil;
+        m = f.migration();
+        assert([m->launchRetry()[@"state"] isEqual:@"complete"]);
+        assert(!fs::exists(f.op.pending) && unregisters == 2 && observations == 2);
+    }
+    for (bool remains : {false, true}) {
+        Fixture f;
+        int removals = 0, observations = 0;
+        f.op.retireLegacy = [&](bool setup, bool observeOnly) {
+            observeOnly ? ++observations : ++removals;
+            NSMutableDictionary* item = [@{
+                @"before" : remains ? @1 : @3,
+                @"after" : remains ? @1 : @3,
+                @"attempted" : @(!observeOnly && remains),
+                @"ok" : @YES,
+                @"legacyItemsRemain" : @(remains),
+                @"outcome" : observeOnly ? @"observed"
+                : remains                ? @"legacy-items-remain"
+                                         : @"absent",
+                // Absence/observation is not an unregister error.
+                @"unregisterOK" : @NO
+            } mutableCopy];
+            if (remains && !observeOnly)
+                item[@"error"] = @{
+                    @"domain" : @"SMAppServiceErrorDomain",
+                    @"code" : setup ? @113 : @1,
+                    @"description" : @"Operation not permitted"
+                };
+            return item;
+        };
+        auto m = f.migration();
+        prepare(*m);
+        NSDictionary* state = proceed(*m);
+        assert([state[@"state"] isEqual:remains ? @"legacy-items-remain" : @"complete"]);
+        assert([state[@"result"][@"ok"] isEqual:@YES]);
+        assert([state[@"result"][@"accountCommitted"] isEqual:@YES]);
+        assert([state[@"result"][@"identityMachineMigrated"] isEqual:@YES]);
+        assert([state[@"result"][@"targetIdentityVerified"] isEqual:@YES]);
+        assert(state[@"legacyRetirement"][@"login"] && state[@"legacyRetirement"][@"setup"]);
+        assert(!fs::exists(f.op.pending) && removals == 2);
+        assert(fs::exists(f.root / "identity-account-retirement.plist"));
+        assert(!state[@"pendingPhase"]);
+        auto restarted = f.migration();
+        NSDictionary* diagnostic = restarted->perform(@{@"action" : @"status"});
+        assert(diagnostic[@"legacyRetirement"][@"login"] &&
+               diagnostic[@"legacyRetirement"][@"setup"]);
+        assert(removals == 2 && observations == 0);
+        state = restarted->launchRetry();
+        assert([state[@"state"] isEqual:@"idle"]);
+        assert(![state[@"result"][@"code"] isEqual:@"legacy-items-remain"]);
+        assert(removals == 2 && observations == 2);
+        restarted->launchRetry();
+        for (int i = 0; i < 5; ++i) {
+            restarted->perform(@{@"action" : @"status"});
+            restarted->observeResult(proof());
+        }
+        assert(removals == 2 && observations == 2 && f.requests == 1);
+    }
+    // A true failure on either item records BOTH outcomes and retains E2.
+    for (bool failedSetup : {false, true}) {
+        Fixture f;
+        int calls = 0;
+        f.op.retireLegacy = [&](bool setup, bool) {
+            ++calls;
+            return @{
+                @"before" : @1,
+                @"after" : @1,
+                @"attempted" : @YES,
+                @"ok" : @(setup != failedSetup),
+                @"legacyItemsRemain" : @(setup != failedSetup),
+                @"outcome" : setup == failedSetup ? @"failed" : @"legacy-items-remain"
+            };
+        };
+        auto m = f.migration();
+        prepare(*m);
+        NSDictionary* state = proceed(*m);
+        assert([state[@"state"] isEqual:@"retirement-pending"]);
+        assert(fs::exists(f.op.pending) && calls == 2);
+        assert(!fs::exists(f.root / "identity-account-retirement.plist"));
+        assert(state[@"legacyRetirement"][@"login"] && state[@"legacyRetirement"][@"setup"]);
+    }
+    // Losing the TARGET registration during commit is never a legacy-only note.
+    {
+        Fixture f;
+        auto helper = f.op.helper;
+        f.op.helper = [&](NSDictionary* message) {
+            NSDictionary* result = helper(message);
+            if (![message[@"action"] isEqual:@"identity-status"]) {
+                f.target = 0;
+                f.afterRegister = 0;
+            }
+            return result;
+        };
+        auto m = f.migration();
+        prepare(*m);
+        NSDictionary* state = proceed(*m);
+        assert([state[@"state"] isEqual:@"retirement-pending"]);
+        assert([state[@"result"][@"code"] isEqual:@"target-login-unavailable"]);
+        assert(fs::exists(f.op.pending) && f.legacyRemovals == 0);
+        assert(!fs::exists(f.root / "identity-account-retirement.plist"));
+    }
+    for (NSString* code in @[ @"helper-failed", @"legacy-items-remain" ]) {
+        Fixture f;
+        f.helperResult = @{
+            @"ok" : @NO,
+            @"code" : code,
+            @"accountCommitted" : @YES,
+            @"legacyItemsRemain" : @YES,
+            @"identityMachineMigrated" : @YES,
+            @"targetIdentityVerified" : @YES
+        };
+        auto m = f.migration();
+        prepare(*m);
+        assert([proceed(*m)[@"state"] isEqual:@"outcome-unknown"]);
+        assert(fs::exists(f.op.pending));
+        assert(!fs::exists(f.root / "identity-account-retirement.plist"));
+    }
+}
+
+void p8Regressions() {
+    {
+        // Restoration at the cap can be interrupted without creating an invalid
+        // ordinal 3 that would quarantine the account record on the next launch.
+        Fixture f;
+        f.verified = false;
+        auto m = f.migration();
+        prepare(*m);
+        NSDictionary* rolled = @{
+            @"ok" : @NO,
+            @"code" : @"legacy-reload-required",
+            @"rollbackCompleted" : @YES,
+            @"activationRequired" : @YES
+        };
+        f.helperResult = rolled;
+        m->perform(@{@"action" : @"continue", @"allowActivation" : @YES});
+        f.helperResult = @{@"ok" : @YES};
+        m->perform(@{@"action" : @"recover", @"allowActivation" : @YES});
+        f.helperResult = rolled;
+        m->perform(
+            @{@"action" : @"continue",
+              @"allowActivation" : @YES,
+              @"retryFailedAttempt" : @YES});
+        f.crash = @"E5-replied";
+        f.helperResult = @{@"ok" : @YES};
+        try {
+            m->perform(@{@"action" : @"recover", @"allowActivation" : @YES});
+        } catch (const Crash&) {
+        }
+        f.crash = nil;
+        m = f.migration();
+        NSDictionary* result = m->launchRetry();
+        assert(!result[@"pendingFileNotice"] && fs::exists(f.op.pending));
+        assert([result[@"failedAttempt"][@"attemptCount"] intValue] == 2);
+    }
+    for (bool restart : {false, true})
+        for (bool recovery : {false, true}) {
+            Fixture f;
+            f.verified = false;
+            auto m = f.migration();
+            prepare(*m);
+            if (recovery) {
+                f.helperResult = @{
+                    @"ok" : @NO,
+                    @"code" : @"legacy-reload-required",
+                    @"rollbackCompleted" : @YES,
+                    @"activationRequired" : @YES
+                };
+                m->perform(@{@"action" : @"continue", @"allowActivation" : @YES});
+            }
+            f.helperResult = @{
+                @"ok" : @NO,
+                @"code" : @"audio-not-ready",
+                @"restartRequired" : @(restart),
+                @"legacyServicesRestored" : @YES,
+                @"savedGraphPreserved" : @YES,
+                @"audioDefaultsPreserved" : @NO,
+                @"audioDefaultsRestorationCancelled" : @YES,
+                @"notices" : @[ @"audio-default-restoration-cancelled" ]
+            };
+            NSDictionary* reply = m->perform(
+                @{@"action" : recovery ? @"recover" : @"continue",
+                  @"allowActivation" : @YES});
+            assert([reply[@"state"] isEqual:@"audio-not-ready"]);
+            assert([reply[@"audioRestoreRequired"] boolValue] == recovery);
+            assert([reply[@"steps"][6][@"status"] isEqual:recovery ? @"waiting" : @"pending"]);
+            assert([reply[@"failedAttempt"][@"attemptCount"] intValue] == 1);
+            assert([reply[@"restorationAttempts"] intValue] == (recovery ? 1 : 0));
+            assert(![reply[@"result"][@"rollbackCompleted"] boolValue]);
+            const int before = f.requests;
+            if (!restart && !recovery) {
+                reply = m->perform(@{@"action" : @"continue", @"retryFailedAttempt" : @YES});
+                assert([reply[@"state"] isEqual:@"audio-not-ready"]);
+                assert([reply[@"failedAttempt"][@"attemptCount"] intValue] == 2);
+            }
+            const int capped = f.requests;
+            reply = m->perform(@{
+                @"action" : recovery ? @"recover" : @"continue",
+                @"allowActivation" : @YES,
+                @"retryFailedAttempt" : @YES
+            });
+            assert([reply[@"state"] isEqual:@"audio-not-ready"]);
+            assert(f.requests == capped + ((!restart && recovery) ? 1 : 0));
+            assert(capped == before + ((!restart && !recovery) ? 1 : 0));
+            m = f.migration();
+            reply = m->launchRetry();
+            assert([reply[@"state"] isEqual:@"audio-not-ready"] && fs::exists(f.op.pending));
+            {
+                f.boot = @"test-boot-2";
+                m = f.migration();
+                reply = m->launchRetry();
+                assert([reply[@"state"]
+                    isEqual:recovery ? @"restore-check-required" : @"awaiting-choices"]);
+                assert(!reply[@"failedAttempt"]);
+                assert([reply[@"audioRestoreRequired"] boolValue] == recovery);
+            }
+        }
+    // A proved new machine generation supersedes an older account activation failure.
+    for (bool lostReply : {false, true}) {
+        Fixture f;
+        f.verified = false;
+        auto m = f.migration();
+        prepare(*m);
+        f.helperResult =
+            @{@"ok" : @NO,
+              @"code" : @"audio-update-rolled-back",
+              @"rollbackCompleted" : @YES};
+        m->perform(@{@"action" : @"continue", @"allowActivation" : @YES});
+        f.helperResult = @{
+            @"ok" : @NO,
+            @"code" : @"account-finish-required",
+            @"identityMachineMigrated" : @YES,
+            @"targetIdentityVerified" : @YES
+        };
+        if (lostReply)
+            f.crash = @"E5-replied";
+        try {
+            m->perform(@{
+                @"action" : @"continue",
+                @"allowActivation" : @YES,
+                @"retryFailedAttempt" : @YES
+            });
+        } catch (const Crash&) {
+            assert(lostReply);
+        }
+        f.crash = nil;
+        f.verified = true;
+        m = f.migration();
+        NSDictionary* reply = m->launchRetry();
+        assert([reply[@"state"] isEqual:@"account-finish-required"]);
+        assert(!reply[@"failedAttempt"] && fs::exists(f.op.pending));
+    }
+    // Unknown old-item errors get two actual attempts, then a durable final refusal.
+    for (bool failedSetup : {false, true}) {
+        Fixture f;
+        int attempts = 0, observations = 0;
+        f.op.retireLegacy = [&](bool setup, bool observeOnly) {
+            if (setup == failedSetup)
+                observeOnly ? ++observations : ++attempts;
+            return @{
+                @"before" : setup == failedSetup ? @1 : @0,
+                @"after" : setup == failedSetup ? @1 : @0,
+                @"attempted" : @(setup == failedSetup && !observeOnly),
+                @"ok" : @(setup != failedSetup || observeOnly),
+                @"legacyItemsRemain" : @(setup == failedSetup && observeOnly),
+                @"outcome" : observeOnly ? @"observed"
+                : setup == failedSetup   ? @"failed"
+                                         : @"absent"
+            };
+        };
+        auto m = f.migration();
+        prepare(*m);
+        assert([proceed(*m)[@"state"] isEqual:@"retirement-pending"] && attempts == 1);
+        m = f.migration();
+        assert([m->launchRetry()[@"state"] isEqual:@"legacy-items-remain"] && attempts == 2);
+        assert(!fs::exists(f.op.pending));
+        m = f.migration();
+        m->launchRetry();
+        assert(attempts == 2 && observations == 1);
+    }
+    // A machine-only launch has durable refusal memory even without E2.
+    for (bool known : {false, true}) {
+        Fixture f;
+        int attempts = 0;
+        f.op.retireLegacy = [&](bool setup, bool observeOnly) {
+            assert(setup);
+            if (!observeOnly)
+                ++attempts;
+            return @{
+                @"before" : @2,
+                @"after" : @2,
+                @"attempted" : @(!observeOnly),
+                @"ok" : @(known || observeOnly),
+                @"legacyItemsRemain" : @(known || observeOnly),
+                @"outcome" : observeOnly ? @"observed"
+                : known                  ? @"legacy-items-remain"
+                                         : @"failed"
+            };
+        };
+        for (int launch = 0; launch < 4; ++launch) {
+            auto m = f.migration();
+            m->launchRetry();
+        }
+        assert(attempts == (known ? 1 : 2));
+        assert(fs::exists(f.root / "identity-account-retirement.plist") &&
+               !fs::exists(f.op.pending));
+    }
+    // Completion receipt safety: mode, uid, link attacks and size.
+    for (int kind : {0, 1, 2, 3, 4}) {
+        Fixture f;
+        auto m = f.migration();
+        prepare(*m);
+        proceed(*m);
+        const auto path = f.root / "identity-account-retirement.plist";
+        if (kind == 0)
+            chmod(path.c_str(), 0644);
+        if (kind == 1) {
+            NSMutableDictionary* value =
+                [[NSDictionary dictionaryWithContentsOfFile:@(path.c_str())] mutableCopy];
+            value[@"uid"] = @(getuid() + 1);
+            [value writeToFile:@(path.c_str()) atomically:YES];
+            chmod(path.c_str(), 0600);
+        }
+        if (kind == 2) {
+            fs::rename(path, f.root / "real");
+            fs::create_symlink(f.root / "real", path);
+        }
+        if (kind == 3)
+            fs::create_hard_link(path, f.root / "hardlink");
+        if (kind == 4) {
+            std::string oversized(65537, 'x');
+            std::ofstream file(path);
+            file << oversized;
+        }
+        m = f.migration();
+        NSDictionary* reply = m->perform(@{@"action" : @"status"});
+        assert(reply[@"legacyRetirementReceiptError"]);
+        assert([reply[@"state"] isEqual:@"idle"]);
+    }
+}
+
+void p9Regressions() {
+    auto slow = [] {
+        return @{
+            @"ok" : @NO,
+            @"code" : @"audio-not-ready",
+            @"restartRequired" : @NO,
+            @"savedGraphPreserved" : @YES,
+            @"audioDefaultsPreserved" : @NO
+        };
+    };
+    auto rolled = [] {
+        return @{
+            @"ok" : @NO,
+            @"code" : @"legacy-reload-required",
+            @"rollbackCompleted" : @YES,
+            @"activationRequired" : @YES
+        };
+    };
+    // Full migration -> rollback -> repeated slow repair -> boot -> repair -> success.
+    {
+        Fixture f;
+        f.verified = false;
+        auto m = f.migration();
+        prepare(*m);
+        f.helperResult = rolled();
+        m->perform(@{@"action" : @"continue", @"allowActivation" : @YES});
+        for (int attempt = 1; attempt <= 4; ++attempt) {
+            f.helperResult = slow();
+            NSDictionary* value = m->perform(@{@"action" : @"recover"});
+            assert([f.sent[@"action"] isEqual:@"repair"]);
+            assert(![f.sent[@"allowActivation"] boolValue]);
+            assert([value[@"audioRestoreRequired"] boolValue]);
+            assert([value[@"failedAttempt"][@"attemptCount"] intValue] == 1);
+            assert([value[@"restorationAttempts"] intValue] == attempt);
+        }
+        m = f.migration();
+        NSDictionary* relaunched = m->launchRetry();
+        assert([relaunched[@"audioRestoreRequired"] boolValue]);
+        assert([relaunched[@"steps"][0][@"status"] isEqual:@"done"]);
+        assert([relaunched[@"steps"][6][@"status"] isEqual:@"waiting"]);
+        f.boot = @"test-boot-2";
+        m = f.migration();
+        assert([m->launchRetry()[@"state"] isEqual:@"restore-check-required"]);
+        // A prepared phase must still route Continue to repair, never migrate.
+        f.helperResult =
+            @{@"ok" : @NO,
+              @"code" : @"activation-required",
+              @"activationRequired" : @YES};
+        NSDictionary* value = m->perform(@{@"action" : @"continue"});
+        assert([f.sent[@"action"] isEqual:@"repair"]);
+        assert([value[@"pendingPhase"] isEqual:@"prepared"] &&
+               [value[@"audioRestoreRequired"] boolValue]);
+        assert([m->perform(@{@"action" : @"cancel"})[@"code"] isEqual:@"recovery-required"]);
+        assert(fs::exists(f.op.pending));
+        f.helperResult = @{@"ok" : @YES, @"legacyReloadCompleted" : @YES};
+        value = m->perform(@{@"action" : @"recover"});
+        assert([f.sent[@"action"] isEqual:@"repair"]);
+        assert(![value[@"audioRestoreRequired"] boolValue]);
+        assert([value[@"steps"][6][@"status"] isEqual:@"done"]);
+        NSDictionary* disk = [NSDictionary dictionaryWithContentsOfFile:@(f.op.pending.c_str())];
+        assert(!disk[@"audioRestoreRequired"]);
+    }
+    // A migration cap never limits repair, whatever reply happened to be last.
+    for (bool lastSlow : {false, true}) {
+        Fixture f;
+        f.verified = false;
+        auto m = f.migration();
+        prepare(*m);
+        f.helperResult = rolled();
+        m->perform(@{@"action" : @"continue", @"allowActivation" : @YES});
+        if (lastSlow) {
+            f.helperResult = slow();
+            m->perform(@{@"action" : @"recover"});
+        }
+        for (int i = 0; i < 4; ++i) {
+            f.helperResult = lastSlow ? slow() : rolled();
+            m->perform(@{@"action" : @"recover"});
+        }
+        assert(f.requests >= 5 && [f.sent[@"action"] isEqual:@"repair"]);
+    }
+    // Repair remains available even when BOTH migration slots were consumed.
+    for (bool slowLast : {false, true}) {
+        Fixture f;
+        f.verified = false;
+        auto m = f.migration();
+        prepare(*m);
+        f.helperResult = rolled();
+        m->perform(@{@"action" : @"continue", @"allowActivation" : @YES});
+        NSMutableDictionary* disk =
+            [[NSDictionary dictionaryWithContentsOfFile:@(f.op.pending.c_str())] mutableCopy];
+        NSMutableDictionary* failure = [disk[@"failedAttempt"] mutableCopy];
+        failure[@"attemptCount"] = @2;
+        disk[@"failedAttempt"] = failure;
+        assert([disk writeToFile:@(f.op.pending.c_str()) atomically:YES]);
+        m = f.migration();
+        m->launchRetry();
+        f.helperResult = slowLast ? slow() : rolled();
+        for (int i = 1; i <= 3; ++i) {
+            const int before = f.requests;
+            NSDictionary* value = m->perform(@{@"action" : @"recover"});
+            assert(f.requests == before + 1 && [f.sent[@"action"] isEqual:@"repair"]);
+            assert([value[@"failedAttempt"][@"attemptCount"] intValue] == 2);
+            assert([value[@"restorationAttempts"] intValue] == i);
+        }
+    }
+    // Exhausted helper replies can use a legacy code with restartRequired.
+    {
+        Fixture f;
+        f.verified = false;
+        auto m = f.migration();
+        prepare(*m);
+        f.helperResult =
+            @{@"ok" : @NO,
+              @"code" : @"audio-retry-exhausted",
+              @"restartRequired" : @YES};
+        NSDictionary* value = m->perform(@{@"action" : @"continue", @"allowActivation" : @YES});
+        assert([value[@"state"] isEqual:@"audio-not-ready"]);
+        assert([value[@"result"][@"originalCode"] isEqual:@"audio-retry-exhausted"]);
+    }
+    // Missing recorded UUID and a failing native sysctl adapter each allow one
+    // explicit no-reload check per launch, never an unconfirmed dispatch.
+    for (int mode : {0, 1, 2}) {
+        Fixture f;
+        f.verified = false;
+        if (mode == 0)
+            f.boot = @"";
+        if (mode == 1) {
+            f.op.bootSession = {};
+            f.op.bootSessionRead = [](char*, size_t*) {
+                return -1;
+            };
+        }
+        auto m = f.migration();
+        prepare(*m);
+        f.helperResult = @{@"ok" : @NO, @"code" : @"audio-not-ready", @"restartRequired" : @YES};
+        m->perform(@{@"action" : @"continue", @"allowActivation" : @YES});
+        if (mode == 2)
+            f.boot = @""; // recorded UUID known, current UUID unavailable
+        NSDictionary* value = m->perform(@{@"action" : @"continue"});
+        assert([value[@"restartCheckAvailable"] boolValue]);
+        const int before = f.requests;
+        m->perform(@{@"action" : @"continue", @"allowActivation" : @YES});
+        assert(f.requests == before);
+        value = m->perform(@{@"action" : @"continue", @"retryFailedAttempt" : @YES});
+        assert(f.requests == before + 1 && ![value[@"restartCheckAvailable"] boolValue]);
+        assert(![f.sent[@"allowActivation"] boolValue]);
+        m->perform(@{@"action" : @"continue", @"retryFailedAttempt" : @YES});
+        assert(f.requests == before + 1);
+        m = f.migration();
+        value = m->launchRetry();
+        assert([value[@"restartCheckAvailable"] boolValue]);
+        f.helperResult = slow();
+        value = m->perform(@{@"action" : @"continue", @"retryFailedAttempt" : @YES});
+        assert([value[@"state"] isEqual:@"audio-not-ready"] &&
+               ![value[@"result"][@"restartRequired"] boolValue]);
+    }
+    // Current machine proof clears actual debt and boot metadata, not just an
+    // otherwise empty failed-attempt fixture.
+    {
+        Fixture f;
+        f.verified = false;
+        auto m = f.migration();
+        prepare(*m);
+        f.helperResult = rolled();
+        m->perform(@{@"action" : @"continue", @"allowActivation" : @YES});
+        f.helperResult = slow();
+        m->perform(@{@"action" : @"recover"});
+        NSDictionary* before = [NSDictionary dictionaryWithContentsOfFile:@(f.op.pending.c_str())];
+        assert([before[@"audioRestoreRequired"] boolValue] && before[@"restartBootSession"]);
+        f.verified = true;
+        m = f.migration();
+        NSDictionary* value = m->launchRetry();
+        NSDictionary* after = [NSDictionary dictionaryWithContentsOfFile:@(f.op.pending.c_str())];
+        assert(![value[@"audioRestoreRequired"] boolValue]);
+        assert(!after[@"audioRestoreRequired"] && !after[@"restartBootSession"]);
+    }
+    // A standalone repair has no failed migration marker. Machine proof must
+    // still supersede its old audio result as well as clearing restoration debt.
+    {
+        Fixture f;
+        f.verified = false;
+        f.helperResult = slow();
+        auto m = f.migration();
+        NSDictionary* value = m->perform(@{@"action" : @"recover"});
+        assert([value[@"audioRestoreRequired"] boolValue] && !value[@"failedAttempt"]);
+        f.verified = true;
+        m = f.migration();
+        value = m->launchRetry();
+        assert([value[@"state"] isEqual:@"account-finish-required"]);
+        assert(![value[@"audioRestoreRequired"] boolValue]);
+        assert(![value[@"result"][@"code"] isEqual:@"audio-not-ready"]);
+    }
+    // A clean fresh install has nothing to record, including no support folder.
+    {
+        Fixture f;
+        f.op.pending = f.root / "missing" / "identity-account-pending.plist";
+        f.op.retireLegacy = [](bool, bool) {
+            return @{
+                @"before" : @0,
+                @"after" : @0,
+                @"attempted" : @NO,
+                @"ok" : @YES,
+                @"legacyItemsRemain" : @NO,
+                @"outcome" : @"absent"
+            };
+        };
+        auto m = f.migration();
+        NSDictionary* value = m->launchRetry();
+        assert([value[@"state"] isEqual:@"idle"]);
+        assert(!fs::exists(f.op.pending.parent_path()));
+        assert(!value[@"legacyRetirementReceiptError"]);
+    }
+    // No-pending shared setup cleanup creates a private support directory only
+    // when a real attempt needs a receipt. An interrupted call is bounded too.
+    {
+        Fixture f;
+        f.op.pending = f.root / "new-support" / "identity-account-pending.plist";
+        int attempts = 0;
+        f.op.retireLegacyWithIntent = [&](bool setup, bool observe,
+                                          const std::function<void(int)>& intent) -> NSDictionary* {
+            assert(setup);
+            if (!observe) {
+                intent(1);
+                ++attempts;
+                throw Crash{};
+            }
+            return @{
+                @"before" : @1,
+                @"after" : @1,
+                @"attempted" : @NO,
+                @"ok" : @YES,
+                @"legacyItemsRemain" : @YES,
+                @"outcome" : @"observed"
+            };
+        };
+        for (int launch = 1; launch <= 2; ++launch) {
+            auto m = f.migration();
+            try {
+                m->launchRetry();
+                assert(false);
+            } catch (const Crash&) {
+            }
+            struct stat info{};
+            assert(!lstat(f.op.pending.parent_path().c_str(), &info));
+            assert((info.st_mode & 0777) == 0700);
+            const auto receipt = f.op.pending.parent_path() / "identity-account-retirement.plist";
+            NSDictionary* disk = [NSDictionary dictionaryWithContentsOfFile:@(receipt.c_str())];
+            assert([disk[@"legacyRetirement"][@"setup"][@"attemptCount"] intValue] == launch);
+        }
+        auto m = f.migration();
+        NSDictionary* value = m->launchRetry();
+        assert([value[@"state"] isEqual:@"legacy-items-remain"] && attempts == 2);
+    }
+    // Crashing inside each old-item unregister still consumes its durable slot.
+    for (bool failingSetup : {false, true}) {
+        Fixture f;
+        int attempts = 0, observations = 0;
+        f.op.retireLegacyWithIntent = [&](bool setup, bool observe,
+                                          const std::function<void(int)>& intent) -> NSDictionary* {
+            if (setup != failingSetup)
+                return @{
+                    @"before" : @0,
+                    @"after" : @0,
+                    @"attempted" : @NO,
+                    @"ok" : @YES,
+                    @"legacyItemsRemain" : @NO,
+                    @"outcome" : @"absent"
+                };
+            if (!observe) {
+                intent(1);
+                ++attempts;
+                throw Crash{};
+            }
+            ++observations;
+            return @{
+                @"before" : @1,
+                @"after" : @1,
+                @"attempted" : @NO,
+                @"ok" : @YES,
+                @"legacyItemsRemain" : @YES,
+                @"outcome" : @"observed"
+            };
+        };
+        auto m = f.migration();
+        prepare(*m);
+        try {
+            proceed(*m);
+            assert(false);
+        } catch (const Crash&) {
+        }
+        auto read = [&] {
+            return [NSDictionary dictionaryWithContentsOfFile:@(f.op.pending.c_str())];
+        };
+        NSString* key = failingSetup ? @"setup" : @"login";
+        assert([read()[@"legacyRetirement"][key][@"attemptCount"] intValue] == 1);
+        m = f.migration();
+        try {
+            m->launchRetry();
+            assert(false);
+        } catch (const Crash&) {
+        }
+        assert([read()[@"legacyRetirement"][key][@"attemptCount"] intValue] == 2);
+        m = f.migration();
+        NSDictionary* value = m->launchRetry();
+        assert([value[@"state"] isEqual:@"legacy-items-remain"]);
+        assert(attempts == 2 && observations == 1 && !fs::exists(f.op.pending));
+    }
+}
+
+void p11Regressions() {
+    // A read-only proof check must not retire or re-run a committed account.
+    {
+        Fixture f;
+        f.helperRetireFails = true;
+        auto m = f.migration();
+        prepare(*m);
+        proceed(*m);
+        const int helper = f.helperRemovals, login = f.legacyRemovals;
+        f.helperRetireFails = false;
+        NSDictionary* value = m->perform(@{@"action" : @"status", @"checkHelper" : @YES});
+        assert([value[@"pendingPhase"] isEqual:@"committed"] && fs::exists(f.op.pending));
+        assert(f.helperRemovals == helper && f.legacyRemovals == login);
+        value = m->perform(@{@"action" : @"continue"});
+        assert([value[@"state"] isEqual:@"complete"] && !fs::exists(f.op.pending));
+    }
+    for (NSString* code in @[
+             @"maintenance-timeout", @"maintenance-interrupted", @"helper-unavailable",
+             @"audio-maintenance-busy", @"busy", @"incomplete-app", @"app-registration-failed",
+             @"audio-maintenance-failed"
+         ]) {
+        Fixture f;
+        f.verified = false;
+        bool busyCheck = false;
+        int checks = 0;
+        IdentityEditorMigration* active = nullptr;
+        auto original = f.op.helper;
+        f.op.helper = [&](NSDictionary* request) -> NSDictionary* {
+            if ([request[@"action"] isEqual:@"identity-status"]) {
+                ++checks;
+                assert(active && [active->snapshot()[@"busy"] isEqual:@YES]);
+                assert([active->snapshot()[@"progress"][@"phase"] isEqual:@"checking-update"]);
+                assert(request.count == 2 && !request[@"allowActivation"]);
+                return busyCheck
+                           ? @{@"ok" : @NO,
+                               @"code" : @"audio-maintenance-busy"}
+                           : proof(false);
+            }
+            return original(request);
+        };
+        auto m = f.migration();
+        active = m.get();
+        prepare(*m);
+        f.helperResult = @{@"ok" : @NO, @"code" : code};
+        NSDictionary* value = proceed(*m);
+        assert([value[@"state"] isEqual:@"outcome-unknown"] &&
+               [value[@"outcomeUnknown"] boolValue]);
+        const int before = f.requests;
+        value = m->perform(@{@"action" : @"status", @"checkHelper" : @YES});
+        assert(checks == 1 && f.requests == before && [value[@"recoveryCheckedIdle"] boolValue]);
+        value = m->perform(@{@"action" : @"recover", @"allowActivation" : @YES});
+        assert([f.sent[@"action"] isEqual:@"repair"] && [f.sent[@"allowActivation"] isEqual:@YES]);
+        assert([value[@"state"] isEqual:@"outcome-unknown"] &&
+               [value[@"pendingPhase"] isEqual:@"requesting"]);
+        assert([value[@"audioRestoreRequired"] boolValue] &&
+               ![value[@"recoveryCheckedIdle"] boolValue]);
+        NSDictionary* disk = [NSDictionary dictionaryWithContentsOfFile:@(f.op.pending.c_str())];
+        assert([disk[@"phase"] isEqual:@"requesting"] && [disk[@"audioRestoreRequired"] boolValue]);
+        busyCheck = true;
+        value = m->perform(@{@"action" : @"status", @"checkHelper" : @YES});
+        assert(checks == 2 && f.requests == before + 1 &&
+               ![value[@"recoveryCheckedIdle"] boolValue]);
+        assert([value[@"state"] isEqual:@"outcome-unknown"]);
+        busyCheck = false;
+        m->perform(@{@"action" : @"status", @"checkHelper" : @YES});
+        f.helperResult = @{@"ok" : @NO, @"code" : @"maintenance-timeout"};
+        value = m->perform(@{@"action" : @"recover", @"allowActivation" : @YES});
+        assert([value[@"outcomeUnknown"] boolValue] &&
+               [value[@"pendingPhase"] isEqual:@"requesting"]);
+        assert([f.sent[@"allowActivation"] isEqual:@YES]);
+    }
+    // A crash-normalised B is explicitly interrupted, never fresh proof.
+    {
+        Fixture f;
+        f.verified = false;
+        auto m = f.migration();
+        prepare(*m);
+        NSMutableDictionary* record =
+            [[NSDictionary dictionaryWithContentsOfFile:@(f.op.pending.c_str())] mutableCopy];
+        record[@"phase"] = @"requesting";
+        record[@"lastResult"] =
+            @{@"ok" : @NO,
+              @"code" : @"audio-not-ready",
+              @"audioDefaultsPreserved" : @YES};
+        [record writeToFile:@(f.op.pending.c_str()) atomically:YES];
+        chmod(f.op.pending.c_str(), 0600);
+        m = f.migration();
+        NSDictionary* value = m->launchRetry();
+        assert([value[@"interrupted"] boolValue]);
+        record = [[NSDictionary dictionaryWithContentsOfFile:@(f.op.pending.c_str())] mutableCopy];
+        assert([record[@"interrupted"] boolValue]);
+        f.helperResult =
+            @{@"ok" : @NO,
+              @"code" : @"audio-not-ready",
+              @"audioDefaultsPreserved" : @YES};
+        value = m->perform(@{@"action" : @"continue", @"retryFailedAttempt" : @YES});
+        assert(![value[@"interrupted"] boolValue] && [f.sent[@"allowActivation"] isEqual:@NO]);
+    }
+    // Explicit never-dispatched intent must not be charged by a rollback reply.
+    {
+        Fixture f;
+        f.verified = false;
+        auto m = f.migration();
+        prepare(*m);
+        NSMutableDictionary* record =
+            [[NSDictionary dictionaryWithContentsOfFile:@(f.op.pending.c_str())] mutableCopy];
+        record[@"phase"] = @"requesting";
+        record[@"activationIntent"] = @{@"attemptCount" : @1, @"dispatched" : @NO};
+        [record writeToFile:@(f.op.pending.c_str()) atomically:YES];
+        chmod(f.op.pending.c_str(), 0600);
+        f.helperResult =
+            @{@"ok" : @NO,
+              @"code" : @"audio-update-rolled-back",
+              @"rollbackCompleted" : @YES};
+        m = f.migration();
+        m->launchRetry();
+        NSDictionary* value = m->perform(@{@"action" : @"recover"});
+        assert(!value[@"failedAttempt"]);
+    }
+    // A status repaint does not save, even when the journal parent is unusable.
+    {
+        Fixture f;
+        auto m = f.migration();
+        prepare(*m);
+        const auto saved = f.root.string() + "-saved";
+        fs::rename(f.root, saved);
+        {
+            std::ofstream blocked(f.root);
+            blocked << "not a directory";
+        }
+        f.target = 0;
+        NSDictionary* value = m->perform(@{@"action" : @"status"});
+        assert([value[@"loginObserved"] isEqual:@"not-registered"]);
+        // Explicit read-only checks may persist a new observation, but an I/O
+        // failure must return the prior view rather than leave busy stuck on.
+        NSDictionary* checked = m->perform(@{@"action" : @"status", @"checkHelper" : @YES});
+        assert(![checked[@"busy"] boolValue]);
+        assert([checked[@"state"] isEqual:value[@"state"]]);
+        fs::remove(f.root);
+        fs::rename(saved, f.root);
+        assert([value[@"loginObserved"] isEqual:@"not-registered"]);
+    }
+    // Automatic status must never throw, including adapter/read failures.
+    {
+        Fixture f;
+        int logs = 0;
+        f.op.log = [&](const std::string&) {
+            ++logs;
+        };
+        auto m = f.migration();
+        prepare(*m);
+        f.op.loginStatus = [](bool) -> int {
+            throw std::runtime_error("status unavailable");
+        };
+        // The migration owns a copied adapter, so create it after replacement.
+        m = f.migration();
+        m->launchRetry();
+        m->perform(@{@"action" : @"status"});
+        assert(logs > 0);
+    }
+}
+void p10Regressions() {
+    // Committed defaults evidence survives a later retirement exception/relaunch.
+    {
+        Fixture f;
+        NSMutableDictionary* result = [helperReply(@"migrate-success") mutableCopy];
+        result[@"audioDefaultsPreserved"] = @NO;
+        result[@"audioDefaultsRestorationCancelled"] = @YES;
+        f.helperResult = result;
+        f.helperRetireFails = true;
+        auto m = f.migration();
+        prepare(*m);
+        proceed(*m);
+        m = f.migration();
+        NSDictionary* value = m->launchRetry();
+        assert([value[@"state"] isEqual:@"retirement-pending"]);
+        assert([value[@"committedResult"][@"audioDefaultsPreserved"] isEqual:@NO]);
+        f.helperRetireFails = false;
+        value = m->launchRetry();
+        assert([value[@"state"] isEqual:@"complete"] &&
+               [value[@"result"][@"audioDefaultsPreserved"] isEqual:@NO]);
+    }
+    // Interrupted no-reload attempts retain the charged failure count, not an
+    // uncharged stale intent; all F values and both unknown-boot forms load.
+    for (bool restart : {false, true})
+        for (int failed : {0, 1, 2}) {
+            Fixture f;
+            f.verified = false;
+            f.boot = restart ? @"" : @"test-boot-1";
+            NSMutableDictionary* record = [@{
+                @"version" : @1,
+                @"uid" : @(getuid()),
+                @"targetBefore" : @1,
+                @"registeredTarget" : @NO,
+                @"loginChoice" : @"on",
+                @"accountFinish" : @NO,
+                @"phase" : @"requesting",
+                @"activationIntent" : @{@"attemptCount" : @2, @"dispatched" : @YES},
+                @"restartBootSession" : f.boot,
+                @"lastResult" :
+                    @{@"ok" : @NO, @"code" : @"audio-not-ready", @"restartRequired" : @(restart)}
+            } mutableCopy];
+            if (failed)
+                record[@"failedAttempt"] = @{
+                    @"version" : @1,
+                    @"cause" : @"validation",
+                    @"lastStep" : @"identity-user-started",
+                    @"attemptCount" : @(failed),
+                    @"failedAt" : @1
+                };
+            assert([record writeToFile:@(f.op.pending.c_str()) atomically:YES]);
+            chmod(f.op.pending.c_str(), 0600);
+            auto m = f.migration();
+            NSDictionary* value = m->launchRetry();
+            assert([value[@"pendingPhase"] isEqual:@"prepared"]);
+            NSDictionary* disk =
+                [NSDictionary dictionaryWithContentsOfFile:@(f.op.pending.c_str())];
+            assert(!disk[@"activationIntent"] &&
+                   [disk[@"failedAttempt"][@"attemptCount"] intValue] == failed);
+            f.helperResult =
+                @{@"ok" : @NO,
+                  @"code" : @"audio-not-ready",
+                  @"restartRequired" : @(restart)};
+            if (!restart && failed == 2) {
+                assert([m->perform(@{@"action" : @"cancel"})[@"state"] isEqual:@"cancelled"]);
+            } else {
+                m->perform(@{@"action" : @"continue", @"retryFailedAttempt" : @YES});
+                assert(f.requests == 1);
+                assert([f.sent[@"action"] isEqual:@"migrate"] &&
+                       [f.sent[@"allowActivation"] isEqual:@NO]);
+                if (restart) {
+                    assert(![m->snapshot()[@"restartCheckAvailable"] boolValue]);
+                    m->perform(@{@"action" : @"continue", @"retryFailedAttempt" : @YES});
+                    assert(f.requests == 1);
+                }
+            }
+        }
+    // A crash before entering dispatch is not an activated/failed attempt.
+    {
+        Fixture f;
+        f.verified = false;
+        auto m = f.migration();
+        prepare(*m);
+        f.crash = @"E5-intent";
+        try {
+            proceed(*m);
+            assert(false);
+        } catch (const Crash&) {
+        }
+        assert(f.requests == 0);
+        NSDictionary* disk = [NSDictionary dictionaryWithContentsOfFile:@(f.op.pending.c_str())];
+        assert([disk[@"activationIntent"][@"dispatched"] isEqual:@NO]);
+        f.crash = nil;
+        f.helperResult = @{@"ok" : @YES};
+        m = f.migration();
+        m->launchRetry();
+        NSDictionary* value = m->perform(@{@"action" : @"recover"});
+        assert(!value[@"failedAttempt"] && f.requests == 1);
+    }
+    for (NSString* code in
+         @[ @"maintenance-timeout", @"maintenance-interrupted", @"helper-unavailable" ]) {
+        Fixture f;
+        f.verified = false;
+        auto m = f.migration();
+        prepare(*m);
+        f.helperResult =
+            @{@"ok" : @NO,
+              @"code" : @"audio-update-rolled-back",
+              @"rollbackCompleted" : @YES};
+        proceed(*m);
+        f.helperResult = @{@"ok" : @NO, @"code" : code};
+        NSDictionary* value = m->perform(
+            @{@"action" : @"continue",
+              @"allowActivation" : @YES,
+              @"retryFailedAttempt" : @YES});
+        assert([value[@"outcomeUnknown"] isEqual:@YES] &&
+               [value[@"state"] isEqual:@"outcome-unknown"]);
+        f.helperResult = @{@"ok" : @YES};
+        value = m->perform(@{@"action" : @"recover", @"allowActivation" : @YES});
+        assert([f.sent[@"action"] isEqual:@"repair"] && ![value[@"outcomeUnknown"] boolValue]);
+        assert([f.sent[@"allowActivation"] isEqual:@YES]);
+    }
+    // No permission-changing syscalls: wrong ownership is injected at fstat.
+    for (int unsafe : {0, 1, 2}) {
+        Fixture f;
+        const auto folder = f.root / "support";
+        fs::create_directory(folder);
+        if (unsafe == 0) {
+            const auto alias = f.root / "alias";
+            fs::create_directory_symlink(folder, alias);
+            f.op.pending = alias / "pending.plist";
+        } else
+            f.op.pending = folder / "pending.plist";
+        if (unsafe == 1)
+            chmod(folder.c_str(), 0777);
+        if (unsafe == 2)
+            f.op.directoryStat = [](int fd, struct stat* info) {
+                const int result = fstat(fd, info);
+                info->st_uid = getuid() + 1;
+                return result;
+            };
+        int calls = 0;
+        f.op.retireLegacyWithIntent = [&](bool, bool,
+                                          const std::function<void(int)>& intent) -> NSDictionary* {
+            intent(1);
+            ++calls;
+            return @{
+                @"before" : @1,
+                @"after" : @1,
+                @"attempted" : @YES,
+                @"ok" : @YES,
+                @"legacyItemsRemain" : @YES,
+                @"outcome" : @"legacy-items-remain"
+            };
+        };
+        auto m = f.migration();
+        NSDictionary* value = m->launchRetry();
+        assert([value[@"state"] isEqual:@"retirement-pending"] && calls == 0);
+        assert(!fs::exists(folder / "identity-account-retirement.plist"));
+    }
+    // A failed pre-call persistence must not consume a real unregister slot.
+    {
+        Fixture f;
+        int metadata = 0, calls = 0;
+        f.op.directoryStat = [&](int fd, struct stat* info) {
+            return metadata++ == 0 ? -1 : fstat(fd, info);
+        };
+        f.op.retireLegacyWithIntent = [&](bool setup, bool observe,
+                                          const std::function<void(int)>& intent) -> NSDictionary* {
+            if (!setup)
+                return @{
+                    @"before" : @0,
+                    @"after" : @0,
+                    @"attempted" : @NO,
+                    @"ok" : @YES,
+                    @"legacyItemsRemain" : @NO,
+                    @"outcome" : @"absent"
+                };
+            if (!observe) {
+                intent(1);
+                ++calls;
+            }
+            return @{
+                @"before" : @1,
+                @"after" : @1,
+                @"attempted" : @(!observe),
+                @"ok" : @(observe),
+                @"legacyItemsRemain" : @(observe),
+                @"outcome" : observe ? @"observed" : @"failed"
+            };
+        };
+        auto m = f.migration();
+        m->launchRetry();
+        const auto receipt = f.root / "identity-account-retirement.plist";
+        NSDictionary* disk = [NSDictionary dictionaryWithContentsOfFile:@(receipt.c_str())];
+        assert(calls == 0 && [disk[@"legacyRetirement"][@"setup"][@"attemptCount"] intValue] == 0);
+        m = f.migration();
+        m->launchRetry();
+        disk = [NSDictionary dictionaryWithContentsOfFile:@(receipt.c_str())];
+        assert(calls == 1 && [disk[@"legacyRetirement"][@"setup"][@"attemptCount"] intValue] == 1);
+        m = f.migration();
+        NSDictionary* value = m->launchRetry();
+        assert(calls == 2 && [value[@"state"] isEqual:@"legacy-items-remain"] &&
+               [value[@"result"][@"sharedSetup"] boolValue]);
+        m = f.migration();
+        value = m->launchRetry();
+        assert(calls == 2 && [value[@"state"] isEqual:@"idle"]);
+        // A second account still has to finish. Its shared refusal is carried
+        // into admission, without retrying or announcing it a second time.
+        value = prepare(*m, @"on", true);
+        assert([value[@"state"] isEqual:@"awaiting-choices"]);
+        value = proceed(*m);
+        assert([value[@"state"] isEqual:@"complete"] && calls == 2);
+        assert([value[@"result"][@"legacyItemsRemain"] isEqual:@YES]);
+    }
+}
 int main(int argc, char** argv) {
     @autoreleasepool {
         if (argc == 2 && std::string_view(argv[1]) == "--bridge-fixture")
             return fixtureRunner();
         assert(argc == 1);
+        p11Regressions();
+        p10Regressions();
+        p9Regressions();
         preparationAndLoginRows();
         consentAndFinalStates();
         rollbackAndRetirement();
@@ -1093,6 +2463,12 @@ int main(int argc, char** argv) {
         committedStatusPublishesBusy();
         reviewRegressions();
         seamRegressions();
+#if defined(LOOPZ_IDENTITY_DIAGNOSTIC_DRIVER)
+        diagnosticResume();
+#endif
+        p6SeamRegressions();
+        p7RetirementRegressions();
+        p8Regressions();
         std::puts("PASS: editor E1-E7, all Login Item statuses, per-kind consent, final helper "
                   "states, rollback and launch recovery");
     }

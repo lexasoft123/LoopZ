@@ -7,6 +7,7 @@
 #include "engine_migration.hpp"
 #include "microphone_setup.hpp"
 #import <CoreServices/CoreServices.h>
+#import <AppKit/AppKit.h>
 #include <atomic>
 #import <ServiceManagement/ServiceManagement.h>
 #include <mutex>
@@ -71,6 +72,11 @@ SMAppServiceStatus legacyStatus() {
         cachedLegacyStatus =
             [SMAppService agentServiceWithPlistName:@LOOPZ_ID_LEGACY_LOGIN_PLIST].status;
         cachedLegacyAt = now;
+        AppLog::shared().logChanged(
+            LogLevel::Info, "login", "legacy-login-item",
+            std::string("legacy editor login item (" LOOPZ_ID_LEGACY_LOGIN_PLIST
+                        ") SMAppService status: ") +
+                serviceStatusName(cachedLegacyStatus));
     }
     return cachedLegacyStatus;
 }
@@ -90,6 +96,64 @@ NSDictionary* loginStartupStatus() {
     };
 }
 namespace {
+NSString* retirementText(NSString* value, NSUInteger limit) {
+    return [value substringToIndex:MIN(value.length, limit)] ?: @"";
+}
+NSDictionary* retireLegacyItem(SMAppService* item, bool setup, bool observeOnly,
+                               LoginAdapterOperations& ops,
+                               const std::function<void(int)>& beforeUnregister = {}) {
+    const auto before = item.status; // A fresh read; never a cached inference.
+    const bool absent =
+        before == SMAppServiceStatusNotRegistered || before == SMAppServiceStatusNotFound;
+    const bool active =
+        before == SMAppServiceStatusEnabled || before == SMAppServiceStatusRequiresApproval;
+    const bool attempted = active && !observeOnly;
+    NSError* error = nil;
+    if (attempted && beforeUnregister)
+        beforeUnregister(static_cast<int>(before));
+    const bool changed = attempted && [item unregisterAndReturnError:&error];
+    if (attempted)
+        ops.invalidate();
+    const auto after = attempted ? item.status : before; // Re-read even when unregister failed.
+    NSString* serviceErrorDomain = @"SMAppServiceErrorDomain";
+    if (@available(macOS 15.0, *))
+        serviceErrorDomain = SMAppServiceErrorDomain;
+    const bool knownLegacyError =
+        [error.domain isEqual:serviceErrorDomain] &&
+        (error.code == 1 || error.code == kSMErrorJobNotFound || error.code == 113);
+    const bool retired = absent || (attempted && (after == SMAppServiceStatusNotRegistered ||
+                                                  after == SMAppServiceStatusNotFound));
+    const bool remains =
+        active && (observeOnly || changed || knownLegacyError) &&
+        (after == SMAppServiceStatusEnabled || after == SMAppServiceStatusRequiresApproval);
+    NSMutableDictionary* result = [@{
+        @"before" : @(before),
+        @"after" : @(after),
+        @"attempted" : @(attempted),
+        @"unregisterOK" : @(changed),
+        @"ok" : @(retired || remains || observeOnly),
+        @"legacyItemsRemain" : @(remains),
+        @"outcome" : observeOnly ? @"observed"
+        : retired                ? (attempted ? @"retired" : @"absent")
+        : remains                ? @"legacy-items-remain"
+                                 : @"failed"
+    } mutableCopy];
+    if (error)
+        result[@"error"] = @{
+            @"domain" : retirementText(error.domain, 128),
+            @"code" : @(error.code),
+            @"description" : retirementText(error.localizedDescription, 1024)
+        };
+    NSData* bytes = [NSJSONSerialization dataWithJSONObject:result options:0 error:nil];
+    NSString* diagnostic = [[NSString alloc] initWithData:bytes encoding:NSUTF8StringEncoding];
+    AppLog::shared().log(
+        [result[@"ok"] isEqual:@YES] ? LogLevel::Info : LogLevel::Warn, "login",
+        std::string("legacy retirement: item=") + (setup ? "setup" : "login") +
+            " caller=" + (NSBundle.mainBundle.bundleIdentifier.UTF8String ?: "unknown") +
+            " statusBefore=" + serviceStatusName(before) + " statusAfter=" +
+            serviceStatusName(after) + " result=" + (diagnostic.UTF8String ?: "unavailable"));
+    return result;
+}
 bool adapterAvailable(LoginAdapterOperations& ops, bool migrationEnabled) {
     if (!ops.installed())
         return false;
@@ -146,7 +210,15 @@ void setLoginStartup(bool enabled) {
     setLoginStartup(enabled, ops, kMigrateIdentity && targetIdentityBuild);
 }
 void openLoginStartupSettings() {
-    [SMAppService openSystemSettingsLoginItems];
+    @try {
+        [SMAppService openSystemSettingsLoginItems];
+    } @catch (NSException*) {
+        // The primary API has no result value; only an exception is observable.
+        [NSWorkspace.sharedWorkspace
+            openURL:[NSURL
+                        URLWithString:
+                            @"x-apple.systempreferences:com.apple.LoginItems-Settings.extension"]];
+    }
 }
 } // namespace loopz::macos
 
@@ -215,6 +287,24 @@ IdentityEditorOperations makeIdentityEditorOperations(const std::filesystem::pat
         return ops.maintenance(@{@"version" : @1, @"action" : @"register"});
     };
     op.loginStatus = ops.status;
+    op.retireLegacy = [ops, migrationEnabled](bool setup,
+                                              bool observeOnly) mutable -> NSDictionary* {
+        if (!migrationEnabled || !adapterAvailable(ops, true))
+            throw std::runtime_error(
+                "The verified installed editor is required for legacy retirement.");
+        return retireLegacyItem(setup ? ops.legacySetup() : ops.login(true), setup, observeOnly,
+                                ops);
+    };
+    op.retireLegacyWithIntent =
+        [ops, migrationEnabled](
+            bool setup, bool observeOnly,
+            const std::function<void(int)>& beforeUnregister) mutable -> NSDictionary* {
+        if (!migrationEnabled || !adapterAvailable(ops, true))
+            throw std::runtime_error(
+                "The verified installed editor is required for legacy retirement.");
+        return retireLegacyItem(setup ? ops.legacySetup() : ops.login(true), setup, observeOnly,
+                                ops, beforeUnregister);
+    };
     op.loginChange = [ops, migrationEnabled](bool legacy, bool enabled) mutable {
         if (!migrationEnabled || !adapterAvailable(ops, true) || (legacy && enabled))
             throw std::runtime_error(
@@ -246,6 +336,13 @@ IdentityEditorOperations makeIdentityEditorOperations(const std::filesystem::pat
                                          ?: "Legacy Setup helper retirement needs a retry.");
     };
     op.helper = ops.maintenance;
+    op.dispatchHelper = [ops](NSDictionary* request, const std::function<void()>& entered) mutable {
+        entered(); // The dispatch adapter has been entered; no intent-only checkpoint precedes it.
+        return ops.maintenance(request);
+    };
+    op.log = [](const std::string& message) {
+        AppLog::shared().log(LogLevel::Warn, "identity", message);
+    };
     op.requiredConsent = [directory] {
         return identityEditorRequiredConsent(migrationSavedSnapshot(directory));
     };

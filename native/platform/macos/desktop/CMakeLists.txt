@@ -46,6 +46,10 @@ add_executable(loopz-desktop MACOSX_BUNDLE
   audio_maintenance_client.mm)
 target_sources(loopz-desktop PRIVATE editing_actions.mm)
 loopz_macos_objc(loopz-desktop)
+if(LOOPZ_IDENTITY_DIAGNOSTIC_DRIVER)
+  target_sources(loopz-desktop PRIVATE identity_driver.mm)
+  target_compile_definitions(loopz-desktop PRIVATE LOOPZ_IDENTITY_DIAGNOSTIC_DRIVER=1)
+endif()
 target_link_libraries(loopz-desktop PRIVATE loopz_app_log loopz_editor_service loopz_desktop_permissions loopz_desktop_setup "-framework WebKit" "-framework Security" "-framework UniformTypeIdentifiers" "-framework ServiceManagement" "-framework CoreServices")
 set_target_properties(loopz-desktop PROPERTIES OUTPUT_NAME "LoopZ"
   MACOSX_BUNDLE_INFO_PLIST "${PROJECT_BINARY_DIR}/packaging/desktop.plist")
