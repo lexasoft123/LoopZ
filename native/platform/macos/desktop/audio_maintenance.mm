@@ -855,7 +855,7 @@ AudioDeferrals readAudioDeferrals() noexcept {
         AudioDeferrals value {
             [record[@"count"] integerValue], [record[@"airPlayResetAt"] unsignedLongLongValue],
                 [record[@"deferredAt"] unsignedLongLongValue], true,
-                [record[@"invalid"] isEqual:@YES]
+                static_cast<bool>([record[@"invalid"] isEqual:@YES])
         };
         require(!record[@"refusals"] || [record[@"refusals"] isKindOfClass:NSNumber.class],
                 "Invalid audio refusal budget.");

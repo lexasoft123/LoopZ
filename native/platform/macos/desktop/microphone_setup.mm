@@ -87,10 +87,12 @@ NSDictionary* decodeMigrationConsent(NSString* kind, const SessionCommandResult&
             if (![value[name] isKindOfClass:NSNumber.class] ||
                 CFGetTypeID((__bridge CFTypeRef)value[name]) != CFBooleanGetTypeID())
                 invalid();
-        const ApplicationCaptureEvidence evidence{[value[@"tapStarted"] boolValue],
-                                                  [value[@"sourceStarted"] boolValue],
-                                                  [value[@"knownSignal"] boolValue],
-                                                  [value[@"denied"] boolValue]};
+        // BOOL is `signed char` on x86_64 and `bool` on arm64: convert explicitly.
+        const ApplicationCaptureEvidence evidence{
+            static_cast<bool>([value[@"tapStarted"] boolValue]),
+            static_cast<bool>([value[@"sourceStarted"] boolValue]),
+            static_cast<bool>([value[@"knownSignal"] boolValue]),
+            static_cast<bool>([value[@"denied"] boolValue])};
         status = @(permissionName(applicationCapturePermission(evidence)));
         detail = value[@"detail"];
         if (![value[@"applicationCapture"] isEqual:status] ||
