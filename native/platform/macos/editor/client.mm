@@ -1,3 +1,4 @@
+#include "../include/loopz/macos/identity_recognition.hpp"
 #include "wire.hpp"
 #include <dispatch/dispatch.h>
 #include <unistd.h>
@@ -9,10 +10,10 @@ namespace loopz::macos {
 namespace {
 constexpr int64_t kReplyTimeout = 3 * NSEC_PER_SEC;
 std::string productionRequirement(const char* identifier) {
-    return "identifier \"" + std::string(identifier) +
-           "\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists"
+    return loopz_identity::pinClause(identifier) +
+           " and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists"
            " and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
-           " and certificate leaf[subject.OU] = \"USJ7H3X44X\"";
+           " and certificate leaf[subject.OU] = \"" LOOPZ_ID_TEAM_ID "\"";
 }
 uint32_t user() {
     if (geteuid() == 0)
@@ -25,11 +26,10 @@ struct ClientState {
 } // namespace
 
 EditorServicePolicy productionEditorPolicy() {
-    return {productionRequirement("com.lexasoft.loopz.editor"), user()};
+    return {productionRequirement(LOOPZ_ID_BUNDLES_EDITOR), user()};
 }
 EditorServiceEndpoint productionEditorEndpoint() {
-    return {kEditorServiceName, productionRequirement("com.lexasoft.loopz.engine"), user(),
-            nullptr};
+    return {kEditorServiceName, productionRequirement(LOOPZ_ID_BUNDLES_ENGINE), user(), nullptr};
 }
 
 struct EditorServiceClient::Impl {
@@ -39,7 +39,7 @@ struct EditorServiceClient::Impl {
     std::shared_ptr<ClientState> state;
     explicit Impl(EditorServiceEndpoint target)
         : endpoint(std::move(target)),
-          queue(dispatch_queue_create("com.lexasoft.loopz.editor.client", DISPATCH_QUEUE_SERIAL)) {
+          queue(dispatch_queue_create(LOOPZ_ID_EDITOR_CLIENT, DISPATCH_QUEUE_SERIAL)) {
         if (!queue || endpoint.serverRequirement.empty() || endpoint.serverUID == UINT32_MAX ||
             (!endpoint.endpoint &&
              (endpoint.serviceName.empty() || endpoint.serviceName.size() > 255 ||

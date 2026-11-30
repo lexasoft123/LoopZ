@@ -1,13 +1,19 @@
 """The dual-output fixture rejects invalid requests before acquiring IO."""
 
+import sys as _fixture_sys
+from pathlib import Path as _FixturePath
+
+_fixture_sys.path.insert(0, str(_FixturePath(__file__).resolve().parents[3] / "scripts"))
+import loopz_identities as fixture_ids
+
 import subprocess
 import sys
 
 base = [
     "--device-a",
-    "com.lexasoft.loopz.device.missing-a",
+    f"{fixture_ids.LEGACY_PREFIX_PREFIX}device.missing-a",
     "--device-b",
-    "com.lexasoft.loopz.device.missing-b",
+    f"{fixture_ids.LEGACY_PREFIX_PREFIX}device.missing-b",
 ]
 for arguments in [
     [],

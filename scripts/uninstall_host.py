@@ -1,5 +1,7 @@
 """macOS-only adapter for the guarded removal transaction."""
 
+import loopz_identities as loopz_id
+
 import hashlib
 import json
 import os
@@ -13,38 +15,52 @@ from desktop_install import requirement
 from install_desktop import DesktopHost
 from install_local import verify_code as verify_legacy_code
 from install_routing import MacHost, command, executable, verify_code
-from prepare_routing_install import stable_requirement
+from prepare_routing_install import peer_requirement
 from uninstall_driver import DriverRemoval
 from uninstall_files import RemovalFiles, open_directory
 from uninstall_policy import SUPPORT, TARGETS, require_idle
 from uninstall_sessions import SessionInspector, require_sessions_off, validate_sessions
 
 JOBS = {
-    "system/com.lexasoft.loopz.routing": (
+    f"system/{loopz_id.LAUNCHD_LABELS_ROUTING_DAEMON}": (
         TARGETS["routingDaemon"],
         TARGETS["loopz-routing-broker"],
     ),
-    "system/com.lexasoft.loopz.bridge": (TARGETS["legacyDaemon"], TARGETS["loopz-broker"]),
+    f"system/{loopz_id.LEGACY_BRIDGE}": (
+        TARGETS["legacyDaemon"],
+        TARGETS["loopz-broker"],
+    ),
 }
 IDENTITIES = {
-    "desktop": "com.lexasoft.loopz.editor",
-    "engine": "com.lexasoft.loopz.engine",
-    "driver": "com.lexasoft.loopz.driver",
-    "routingDriver": "com.lexasoft.loopz.driver.routing",
-    "loopz-routing-broker": "com.lexasoft.loopz.routing.broker",
-    "loopz-config": "com.lexasoft.loopz.config",
-    "loopz-routing-install-check": "com.lexasoft.loopz.routing.install-check",
-    "loopz-routing-pin-check": "com.lexasoft.loopz.routing.pin-check",
-    "routing/loopz-probe": "com.lexasoft.loopz.probe",
+    "desktop": loopz_id.BUNDLES_EDITOR,
+    "engine": loopz_id.BUNDLES_ENGINE,
+    "legacyEngine": loopz_id.LEGACY_ENGINE,
+    "driver": loopz_id.BUNDLES_DRIVER_COMBINED,
+    "routingDriver": loopz_id.BUNDLES_DRIVER_ROUTING,
+    "loopz-routing-broker": loopz_id.BUNDLES_ROUTING_BROKER,
+    "loopz-config": loopz_id.BUNDLES_CONFIG,
+    "loopz-routing-install-check": loopz_id.ROUTING_INSTALL_CHECK,
+    "loopz-routing-pin-check": loopz_id.ROUTING_PIN_CHECK,
+    "routing/loopz-probe": loopz_id.PROBE,
 }
 LEGACY_IDENTITIES = {
-    name: f"com.lexasoft.loopz.{suffix}"
-    for name, suffix in (
-        ("loopz-broker", "broker"),
-        ("loopz-probe", "probe"),
-        ("loopz-install-check", "install-check"),
-    )
+    "loopz-broker": loopz_id.LEGACY_BROKER,
+    "loopz-probe": loopz_id.LEGACY_PROBE,
+    "loopz-install-check": loopz_id.LEGACY_INSTALL_CHECK,
 }
+
+
+def installed_pin_valid(value):
+    """The routing trust pin must be the fresh dual policy or the exact P1 com-only one."""
+    return value in (
+        {
+            "protocol": 2,
+            "brokerRequirement": peer_requirement(
+                loopz_id.BUNDLES_ROUTING_BROKER, loopz_id.TEAM_ID
+            ),
+        },
+        {"protocol": 2, "brokerRequirement": loopz_id.P1_BROKER_REQUIREMENT},
+    )
 
 
 class UninstallHost(DesktopHost):
@@ -148,20 +164,27 @@ class UninstallHost(DesktopHost):
         if sum(inventory[name] is not None for name in ("driver", "routingDriver")) != 1:
             raise RuntimeError("Removal requires exactly one installed driver slot")
         for name, identifier in IDENTITIES.items():
-            if inventory[name] is not None:
-                verify_code(TARGETS[name], identifier, requirement(identifier), name == "engine")
+            if inventory.get(name) is not None:
+                verify_code(
+                    TARGETS[name],
+                    identifier,
+                    requirement(identifier),
+                    name in {"engine", "legacyEngine"},
+                )
         for name, identifier in LEGACY_IDENTITIES.items():
             if inventory[name] is not None:
                 verify_legacy_code(TARGETS[name], identifier)
-        for name in ("desktop", "engine", "loopz-routing-install-check", "loopz-config"):
+        if inventory.get("engine") is None and inventory.get("legacyEngine") is None:
+            raise RuntimeError("A matching installed Engine is needed for guarded removal")
+        for name in ("desktop", "loopz-routing-install-check", "loopz-config"):
             if inventory[name] is None:
                 raise RuntimeError(
                     "A matching installed desktop/Engine and routing tools are needed for guarded removal"
                 )
         verify_code(
             TARGETS["desktop"] / "Contents/MacOS/LoopZLogin",
-            "com.lexasoft.loopz.login",
-            requirement("com.lexasoft.loopz.login"),
+            loopz_id.BUNDLES_LOGIN_ITEM,
+            requirement(loopz_id.BUNDLES_LOGIN_ITEM),
             False,
         )
         for label, (plist, program) in JOBS.items():
@@ -176,13 +199,7 @@ class UninstallHost(DesktopHost):
                 or value.get("Program")
             ):
                 raise RuntimeError("A foreign daemon definition occupies a LoopZ path")
-        pin = {
-            "protocol": 2,
-            "brokerRequirement": stable_requirement(
-                "com.lexasoft.loopz.routing.broker", "USJ7H3X44X"
-            ),
-        }
-        if json.loads(TARGETS["routing-service.json"].read_text()) != pin:
+        if not installed_pin_valid(json.loads(TARGETS["routing-service.json"].read_text())):
             raise RuntimeError(
                 "Routing trust configuration differs from the installed publisher policy"
             )
@@ -229,7 +246,7 @@ class UninstallHost(DesktopHost):
             for name in (
                 "routes.json",
                 "routes.json.backup",
-                "Session/engine.plist",
+                f"Session/{loopz_id.LAUNCHD_PLISTS_USER_SESSION}",
                 "Session/session.lock",
             )
         }

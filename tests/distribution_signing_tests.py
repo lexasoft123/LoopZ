@@ -1,5 +1,11 @@
 """Release admission must reject a weak slice, local time or excess entitlements."""
 
+import sys as _fixture_sys
+from pathlib import Path as _FixturePath
+
+_fixture_sys.path.insert(0, str(_FixturePath(__file__).resolve().parents[1] / "scripts"))
+import loopz_identities as fixture_ids
+
 from pathlib import Path
 import plistlib
 import subprocess
@@ -20,7 +26,7 @@ class DistributionSigningTests(unittest.TestCase):
         self.operations = []
         self.details = {
             arch: (
-                "Identifier=com.lexasoft.loopz.editor\n"
+                f"Identifier={fixture_ids.LEGACY_PREFIX_PREFIX}editor\n"
                 "TeamIdentifier=USJ7H3X44X\n"
                 "Authority=Developer ID Application: Fixture (USJ7H3X44X)\n"
                 "CodeDirectory v=20500 size=123 flags=0x10000(runtime) hashes=1\n"
@@ -50,7 +56,7 @@ class DistributionSigningTests(unittest.TestCase):
     def check(self, *, engine=False):
         return require_distribution_signature(
             self.path,
-            "com.lexasoft.loopz.editor",
+            f"{fixture_ids.LEGACY_PREFIX_PREFIX}editor",
             "fixed publisher requirement",
             engine=engine,
             invoke=self.invoke,
@@ -71,7 +77,10 @@ class DistributionSigningTests(unittest.TestCase):
         original = self.details["x86_64"]
         for before, after in [
             ("USJ7H3X44X", "OTHERTEAM1"),
-            ("Identifier=com.lexasoft.loopz.editor", "Identifier=other.application"),
+            (
+                f"Identifier={fixture_ids.LEGACY_PREFIX_PREFIX}editor",
+                "Identifier=other.application",
+            ),
             ("Developer ID Application:", "Apple Development:"),
             ("flags=0x10000(runtime)", "flags=0x0(none)"),
             ("Timestamp=Oct 20, 2026 at 12:00:00", "Timestamp=none"),
@@ -105,7 +114,7 @@ class DistributionSigningTests(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             require_distribution_signature(
                 self.path,
-                "com.lexasoft.loopz.editor",
+                f"{fixture_ids.LEGACY_PREFIX_PREFIX}editor",
                 "fixed publisher requirement",
                 invoke=invalid,
             )

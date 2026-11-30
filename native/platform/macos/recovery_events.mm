@@ -1,3 +1,4 @@
+#include "include/loopz/macos/identities.hpp"
 #include <loopz/macos/recovery_events.hpp>
 #include <loopz/macos/recovery_events_backend.hpp>
 #import <AppKit/AppKit.h>
@@ -33,7 +34,7 @@ struct RecoveryEvents::Impl {
     const Scope scope;
     const RecoveryEventBackend backend;
     const std::shared_ptr<Mailbox> mailbox = std::make_shared<Mailbox>();
-    dispatch_queue_t queue = dispatch_queue_create("com.lexasoft.loopz.recovery-events", nullptr);
+    dispatch_queue_t queue = dispatch_queue_create(LOOPZ_ID_RECOVERY_EVENTS, nullptr);
     NSNotificationCenter* center;
     NSMutableArray* observers = [NSMutableArray array];
     std::array<Listener, 6> listeners;

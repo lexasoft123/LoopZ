@@ -1,5 +1,7 @@
 """Independent account recovery owner, started only for a pending update."""
 
+import loopz_identities as loopz_id
+
 import fcntl
 import json
 import os
@@ -76,17 +78,13 @@ def recover_owned(
         "status": "passed",
         "mode": "automatic-app-recovery",
         "appFilesChanged": False,
-        "interfaceReopenRequested": bool(
-            allowed_without_journal and intent["interfaceWasOpen"]
-        ),
+        "interfaceReopenRequested": bool(allowed_without_journal and intent["interfaceWasOpen"]),
     }
     with AppUpdateJournal(state.folder, TARGETS) as journal:
         if journal.pending():
             value = journal.load()
             if value["token"] != state.value["token"] or value["tools"] != state.value["tools"]:
-                raise RuntimeError(
-                    "The app files and recovery owner belong to different updates"
-                )
+                raise RuntimeError("The app files and recovery owner belong to different updates")
             context = validate_context(value["context"], value["names"])
             session_loaded = False
             if state.value["session"] != current_session and not context["login"]["enabled"]:
@@ -135,9 +133,7 @@ def previous_failures(folder, token):
         value = json.loads(encoded)
         if not isinstance(value, dict):
             return []
-        failures = (
-            value.get("recoveryFailures", []) if value.get("transaction") == token else []
-        )
+        failures = value.get("recoveryFailures", []) if value.get("transaction") == token else []
         return failures[-7:] if isinstance(failures, list) else []
     except (OSError, ValueError, RuntimeError):
         return []
@@ -321,7 +317,7 @@ def main(tools, token):
     command(
         "/bin/launchctl",
         "bootout",
-        f"gui/{owner}/com.lexasoft.loopz.update-recovery.{token}",
+        f"gui/{owner}/{loopz_id.UPDATE_RECOVERY_PREFIX}{token}",
         check=False,
     )
     return 0

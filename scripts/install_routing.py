@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Guarded initial routing activation; no global audio reset or login registration."""
+import loopz_identities as loopz_id
 
 import argparse
 import ctypes
@@ -32,7 +33,7 @@ from routing_install import (
     verify_package,
 )
 
-LABEL = "system/com.lexasoft.loopz.routing"
+LABEL = f"system/{loopz_id.LAUNCHD_LABELS_ROUTING_DAEMON}"
 
 
 def command(*arguments, check=True, timeout=20, input=None):
@@ -209,7 +210,10 @@ class MacHost:
                 "Initial activation requires an empty routing catalog; active graph updates remain a separate migration path"
             )
         job = command(
-            "/bin/launchctl", "print", f"{self.domain}/com.lexasoft.loopz.engine", check=False
+            "/bin/launchctl",
+            "print",
+            f"{self.domain}/{loopz_id.LAUNCHD_LABELS_ENGINE_LEGACY_AGENT}",
+            check=False,
         )
         if not job.returncode:
             raise RuntimeError("Stop the existing Engine user job before this initial migration")
@@ -231,7 +235,7 @@ class MacHost:
             SUPPORT / "loopz-broker",
             SUPPORT / "loopz-probe",
             SUPPORT / "loopz-install-check",
-            Path("/Library/LaunchDaemons/com.lexasoft.loopz.bridge.plist"),
+            Path(f"/Library/LaunchDaemons/{loopz_id.LAUNCHD_PLISTS_LEGACY_BRIDGE}"),
         ]:
             result[str(path)] = {
                 "files": files(path),
@@ -325,8 +329,8 @@ class MacHost:
             ).stdout
         )
         identity = document["devices"][0]["id"]
-        uid = "com.lexasoft.loopz.device." + identity
-        self.probe_label = "com.lexasoft.loopz.install-probe." + uuid.uuid4().hex
+        uid = loopz_id.CORE_AUDIO_DEVICE_UID_PREFIX + identity
+        self.probe_label = loopz_id.INSTALL_PROBE_PREFIX + uuid.uuid4().hex
         job = work / "probe.plist"
         job.write_bytes(
             plistlib.dumps(

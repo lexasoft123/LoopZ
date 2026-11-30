@@ -1,5 +1,7 @@
 """Own only a recorded private suite diagnostic workspace and cooperative guards."""
 
+import loopz_identities as loopz_id
+
 import os
 from pathlib import Path
 import stat
@@ -16,7 +18,7 @@ from uninstall_workspace import diagnostic_processes
 
 ROOT = Path("/private/tmp")
 CHECKER_NAME = "loopz-suite-check"
-CHECKER_ID = "com.lexasoft.loopz.routing.install-check"
+CHECKER_ID = loopz_id.ROUTING_INSTALL_CHECK
 CHECKER_REQUIREMENT = requirement(CHECKER_ID)
 GUARD_FILES = {CHECKER_NAME, "guard.json", "guard.stop", "guard.stderr"}
 

@@ -4,6 +4,13 @@ No root privileges, real broker binary, public bridge, HAL or audio API is used.
 The three non-broker components are file fixtures for the durable transaction.
 """
 
+import sys as _fixture_sys
+from pathlib import Path as _FixturePath
+
+_fixture_sys.path.insert(0, str(_FixturePath(__file__).resolve().parents[2] / "scripts"))
+import loopz_identities as fixture_ids
+from loopz_recognition import id_prefix_pattern as fixture_prefix_pattern
+
 import hashlib
 import json
 import os
@@ -46,7 +53,7 @@ def verify_fixture_code(path, identifier, requirement, engine):
 
 
 def fixture_policy(root, label):
-    identifier = "com.lexasoft.loopz.broker-fixture"
+    identifier = f"{fixture_ids.LEGACY_PREFIX_PREFIX}broker-fixture"
     return BrokerPolicy(
         program=root / "installed" / BROKER,
         definition=root / "broker.plist",
@@ -78,7 +85,7 @@ def abrupt_worker(root):
     if root.is_symlink() or info.st_uid != os.geteuid() or info.st_mode & 0o077:
         raise RuntimeError("Private worker workspace is not protected")
     label = plistlib.loads((root / "broker.plist").read_bytes())["Label"]
-    if not re.fullmatch(r"com\.lexasoft\.loopz\.test\.broker-process\.[a-f0-9]{32}", label):
+    if not re.fullmatch(fixture_prefix_pattern() + r"test\.broker-process\.[a-f0-9]{32}", label):
         raise RuntimeError("Worker cannot control a non-fixture job")
     policy = fixture_policy(root, label)
     inspector = BrokerInspector(policy, static_code=verify_fixture_code)
@@ -119,7 +126,9 @@ def run(fixture, crash_after_bootstrap=False):
     # Read-only baseline. Process ownership inspection of the real root broker
     # needs administrator context and is deliberately not attempted here.
     root_job = BrokerInspector().job()
-    root_definition = Path("/Library/LaunchDaemons/com.lexasoft.loopz.routing.plist")
+    root_definition = Path(
+        f"/Library/LaunchDaemons/{fixture_ids.LEGACY_PREFIX_PREFIX}routing.plist"
+    )
     root_definition_hash = hashlib.sha256(root_definition.read_bytes()).hexdigest()
     root_broker_hash = hashlib.sha256(BrokerPolicy().program.read_bytes()).hexdigest()
     root = Path(tempfile.mkdtemp(prefix="loopz-broker-process-", dir="/private/tmp"))
@@ -133,7 +142,7 @@ def run(fixture, crash_after_bootstrap=False):
     document = root / "private-document"
     document.write_bytes(b"fixture, never production routing")
     marker = document.read_bytes()
-    identifier = "com.lexasoft.loopz.broker-fixture"
+    identifier = f"{fixture_ids.LEGACY_PREFIX_PREFIX}broker-fixture"
     for name in NAMES:
         if name == BROKER:
             shutil.copy2(fixture, targets[name])
@@ -158,7 +167,9 @@ def run(fixture, crash_after_bootstrap=False):
             for parent, prefix in ((destination, "old"), (source, "new")):
                 (parent / name).mkdir()
                 (parent / name / "payload").write_text(prefix + name)
-    policy = fixture_policy(root, "com.lexasoft.loopz.test.broker-process." + uuid.uuid4().hex)
+    policy = fixture_policy(
+        root, f"{fixture_ids.LEGACY_PREFIX_PREFIX}test.broker-process." + uuid.uuid4().hex
+    )
     policy.definition.write_bytes(plistlib.dumps(policy.plist()))
     inspector = BrokerInspector(policy, static_code=verify_fixture_code)
     admissions = []
@@ -185,7 +196,8 @@ def run(fixture, crash_after_bootstrap=False):
         assert repeated["reused"] and repeated["audit"] == original
         try:
             require_process_code(
-                original["process"]["pid"], 'identifier "com.lexasoft.loopz.foreign-publisher"'
+                original["process"]["pid"],
+                f'identifier "{fixture_ids.LEGACY_PREFIX_PREFIX}foreign-publisher"',
             )
         except RuntimeError:
             pass

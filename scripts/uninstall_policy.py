@@ -1,20 +1,24 @@
 """Fixed macOS product inventory and removal admission policy."""
 
+import loopz_identities as loopz_id
+from loopz_recognition import is_loopz_bundle_id
+
 import hashlib
 import json
 from pathlib import Path
 
-from engine_location import ENGINE_TARGET
+from engine_location import NEW_ENGINE, LEGACY_ENGINE
 from uninstall_sessions import validate_session_preservation
 
 SUPPORT = Path("/Library/Application Support/LoopZ")
 TARGETS = {
     "desktop": Path("/Applications/LoopZ.app"),
-    "engine": ENGINE_TARGET,
+    "engine": NEW_ENGINE,
+    "legacyEngine": LEGACY_ENGINE,
     "driver": Path("/Library/Audio/Plug-Ins/HAL/LoopZAudio.driver"),
     "routingDriver": Path("/Library/Audio/Plug-Ins/HAL/LoopZRoutingAudio.driver"),
-    "routingDaemon": Path("/Library/LaunchDaemons/com.lexasoft.loopz.routing.plist"),
-    "legacyDaemon": Path("/Library/LaunchDaemons/com.lexasoft.loopz.bridge.plist"),
+    "routingDaemon": Path(f"/Library/LaunchDaemons/{loopz_id.LAUNCHD_PLISTS_ROUTING_DAEMON}"),
+    "legacyDaemon": Path(f"/Library/LaunchDaemons/{loopz_id.LEGACY_BRIDGE_PLIST}"),
 }
 for _name in (
     "loopz-routing-broker",
@@ -30,7 +34,7 @@ for _name in (
     "desktop-install-result.json",
     "driver-update-result.json",
     "routing/loopz-probe",
-    "routing/com.lexasoft.loopz.engine.plist",
+    f"routing/{loopz_id.LAUNCHD_PLISTS_ENGINE_LEGACY_AGENT}",
 ):
     TARGETS[_name] = SUPPORT / _name
 
@@ -46,7 +50,7 @@ def digest(plan):
 def require_idle(catalog):
     for key in DEFAULTS:
         uid = catalog.get(key)
-        if not isinstance(uid, str) or uid.startswith("com.lexasoft.loopz."):
+        if not isinstance(uid, str) or is_loopz_bundle_id(uid):
             raise RuntimeError("Choose non-LoopZ audio defaults before removal")
     for key in ("routingDevices", "routingBlockingRoutes", "loopzBlockingRoutes"):
         if catalog.get(key) != []:

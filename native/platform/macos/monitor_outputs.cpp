@@ -1,3 +1,4 @@
+#include "include/loopz/macos/identity_recognition.hpp"
 #include <loopz/macos/monitor_outputs.hpp>
 #include <loopz/macos/driver_protocol.hpp>
 #include <loopz/realtime_publication.hpp>
@@ -12,7 +13,7 @@
 namespace loopz::macos {
 namespace {
 bool ownOutput(const std::string& uid) {
-    return uid == kDeviceUID || uid.starts_with("com.lexasoft.loopz.device.");
+    return loopz_identity::isLoopZDeviceUid(uid);
 }
 bool validRate(double rate) {
     return std::isfinite(rate) && rate >= 8000 && rate <= 192000;

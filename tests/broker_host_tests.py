@@ -1,5 +1,11 @@
 """Private broker file/parser/transition fixtures; no launchd or PID mutations."""
 
+import sys as _fixture_sys
+from pathlib import Path as _FixturePath
+
+_fixture_sys.path.insert(0, str(_FixturePath(__file__).resolve().parents[1] / "scripts"))
+import loopz_identities as fixture_ids
+
 import copy
 import os
 from pathlib import Path
@@ -78,11 +84,11 @@ class InspectorTests(unittest.TestCase):
             definition=self.root / "broker.plist",
             owner=os.geteuid(),
             domain=f"gui/{os.geteuid()}",
-            label="com.lexasoft.loopz.test.broker.unit",
+            label=f"{fixture_ids.LEGACY_PREFIX_PREFIX}test.broker.unit",
             arguments=("--private-fixture",),
             mach_service="",
-            identifier="com.lexasoft.loopz.broker-fixture",
-            requirement='identifier "com.lexasoft.loopz.broker-fixture"',
+            identifier=f"{fixture_ids.LEGACY_PREFIX_PREFIX}broker-fixture",
+            requirement=f'identifier "{fixture_ids.LEGACY_PREFIX_PREFIX}broker-fixture"',
         )
         self.policy.definition.write_bytes(plistlib.dumps(self.policy.plist()))
         self.generation = {
@@ -122,20 +128,67 @@ class InspectorTests(unittest.TestCase):
 
     def test_production_policy_uses_only_fixed_root_paths_and_publisher_pins(self):
         policy = BrokerPolicy()
-        self.assertEqual(policy.target, "system/com.lexasoft.loopz.routing")
+        self.assertEqual(policy.target, f"system/{fixture_ids.LAUNCHD_LABELS_ROUTING_DAEMON}")
         self.assertEqual(policy.owner, 0)
         self.assertEqual(
             str(policy.program), "/Library/Application Support/LoopZ/loopz-routing-broker"
         )
         self.assertIn('certificate leaf[subject.OU] = "USJ7H3X44X"', policy.requirement)
         self.assertEqual(policy.argv[1], "--engine-requirement")
-        self.assertIn('identifier "com.lexasoft.loopz.engine"', policy.argv[2])
+        for engine in (fixture_ids.BUNDLES_ENGINE, fixture_ids.LEGACY_ENGINE):
+            self.assertIn(f'identifier "{engine}"', policy.argv[2])
         self.assertEqual(
-            policy.plist()["MachServices"], {"com.lexasoft.loopz.routing.bridge": True}
+            policy.plist()["MachServices"],
+            {fixture_ids.MACH_SERVICES_ROUTING_AUDIO_SERVER_PLUGIN: True},
         )
         for pid in (True, 0, 1, -1, 0x80000000, "12345"):
             with self.assertRaises(ValueError):
                 valid_pid(pid)
+
+    def test_installed_p1_com_only_engine_pin_is_accepted_but_tampering_is_not(self):
+        # Production-default arguments (the dual Engine pin), private fixture paths.
+        policy = BrokerPolicy(
+            program=self.program,
+            definition=self.root / "default.plist",
+            owner=os.geteuid(),
+            domain=f"gui/{os.geteuid()}",
+            label=f"{fixture_ids.LEGACY_PREFIX_PREFIX}test.broker.default",
+            mach_service="",
+        )
+        old_requirement = (
+            'anchor apple generic and identifier "com.lexasoft.loopz.engine" and '
+            'certificate leaf[subject.OU] = "USJ7H3X44X" and '
+            "certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
+        )
+        self.assertEqual(fixture_ids.P1_ENGINE_REQUIREMENT, old_requirement)
+        inspector = BrokerInspector(policy)
+        for text in (
+            policy.plist(),
+            {
+                **policy.plist(),
+                "ProgramArguments": [str(self.program), "--engine-requirement", old_requirement],
+            },
+        ):
+            policy.definition.write_bytes(plistlib.dumps(text))
+            self.assertIn("sha256", inspector.definition())
+        for argument in (
+            old_requirement.replace("engine", "other"),
+            old_requirement.replace("USJ7H3X44X", "AAAAAAAAAA"),
+            "anchor apple",
+        ):
+            policy.definition.write_bytes(
+                plistlib.dumps(
+                    {
+                        **policy.plist(),
+                        "ProgramArguments": [str(self.program), "--engine-requirement", argument],
+                    }
+                )
+            )
+            with self.assertRaisesRegex(RuntimeError, "fixed publisher"):
+                inspector.definition()
+        # Fixture policies with their own arguments never gain the P1 alternative.
+        self.assertEqual(len(self.policy.installed_plists()), 1)
+        self.assertEqual(len(policy.installed_plists()), 2)
 
     def test_complete_audit_binds_dynamic_signature_kernel_generation_job_and_vnode(self):
         value = self.inspector.inspect()
@@ -220,12 +273,50 @@ class InspectorTests(unittest.TestCase):
         self.inspector.run = Mock(return_value=response(text))
         self.assertTrue(self.inspector.job()["ready"])
         for wrong in (
-            text.replace(policy.mach_service, "com.lexasoft.foreign.bridge"),
+            text.replace(policy.mach_service, f"{fixture_ids.LEGACY_PREFIX_PREFIX}foreign.bridge"),
             text.replace("\t\t\tmanaged = 1", "\t\t\tmanaged = 0"),
         ):
             self.inspector.run = Mock(return_value=response(wrong))
             with self.assertRaisesRegex(RuntimeError, "loaded Mach endpoint"):
                 self.inspector.job()
+
+    def test_loaded_p1_com_only_engine_pin_is_a_healthy_job_but_tampering_is_foreign(self):
+        policy = BrokerPolicy()
+        self.inspector.policy = policy
+        fresh = job_text(policy)
+        p1 = fresh.replace(policy.arguments[1], fixture_ids.P1_ENGINE_REQUIREMENT)
+        self.assertNotEqual(fresh, p1)
+        for text in (fresh, p1):
+            self.inspector.run = Mock(return_value=response(text))
+            self.assertTrue(self.inspector.job()["ready"])
+        for argument in (
+            fixture_ids.P1_ENGINE_REQUIREMENT.replace("engine", "other"),
+            fixture_ids.P1_ENGINE_REQUIREMENT.replace("USJ7H3X44X", "AAAAAAAAAA"),
+            "anchor apple",
+        ):
+            self.inspector.run = Mock(
+                return_value=response(fresh.replace(policy.arguments[1], argument))
+            )
+            with self.assertRaisesRegex(RuntimeError, "foreign job"):
+                self.inspector.job()
+
+    def test_inspect_accepts_a_loaded_p1_job_and_rejects_a_tampered_one(self):
+        policy = BrokerPolicy(
+            program=self.program,
+            definition=self.policy.definition,
+            owner=os.geteuid(),
+            domain=f"gui/{os.geteuid()}",
+            label=self.policy.label,
+            mach_service="",
+        )
+        self.inspector.policy = policy
+        policy.definition.write_bytes(plistlib.dumps(policy.installed_plists()[1]))
+        p1 = job_text(policy).replace(policy.arguments[1], fixture_ids.P1_ENGINE_REQUIREMENT)
+        self.text = p1
+        self.assertEqual(self.inspector.inspect()["process"], self.generation)
+        self.text = p1.replace("USJ7H3X44X", "AAAAAAAAAA")
+        with self.assertRaisesRegex(RuntimeError, "foreign job"):
+            self.inspector.inspect()
 
     def test_startup_proxy_and_inconsistent_gui_session_do_not_establish_a_live_broker(self):
         self.text = self.text.replace("\tstate = running", "\tstate = xpcproxy").replace(
@@ -312,7 +403,7 @@ class InspectorTests(unittest.TestCase):
 class RuntimeFixture:
     def __init__(self):
         self.policy = SimpleNamespace(
-            target="gui/501/com.lexasoft.loopz.test.fake",
+            target=f"gui/501/{fixture_ids.LEGACY_PREFIX_PREFIX}test.fake",
             program=Path("/private/tmp/broker-fixture"),
             domain="gui/501",
             definition=Path("/private/tmp/broker-fixture.plist"),

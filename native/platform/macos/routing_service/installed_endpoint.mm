@@ -1,3 +1,4 @@
+#include "../include/loopz/macos/identities.hpp"
 #import <Foundation/Foundation.h>
 #include <loopz/macos/routing_service.hpp>
 #include <Security/Security.h>
@@ -138,8 +139,7 @@ RoutingServiceEndpoint bundledRoutingServiceEndpoint(const void* imageSymbol) {
         StaticCode code(bundle);
         SecRequirementRef identifier = nullptr;
         const auto compiled = SecRequirementCreateWithString(
-            CFSTR("identifier \"com.lexasoft.loopz.driver.routing\" or "
-                  "identifier \"com.lexasoft.loopz.driver\""),
+            CFSTR(LOOPZ_ID_PIN_BUNDLES_DRIVER_ROUTING " or " LOOPZ_ID_PIN_BUNDLES_DRIVER_COMBINED),
             kSecCSDefaultFlags, &identifier);
         if (compiled != errSecSuccess)
             throw std::runtime_error("Cannot construct routing driver signature requirement");

@@ -1,5 +1,8 @@
 """Signed desktop-pair verification and file-only deployment transaction."""
 
+import loopz_identities as loopz_id
+from loopz_recognition import pin_clause
+
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
@@ -8,19 +11,22 @@ import re
 import stat
 
 from desktop_files import DesktopFileTransaction
-from engine_location import ENGINE_TARGET
+from engine_location import lazy_installed_engine_path
 from install_transaction import check_ancestors, files
 
-TEAM = "USJ7H3X44X"
+TEAM = loopz_id.TEAM_ID
 NAMES = ("LoopZ.app", "LoopZ Engine.app")
-TARGETS = {"LoopZ.app": Path("/Applications/LoopZ.app"), "LoopZ Engine.app": ENGINE_TARGET}
+TARGETS = {
+    "LoopZ.app": Path("/Applications/LoopZ.app"),
+    "LoopZ Engine.app": lazy_installed_engine_path(),
+}
 IDENTIFIERS = {
-    "LoopZ.app/Contents/MacOS/LoopZLogin": "com.lexasoft.loopz.login",
-    "LoopZ.app": "com.lexasoft.loopz.editor",
-    "LoopZ Engine.app": "com.lexasoft.loopz.engine",
+    "LoopZ.app/Contents/MacOS/LoopZLogin": loopz_id.BUNDLES_LOGIN_ITEM,
+    "LoopZ.app": loopz_id.BUNDLES_EDITOR,
+    "LoopZ Engine.app": loopz_id.BUNDLES_ENGINE,
 }
 LOGIN_AGENT = {
-    "Label": "com.lexasoft.loopz.login",
+    "Label": loopz_id.LAUNCHD_LABELS_LOGIN,
     "BundleProgram": "Contents/MacOS/LoopZLogin",
     "RunAtLoad": True,
     "KeepAlive": False,
@@ -31,6 +37,17 @@ LOGIN_AGENT = {
 def requirement(identifier):
     return (
         f'identifier "{identifier}" and anchor apple generic '
+        "and certificate 1[field.1.2.840.113635.100.6.2.6] exists "
+        "and certificate leaf[field.1.2.840.113635.100.6.1.13] exists "
+        f'and certificate leaf[subject.OU] = "{TEAM}"'
+    )
+
+
+def peer_requirement(identifier):
+    """Requirement for a running or installed peer that may be signed under either identity
+    generation. Freshly built output is still verified with the exact `requirement`."""
+    return (
+        f"{pin_clause(identifier)} and anchor apple generic "
         "and certificate 1[field.1.2.840.113635.100.6.2.6] exists "
         "and certificate leaf[field.1.2.840.113635.100.6.1.13] exists "
         f'and certificate leaf[subject.OU] = "{TEAM}"'
@@ -131,7 +148,7 @@ def verify_package(package, verify_code, expected_manifest=None):
             raise ValueError("A desktop executable is not executable")
     agent = plistlib.loads(
         (
-            package / "LoopZ.app/Contents/Library/LaunchAgents/com.lexasoft.loopz.login.plist"
+            package / f"LoopZ.app/Contents/Library/LaunchAgents/{loopz_id.LAUNCHD_PLISTS_LOGIN}"
         ).read_bytes()
     )
     if (

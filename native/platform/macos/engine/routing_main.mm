@@ -1,5 +1,10 @@
 #include "routing_main.hpp"
+#include "engine_log.hpp"
+#include <atomic>
+#include <chrono>
 #include "validation_control.hpp"
+#include "audio_client_timing.hpp"
+#include <CoreAudio/CoreAudio.h>
 #include <loopz/macos/engine_runtime.hpp>
 #include <loopz/macos/routing_service.hpp>
 #include <loopz/macos/editor_service.hpp>
@@ -14,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <unistd.h>
 
 namespace loopz::macos {
 namespace {
@@ -78,6 +84,26 @@ NSString* phaseName(RestorationPhase phase) {
         return @"configured";
     }
     return @"unknown";
+}
+std::atomic<bool> throttleStatus{false};
+// Everything that matters for reading a log, minus the counters that change
+// every second.
+NSString* statusKey(const NSDictionary* object) {
+    NSMutableString* key = [NSMutableString string];
+    for (NSString* name in @[
+             @"phase", @"started", @"restored", @"desiredGeneration", @"activeGeneration",
+             @"revision", @"recoveredBackup", @"configurationDetail", @"documentError",
+             @"controlError", @"serviceError", @"audioStatusError"
+         ])
+        [key appendFormat:@"%@=%@;", name, object[name] ?: @""];
+    NSDictionary* render = object[@"render"];
+    [key appendFormat:@"render=%@/%@/%@;", render[@"running"], render[@"error"],
+                      render[@"workgroupError"]];
+    for (NSString* list in @[ @"sources", @"monitors" ])
+        for (NSDictionary* item in object[list])
+            [key appendFormat:@"%@:%@/%@/%@;", list, item[@"connected"], item[@"complete"],
+                              item[@"error"]];
+    return key;
 }
 void emit(const EngineRuntimeStatus& state, std::span<const DeviceTransport> devices,
           const std::string& serviceError, uint64_t session, const EngineRuntimeOptions& options,
@@ -195,6 +221,15 @@ void emit(const EngineRuntimeStatus& state, std::span<const DeviceTransport> dev
             object[@"audioStatusError"] = @(error.what());
         }
     }
+    if (throttleStatus.load()) {
+        static StatusLogThrottle throttle;
+        const auto nowMs =
+            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::steady_clock::now().time_since_epoch())
+                                      .count());
+        if (!throttle.due(statusKey(object).UTF8String, nowMs))
+            return;
+    }
     NSData* data = [NSJSONSerialization dataWithJSONObject:object options:0 error:nil];
     if (data) {
         std::fwrite(data.bytes, 1, data.length, stdout);
@@ -203,6 +238,9 @@ void emit(const EngineRuntimeStatus& state, std::span<const DeviceTransport> dev
     }
 }
 } // namespace
+void setStatusLogThrottle(bool enabled) {
+    throttleStatus.store(enabled);
+}
 int routingMain(int argc, char** argv) {
     @autoreleasepool {
         try {
@@ -210,6 +248,7 @@ int routingMain(int argc, char** argv) {
             uint32_t seconds = 0;
             std::filesystem::path validationStopFile;
             bool validationStopSpecified = false;
+            bool validationParentWatch = false;
             bool editorEnabled = false, statusLevels = false;
             bool applicationTimingExplicit = false;
             for (int index = 1; index < argc; ++index) {
@@ -220,6 +259,8 @@ int routingMain(int argc, char** argv) {
                     options.documentPath = value;
                 else if (key == "--installation-validation" && value == "true")
                     options.installationValidation = true;
+                else if (key == "--validation-parent-watch" && value == "true")
+                    validationParentWatch = true;
                 else if (key == "--editor-service" && value == "true")
                     editorEnabled = true;
                 else if (key == "--status-levels" && value == "true")
@@ -296,7 +337,32 @@ int routingMain(int argc, char** argv) {
                                             "validation and an absolute path");
             if (editorEnabled)
                 options.deviceSettingsPath = options.documentPath.string() + ".audio-settings.json";
+            const auto clientSpawned = hostNowNs();
+            AudioClientValidationWindow validationWindow(
+                clientSpawned, static_cast<uint64_t>(seconds) * 1000000000, 600000000000ULL);
+            AudioClientParentWatch parentWatch(options.installationValidation &&
+                                               validationParentWatch);
+            parentWatch.check(); // A parent already gone must never enter HAL initialization.
+            if (options.installationValidation) {
+                // Bound even an orphan blocked inside HAL before the run loop.
+                std::signal(SIGALRM, SIG_DFL);
+                alarm(660);
+                AudioObjectID initial = 0;
+                UInt32 size = sizeof(initial);
+                AudioObjectPropertyAddress address{kAudioHardwarePropertyDefaultOutputDevice,
+                                                   kAudioObjectPropertyScopeGlobal,
+                                                   kAudioObjectPropertyElementMain};
+                (void)AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, 0, nullptr,
+                                                 &size, &initial);
+                parentWatch.check();
+                validationWindow.coreAudioReady(hostNowNs());
+                std::printf(
+                    "{\"phase\":\"core-audio-ready\",\"elapsedMs\":%llu}\n",
+                    static_cast<unsigned long long>((hostNowNs() - clientSpawned) / 1000000));
+                std::fflush(stdout);
+            }
             InstalledDriverLink link;
+            parentWatch.check();
             EngineRuntime runtime(link, options);
             EditorOperations details;
             if (statusLevels)
@@ -313,15 +379,15 @@ int routingMain(int argc, char** argv) {
             uint64_t nextEditorAttempt = 0;
             std::unique_ptr<EditorService> editor;
             const auto commandWake = std::make_shared<ControlWake>();
-            while (!stopping && (!seconds || hostNowNs() - begun <
-                                                 static_cast<uint64_t>(seconds) * 1000000000)) {
+            while (!stopping &&
+                   (!seconds ||
+                    (options.installationValidation
+                         ? !validationWindow.expired(hostNowNs())
+                         : hostNowNs() - begun < static_cast<uint64_t>(seconds) * 1000000000))) {
                 @autoreleasepool {
                     if (events) {
                         const auto changed = events->poll(hostNowNs() / 1000000);
-                        if (includes(changed, RecoveryEvent::AudioServiceReset))
-                            runtime.audioServiceReset();
-                        else if (changed != RecoveryEvent::None)
-                            runtime.retryNow();
+                        runtime.recover(changed);
                     }
                     if (retrying) {
                         retrying = 0;

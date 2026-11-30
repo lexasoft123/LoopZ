@@ -1,5 +1,7 @@
 """Preserve canonical routing intent across a user-owned Engine replacement."""
 
+import loopz_identities as loopz_id
+
 import copy
 import json
 import os
@@ -10,14 +12,14 @@ import signal
 import subprocess
 import time
 
-from desktop_install import IDENTIFIERS, TARGETS, requirement
+from desktop_install import IDENTIFIERS, TARGETS, peer_requirement, requirement
 from app_update_admission import app_update_pending
 from install_routing import command, verify_code
 from install_transaction import check_ancestors
 from process_code import process_generation, require_process_code, same_generation
 from suite_update import unique_object
 
-SESSION = "com.lexasoft.loopz.session"
+SESSION = loopz_id.LAUNCHD_LABELS_USER_SESSION
 ENGINE = "LoopZ Engine.app"
 EDITOR = "LoopZ.app"
 
@@ -27,11 +29,16 @@ def session_definition(routes):
         "Label": SESSION,
         "ProgramArguments": [
             str(TARGETS[ENGINE] / "Contents/MacOS/LoopZ Engine"),
-            "--routing-document", str(routes), "--editor-service", "true", "--block-frames", "64",
+            "--routing-document",
+            str(routes),
+            "--editor-service",
+            "true",
+            "--block-frames",
+            "64",
         ],
         "RunAtLoad": True,
         "KeepAlive": True,
-        "MachServices": {"com.lexasoft.loopz.editor.control": True},
+        "MachServices": {loopz_id.MACH_SERVICES_EDITOR_CONTROL: True},
         "ProcessType": "Interactive",
         "ThrottleInterval": 10,
         "ExitTimeOut": 5,
@@ -92,6 +99,7 @@ def contract(state, document):
 
 def same_routing_intent(actual, expected):
     """Device recreation may refresh its internal driver-format receipt."""
+
     def intent(document):
         result = copy.deepcopy(document)
         if isinstance(result, dict) and isinstance(result.get("devices"), list):
@@ -118,8 +126,7 @@ def restored(state, expected):
     if expected["committed"] and not committed(state):
         return False
     render_needed = any(
-        device.get("routing", {}).get("enabled", True)
-        for device in expected["document"]["devices"]
+        device.get("routing", {}).get("enabled", True) for device in expected["document"]["devices"]
     )
     if render_needed and expected["rendering"] and runtime.get("rendering") is not True:
         return False
@@ -163,7 +170,7 @@ class RoutingSession:
         self.host = host
         self.folder = Path(host.user.pw_dir) / "Library/Application Support/LoopZ"
         self.routes = self.folder / "routes.json"
-        self.job = self.folder / "Session/engine.plist"
+        self.job = self.folder / f"Session/{loopz_id.LAUNCHD_PLISTS_USER_SESSION}"
         self.label = f"gui/{host.uid}/{SESSION}"
         self.definition = None
         self.document_bytes = None
@@ -204,7 +211,7 @@ class RoutingSession:
             return {"loaded": True, "process": None}
         if process["executable"] != str(TARGETS[ENGINE] / "Contents/MacOS/LoopZ Engine"):
             raise RuntimeError("The Engine job is running a different executable")
-        require_process_code(process["pid"], requirement(IDENTIFIERS[ENGINE]))
+        require_process_code(process["pid"], peer_requirement(IDENTIFIERS[ENGINE]))
         if not same_generation(process_generation(process["pid"], self.host.uid), process):
             raise RuntimeError("The Engine generation changed during inspection")
         return {"loaded": True, "process": process}
@@ -218,7 +225,7 @@ class RoutingSession:
         if (
             saved != expected
             or any(type(saved[key]) is not type(value) for key, value in expected.items())
-            or saved["MachServices"]["com.lexasoft.loopz.editor.control"] is not True
+            or saved["MachServices"][loopz_id.MACH_SERVICES_EDITOR_CONTROL] is not True
         ):
             raise RuntimeError("The canonical Engine definition has unsupported arguments")
         if self.definition is not None and self.definition != definition:
@@ -265,7 +272,7 @@ class RoutingSession:
             process = process_generation(int(value), self.host.uid)
             if process["executable"] != str(TARGETS[EDITOR] / "Contents/MacOS/LoopZ"):
                 raise RuntimeError("A different executable uses the desktop process name")
-            require_process_code(process["pid"], requirement(IDENTIFIERS[EDITOR]))
+            require_process_code(process["pid"], peer_requirement(IDENTIFIERS[EDITOR]))
             verified.append(process)
         for process in verified:
             if not same_generation(process, process_generation(process["pid"], self.host.uid)):

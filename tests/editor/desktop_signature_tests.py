@@ -1,5 +1,11 @@
 """The desktop rejects altered UI resources before enabling native controls."""
 
+import sys as _fixture_sys
+from pathlib import Path as _FixturePath
+
+_fixture_sys.path.insert(0, str(_FixturePath(__file__).resolve().parents[2] / "scripts"))
+import loopz_identities as fixture_ids
+
 from pathlib import Path
 import plistlib
 import json
@@ -15,7 +21,7 @@ with tempfile.TemporaryDirectory(prefix="loopz-desktop-seal-") as temporary:
     executable = app / "Contents/MacOS/LoopZ"
     helper = app / "Contents/MacOS/LoopZLogin"
     definition = plistlib.loads(
-        (app / "Contents/Library/LaunchAgents/com.lexasoft.loopz.login.plist").read_bytes()
+        (app / f"Contents/Library/LaunchAgents/{fixture_ids.LAUNCHD_PLISTS_LOGIN}").read_bytes()
     )
     assert definition["BundleProgram"] == "Contents/MacOS/LoopZLogin"
     assert definition["RunAtLoad"] is True and definition["KeepAlive"] is False

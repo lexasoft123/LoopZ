@@ -4,6 +4,7 @@
 This uses the authorized microphone and a virtual-only test app. The physical
 monitor is muted. No recordings are saved, only counters and process metrics.
 """
+import loopz_identities as loopz_id
 import argparse
 import fcntl
 import hashlib
@@ -18,7 +19,7 @@ import signal
 import subprocess
 import time
 
-from engine_location import ENGINE_EXECUTABLE
+from engine_location import installed_engine_executable
 
 root = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser()
@@ -49,8 +50,8 @@ try:
 except BlockingIOError:
     raise SystemExit("Another LoopZ audio rehearsal is already running")
 domain = f"gui/{os.getuid()}"
-engine_label = "com.lexasoft.loopz.engine"
-source_label = "com.lexasoft.loopz.testsource"
+engine_label = loopz_id.LAUNCHD_LABELS_ENGINE_LEGACY_AGENT
+source_label = loopz_id.LAUNCHD_LABELS_TEST_SOURCE
 run = root / "artifacts" / f"soak-{int(time.time())}"
 run.mkdir(parents=True)
 probe = run / "loopz-probe"
@@ -76,7 +77,7 @@ summary = {
     "sourceLatencyFrames": effective_latency,
     "blockFrames": args.block_frames,
     "monitorMuted": None if args.without_monitor else True,
-    "source": "com.lexasoft.loopz.testsource",
+    "source": loopz_id.BUNDLES_TEST_SOURCE,
     "passThrough": False,
     "appMixdownRequested": args.app_mixdown,
     "clientChurn": [],
@@ -86,7 +87,7 @@ summary = {
     "executables": {
         str(path): hashlib.sha256(path.read_bytes()).hexdigest()
         for path in [
-            Path(ENGINE_EXECUTABLE),
+            Path(installed_engine_executable()),
             root / "build/loopz-probe",
             root / "build/LoopZ Test Source.app/Contents/MacOS/LoopZ Test Source",
             Path("/Library/Application Support/LoopZ/loopz-broker"),
@@ -228,9 +229,9 @@ try:
     bootstrap(
         engine_label,
         [
-            ENGINE_EXECUTABLE,
+            installed_engine_executable(),
             "--app",
-            "com.lexasoft.loopz.testsource",
+            loopz_id.BUNDLES_TEST_SOURCE,
             "--mute-app",
             *(["--app-mixdown"] if args.app_mixdown else []),
             *([] if args.without_microphone else ["--mic", "BuiltInMicrophoneDevice"]),

@@ -1,3 +1,4 @@
+#include "../platform/macos/include/loopz/macos/identity_recognition.hpp"
 #include <loopz/callback_timing.hpp>
 #include <loopz/macos/driver_timing.hpp>
 #include <loopz/macos/device_transport.hpp>
@@ -77,7 +78,7 @@ NSDictionary* inspect(NSString* uid) {
         return @{@"uid" : uid, @"available" : @NO, @"supported" : @NO};
     const auto model = scalar<CFStringRef>(object, kAudioDevicePropertyModelUID);
     const bool ours = model && CFGetTypeID(model) == CFStringGetTypeID() &&
-                      CFEqual(model, CFSTR("com.lexasoft.loopz.device.model.v2"));
+                      loopz_identity::isLoopZModelUid(model);
     if (model)
         CFRelease(model);
     if (!ours || scalar<UInt32>(object, kAudioDevicePropertyTransportType) !=
@@ -107,8 +108,8 @@ std::vector<std::string> arguments(int argc, char** argv) {
     std::unordered_set<std::string> seen;
     for (int index = 1; index < argc; index += 2) {
         const std::string key = argv[index], uid = argv[index + 1];
-        if (key != "--device" || !uid.starts_with("com.lexasoft.loopz.device.") ||
-            uid.size() > 4096 || !seen.insert(uid).second)
+        if (key != "--device" || !loopz_identity::hasLoopZDevicePrefix(uid) || uid.size() > 4096 ||
+            !seen.insert(uid).second)
             throw std::invalid_argument(
                 "Callback timing probe requires up to 32 distinct LoopZ device UIDs");
         result.push_back(uid);

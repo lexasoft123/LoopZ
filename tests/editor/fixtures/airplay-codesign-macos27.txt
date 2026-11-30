@@ -1,0 +1,23 @@
+Executable=/usr/libexec/AirPlayXPCHelper
+Identifier=com.apple.AirPlayXPCHelper
+Format=Mach-O universal (x86_64 arm64e arm64e.x1)
+CodeDirectory v=20400 size=435 flags=0x0(none) hashes=3+7 location=embedded
+Platform identifier=27
+Hash type=sha256 size=32
+CandidateCDHash sha256=0db3c7e59fe653292b7d64637134c6be43402b7c
+CandidateCDHashFull sha256=0db3c7e59fe653292b7d64637134c6be43402b7c8c2f09cb553f0d9a8a150098
+Hash choices=sha256
+CMSDigest=0db3c7e59fe653292b7d64637134c6be43402b7c8c2f09cb553f0d9a8a150098
+CMSDigestType=2
+CDHash=0db3c7e59fe653292b7d64637134c6be43402b7c
+Signature size=4202
+Authority=macOS Software Signing
+Authority=Apple Code Signing Certification Authority
+Authority=Apple Root CA
+Signed Time=20 Oct 2026 at 08:42:38
+Info.plist entries=12
+TeamIdentifier=not set
+Sealed Resources=none
+Total signatures=1
+Chosen signature=1
+designated => identifier "com.apple.AirPlayXPCHelper" and anchor apple

@@ -36,6 +36,11 @@ import { Switch } from "./components/Switch.jsx";
 import { GearIcon } from "./components/ControlIcons.jsx";
 import { installationCondition } from "./installation.js";
 import { backupRecoveryNotice } from "./document-recovery.js";
+import {
+    MigrationBanners,
+    MigrationPanel,
+    migrationPanelView,
+} from "./Migration.jsx";
 export default function App({
     state: liveState,
     send: sendLive,
@@ -94,7 +99,25 @@ export default function App({
     };
     const returnFocus = useRef(null);
     const d = selected(state);
-    const setupIssue = installationCondition(state);
+    const migrationPanel = !!migrationPanelView(state);
+    const migrationWasOpen = useRef(false);
+    // The panel unmounts with its focused button: put focus back on the
+    // workspace so keyboard users are not left on the document body.
+    useEffect(() => {
+        if (migrationPanel) migrationWasOpen.current = true;
+        else if (migrationWasOpen.current) {
+            migrationWasOpen.current = false;
+            const main = document.querySelector(".lz-main");
+            if (main) {
+                main.tabIndex = -1;
+                main.focus({ preventScroll: true });
+            }
+        }
+    }, [migrationPanel]);
+    // While an identity update is pending the migration screen owns setup
+    // guidance; the generic setup and connection banners would contradict it.
+    const setupIssue = migrationPanel ? null : installationCondition(state);
+    const showLogs = (event) => open({ kind: "logs" }, event?.currentTarget);
     const backupNotice = backupRecoveryNotice(state);
     const layoutIdentity = JSON.stringify(
         d && [
@@ -308,6 +331,21 @@ export default function App({
                     </div>
                     <div className="lz-title-actions">
                         <Language compact />
+                        {/* Always rendered: logs matter most when something is broken. */}
+                        <Button
+                            size="sm"
+                            className="lz-logs-trigger"
+                            data-tour="logs"
+                            aria-label={t("Open app logs")}
+                            title={t(
+                                "Logs: what LoopZ, its audio engine and setup helper did",
+                            )}
+                            onClick={(event) =>
+                                open({ kind: "logs" }, event.currentTarget)
+                            }
+                        >
+                            {t("Logs")}
+                        </Button>
                         {releaseUpdates.updates?.state === "available" && (
                             <Button
                                 size="sm"
@@ -502,7 +540,10 @@ export default function App({
                                 )}
                             </Banner>
                         )}
-                        {showWelcome && !tourOpen && (
+                        {/* The welcome card is deferred, not dropped, while the update
+                            screen owns the workspace: it would otherwise sit on top of
+                            the update's own buttons (Start over, Show logs). */}
+                        {showWelcome && !tourOpen && !migrationPanel && (
                             <Banner
                                 heading={t("New to LoopZ?")}
                                 footer={
@@ -523,6 +564,12 @@ export default function App({
                                 )}
                             </Banner>
                         )}
+                        <MigrationBanners
+                            state={state}
+                            transport={transport}
+                            refresh={refresh}
+                            onShowLogs={showLogs}
+                        />
                         {backupNotice && (
                             <Banner
                                 tone="warning"
@@ -552,13 +599,13 @@ export default function App({
                                 {setupIssue.detail}
                             </Banner>
                         )}
-                        {!setupIssue && !state.connected && (
+                        {!setupIssue && !migrationPanel && !state.connected && (
                             <Banner
                                 heading={
                                     state.background.detail &&
                                     !state.background.managed
                                         ? t("Audio couldn’t start")
-                                        : "Connecting to LoopZ"
+                                        : t("Connecting to LoopZ")
                                 }
                                 icon={<Icon name="replay" size={20} />}
                                 footer={
@@ -623,7 +670,14 @@ export default function App({
                             </Banner>
                         )}
                     </div>
-                    {d ? (
+                    {migrationPanel ? (
+                        <MigrationPanel
+                            state={state}
+                            transport={transport}
+                            refresh={refresh}
+                            onShowLogs={showLogs}
+                        />
+                    ) : d ? (
                         <>
                             <fieldset
                                 className="lz-editing"
@@ -751,7 +805,7 @@ export default function App({
                             <h2>
                                 {state.connected
                                     ? t("Connect your sound.")
-                                    : "Your audio workspace"}
+                                    : t("Your audio workspace")}
                             </h2>
                             <p>
                                 {state.canEdit || state.canCreate

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <loopz/route_document.hpp>
+#include <loopz/macos/recovery_events.hpp>
 #include <zcore/device/audio_host.h>
 #include <filesystem>
 #include <functional>
@@ -19,7 +20,7 @@ class DeviceSettings {
     void reload();
     void setRoutingDocument(const RouteDocument& document);
     void poll(uint64_t nowMilliseconds);
-    void retryNow() noexcept;
+    void retryNow(InventoryRefresh refresh = InventoryRefresh::Force) noexcept;
     std::string snapshot(uint64_t nowMilliseconds);
     std::string apply(std::string_view request);
     uint64_t hardwareGeneration() const noexcept;

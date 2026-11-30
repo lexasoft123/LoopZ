@@ -1,0 +1,66 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 28, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "release",
+      "displayName": "Release (current identities)",
+      "binaryDir": "${sourceDir}/build/release",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "LOOPZ_IDENTITY_SET": "current", "LOOPZ_MIGRATE_IDENTITY": "OFF" }
+    },
+    {
+      "name": "target-identities",
+      "displayName": "Release with the io.s-dev.loopz* identity set (migration disabled)",
+      "binaryDir": "${sourceDir}/build/target",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "LOOPZ_IDENTITY_SET": "target", "LOOPZ_MIGRATE_IDENTITY": "OFF" }
+    },
+    {
+      "name": "release-target",
+      "displayName": "Release with target identities and migration enabled",
+      "binaryDir": "${sourceDir}/build/release-target",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release", "LOOPZ_IDENTITY_SET": "target", "LOOPZ_MIGRATE_IDENTITY": "ON" }
+    },
+    {
+      "name": "release-target-diag",
+      "inherits": "release-target",
+      "displayName": "Developer diagnostics only (never a release)",
+      "binaryDir": "${sourceDir}/build/release-target-diag",
+      "cacheVariables": { "LOOPZ_IDENTITY_DIAGNOSTIC_DRIVER": "ON" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "release", "configurePreset": "release", "jobs": 4 },
+    { "name": "target-identities", "configurePreset": "target-identities", "jobs": 4 },
+    { "name": "release-target", "configurePreset": "release-target", "jobs": 4 },
+    { "name": "release-target-diag", "configurePreset": "release-target-diag", "jobs": 4 }
+  ],
+  "testPresets": [
+    {
+      "name": "release",
+      "configurePreset": "release",
+      "output": { "outputOnFailure": true },
+      "execution": { "jobs": 2 }
+    },
+    {
+      "name": "target-identities",
+      "configurePreset": "target-identities",
+      "environment": { "LOOPZ_IDENTITY_SET": "target" },
+      "output": { "outputOnFailure": true },
+      "execution": { "jobs": 2 }
+    },
+    {
+      "name": "release-target",
+      "configurePreset": "release-target",
+      "environment": { "LOOPZ_IDENTITY_SET": "target" },
+      "output": { "outputOnFailure": true },
+      "execution": { "jobs": 2 }
+    },
+    {
+      "name": "release-target-diag",
+      "configurePreset": "release-target-diag",
+      "environment": { "LOOPZ_IDENTITY_SET": "target" },
+      "output": { "outputOnFailure": true },
+      "execution": { "jobs": 2 }
+    }
+  ]
+}

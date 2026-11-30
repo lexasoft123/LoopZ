@@ -1,9 +1,15 @@
 """Input-only comparison rejects invalid requests before IO or permission acquisition."""
 
+import sys as _fixture_sys
+from pathlib import Path as _FixturePath
+
+_fixture_sys.path.insert(0, str(_FixturePath(__file__).resolve().parents[3] / "scripts"))
+import loopz_identities as fixture_ids
+
 import subprocess
 import sys
 
-base = ["--read-device", "com.lexasoft.loopz.device.missing-input-comparison"]
+base = ["--read-device", f"{fixture_ids.LEGACY_PREFIX_PREFIX}device.missing-input-comparison"]
 for arguments in (
     [],
     ["--read-device", "default"],

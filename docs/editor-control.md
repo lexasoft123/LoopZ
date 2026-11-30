@@ -19,6 +19,56 @@ minimize, full/partial occlusion and reload against a synthetic, nonpersistent
 WebKit fixture. It requires an interactive macOS session and opens only its own
 test windows; no production Engine, audio endpoint or saved mix is accessed.
 
+## Application log operations
+
+The desktop keeps an application log for diagnostics (`app_log.hpp`): a bounded
+in-memory ring of 4000 entries and one file per launch,
+`~/Library/Logs/LoopZ/app-<UTC time>.log`, with lines `ISO [level] source: message`
+(`info`, `warn`, `error`). The last 10 launches are kept, each capped at 8 MB.
+Lines are written by a separate writer thread and flushed one by one, so a disk
+error never blocks the editor. Values that look like tokens, passwords or
+authorization headers are replaced by `<redacted>`. Only the windowed editor
+opens a launch file; command-line modes and the root helper log to memory only.
+
+Sources: `app`, `installation`, `maintenance` (setup-helper registration, XPC
+probes and every maintenance request/reply with timings), `login`, `session`,
+`engine-control`, `devices`, `identity`, `ui` (what a click did), `helper` (the
+root helper's lines, returned in the optional `helperLog` array of a maintenance
+reply; the helper collects lines per accepted request, only after the caller is
+authorized, so a rejected caller gets none. The whole serialized reply, JSON
+escaping included, is kept under 60 KiB by trimming the optional lines first,
+never the result; an editor or helper without the key is unaffected) and `engine` (the Engine job's output).
+The Engine job definition still sends launchd stdout/stderr to `/dev/null`,
+because the definition is compared exactly. When launchd started the Engine
+that way, the Engine appends to `~/Library/Logs/LoopZ/engine.log` (rotated while running at
+8 MB, keeping three files: `engine.log`, `.1`, `.2`; status is logged when it
+changes and as a 60-second heartbeat) and the editor follows that file. An Engine installed
+before this change has no such file until it is updated. Core Audio notification
+re-registration is not logged: it lives in the device inventory library.
+Polled conditions (installation check, Engine connection, device inventory,
+login item, session) are logged when they change, not on every poll.
+
+Bridge operations (version 1; handled before the busy and field-count gates, so
+logs stay readable while maintenance is stuck; listing, reading and saving run
+off the main thread and reply asynchronously, and a launch file replaced by a
+non-regular file is refused without blocking). Every failure is
+`{"ok":false,"code":…,"detail":…}`:
+
+| operation       | extra fields                     | reply                                                                                                                                                                  |
+| --------------- | -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `logs.get`      | none                             | `{ok, entries:[{n,t,level,source,line}], last, cap, file}`; subscribes to live pushes before taking the snapshot, so no line is missed (the page de-duplicates by `n`) |
+| `logs.sessions` | none                             | `{ok, sessions:[{name,startedAt,bytes,current}]}`                                                                                                                      |
+| `logs.read`     | `name`                           | `{ok, name, text, truncated}` (last 1 MB); `invalid` for any name that is not `app-…log` without path syntax, `not-found` otherwise                                    |
+| `logs.save`     | optional `session`               | Save panel; `{ok:true,path}`, `{ok:false,code:"cancelled"}`, `write-failed`, `busy`                                                                                    |
+| `logs.note`     | `level`, `message` (≤1000 chars) | page records a UI action under source `ui`                                                                                                                             |
+| `logs.page`     | `message` (≤1000 chars)          | page errors under source `ui`; at most 20 per minute                                                                                                                   |
+| `logs.unwatch`  | none                             | stops live pushes                                                                                                                                                      |
+
+While watching, new entries reach the page as a `loopz-log` window event whose
+`detail` is an array of at most 10 entries, at most every 100 ms; nothing is
+pushed while the window is hidden. The page de-duplicates by `n` and re-reads
+with `logs.get` if it sees a gap.
+
 ## Editor transport
 
 The portable editor commands, authenticated local transport and EngineRuntime
@@ -462,17 +512,21 @@ For example, after reading the authoritative snapshot:
 
 ```json
 {
-  "version": 1,
-  "expected": {"epoch": "<epoch from snapshot>", "generation": "17"},
-  "commands": [
-    {"type": "renameDevice", "device": "<stable device id>", "name": "Stream Mix"},
-    {
-      "type": "setSourceControls",
-      "device": "<stable device id>",
-      "source": "<stable source id>",
-      "controls": {"gain": 0.5, "muted": false}
-    }
-  ]
+    "version": 1,
+    "expected": { "epoch": "<epoch from snapshot>", "generation": "17" },
+    "commands": [
+        {
+            "type": "renameDevice",
+            "device": "<stable device id>",
+            "name": "Stream Mix"
+        },
+        {
+            "type": "setSourceControls",
+            "device": "<stable device id>",
+            "source": "<stable source id>",
+            "controls": { "gain": 0.5, "muted": false }
+        }
+    ]
 }
 ```
 
@@ -619,7 +673,6 @@ broader live UI acceptance. Installed publication, hardware recovery and latency
 `product-roadmap.md` also remain open. The previously reviewed installation
 package and administrator command are immutable and do not contain these
 editor additions; source development does not replace that sealed payload.
-
 
 ## Background session and login choice
 
@@ -885,3 +938,550 @@ sources and protected-payload checks. Physical/system keyboard delivery,
 locale/layout coverage, full production menus and deployed acceptance remain
 open. This extends the narrower text-focus isolation evidence in the initial
 history proof; its archived sources and reports remain unchanged.
+
+## Identity migration editor contract (P4, gate disabled by default)
+
+### Developer diagnostic CLI (P5, never shipped)
+
+Only `-DLOOPZ_IDENTITY_DIAGNOSTIC_DRIVER=ON` compiles the diagnostic entry point;
+`release-target-diag` inherits `release-target` and enables it. Ordinary release
+presets and release packaging exclude it. A diagnostic DMG must be packaged with
+`scripts/build_release.py --diagnostic`, is labeled `-diag`, and is not a release.
+
+After that diagnostic app has been installed through the normal app distribution
+flow, the affected non-root account can run one production action at a time:
+
+```sh
+/Applications/LoopZ.app/Contents/MacOS/LoopZ --identity-drive status
+/Applications/LoopZ.app/Contents/MacOS/LoopZ --identity-drive prepare --login on
+/Applications/LoopZ.app/Contents/MacOS/LoopZ --identity-drive waive --kind microphone
+/Applications/LoopZ.app/Contents/MacOS/LoopZ --identity-drive continue
+/Applications/LoopZ.app/Contents/MacOS/LoopZ --identity-drive continue --allow-activation
+```
+
+The seven allowed actions are `status`, `prepare`, `login-choice`, `waive`,
+`continue`, `recover`, and `cancel`. `prepare` and `login-choice` require `--login
+on|off`; `waive` requires exactly one explicit `--kind
+microphone|application-capture`; only `continue` and `recover` accept
+`--allow-activation`. The production request validator rejects extra, duplicate,
+or irrelevant flags. `ask` is always refused before constructing any adapter.
+No flag supplies consent evidence, selects an adapter, overrides a path, changes
+the migration compile-time gate, or bypasses a production check. This uses the
+same `productionIdentityEditorMigration()` and native adapters as WebKit, with
+the same installed `/Applications/LoopZ.app` seal/path rule and non-root check.
+
+Each short-lived process reads the existing bounded account record through the
+production reader, restores its snapshot, then performs exactly one action. The
+diagnostic resume does not call launch retry, contact the helper, register or
+retire anything, or quarantine an invalid record. Production action semantics
+and persisted phases remain authoritative. Status observes persisted consent;
+it does not refresh TCC evidence by asking for access. Progress JSON
+(`state`, `steps`, `busy`) goes to stderr once a second, including while BTM work
+pumps the main run loop. One stdout JSON line contains `ok`, `snapshot`, `result`
+(the complete production action response), and timestamped in-memory `log`
+entries, including helper lines. Exit is zero only for an accepted action;
+helper failure and blocked states retain their original fields.
+
+Run the stdlib-only collector **on the affected Mac as the signed-in user**, with the
+windowed editor closed to avoid concurrent account mutations:
+
+```sh
+python3 scripts/diagnose_identity_migration.py
+```
+
+It writes private `~/Library/Logs/LoopZ/diagnose-<UTC>/findings.json` and
+`findings.md`, plus raw per-action stdout/progress and evidence. It requires a
+persisted explicit login choice and replays only `consentWaived[kind] == true`
+for named known kinds; it never invents a waiver or requests access. If the
+account record requires recovery, the collector first runs `recover` without
+activation before preparing; a status snapshot's persisted old error is not a new in-flight
+mutation. Every activation records the Core Audio PID and shared-service CPU
+before and after the command. Prestep and catalog-retry logs are retained; a
+completed legacy reload resumes Continue within the same three-activation cap.
+The ordinary sequence is
+status, prepare, recorded waivers, continue without activation, then (only after
+activation-required) continue with activation. A confirmed rollback permits one
+recover with activation and one final continue with activation. All activation
+calls, including final recovery, share a hard cap of three. A successful
+migration ends the trial sequence. Uncertain transport/timeout outcomes stop
+retries and suppress final recovery, since the helper may still be running.
+
+The last mutation, if legacy launchctl liveness is absent and no helper outcome
+is uncertain, is one explicit recover (with activation only if budget remains).
+Read-only observations follow it to verify defaults and legacy liveness. The
+requested preservation assertion fails loudly for any changed/unobserved default
+or absent legacy session, including intentional legacy retirement after a
+successful target migration; migration success is reported separately. This
+developer run authorizes the helper's existing activation flow, which can reload
+Core Audio and interrupt audio; the collector never signals it itself. Refusing
+`ask` prevents an explicit TCC request from this CLI, but cannot prove that macOS
+will not show a prompt when a production helper-launched Engine opens hardware
+(review hypothesis A7). No TCC database is read or edited, and no installation,
+sudo, reboot, or GUI automation is performed by the collector.
+
+The production bridge exposes migration only when the compile-time gate and
+target identities are both enabled. With the gate OFF, ordinary desktop state
+keeps its previous shape (no new migration key), and ordinary Login Item settings
+keep the previous installed-path/status policy without a strict signature query.
+Migration effects require the verified installed `/Applications/LoopZ.app` and the
+current non-root account. Verification is cached per native adapter. No page
+field, preference, environment variable or CLI flag chooses an adapter or path,
+provides consent evidence, or enables production migration.
+
+A verified local main frame sends:
+
+```json
+{
+    "version": 1,
+    "operation": "identity-migration",
+    "request": {
+        "action": "prepare",
+        "loginChoice": "on",
+        "accountFinish": false
+    }
+}
+```
+
+Unknown fields/actions/kinds, missing choices, non-dictionary requests and numeric
+substitutes for Booleans return `{ok:false, code:"invalid-identity-request", field,
+detail}`. Existing origin, main-frame, interface seal and queue checks still
+apply. A production gate-OFF action returns `identity-migration-disabled`.
+
+| Action         | Additional request fields                                                               | Effect                                                                                                                                                                                                                                                                                                                                                                                               |
+| -------------- | --------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `status`       | None                                                                                    | Read progress and refresh the target Login Item observation through its existing two-second cache. No registration, consent prompt or helper mutation.                                                                                                                                                                                                                                               |
+| `prepare`      | Required `loginChoice`: `on` or `off`; optional Boolean `accountFinish` (default false) | E1 registers the target Setup helper; its `approval-required` blocks before E2. E2 durably records uid, target Login Item pre-state, explicit choice, E3 registration intent, phase and owed steps in `identity-account-pending.plist`. E3 registers the target item for `on`.                                                                                                                       |
+| `login-choice` | Required `loginChoice`: `on` or `off`                                                   | Update the explicit choice. Available before E5 and during post-commit Login Item approval/retirement. Choosing off after commit permits cleanup without waiting for start-at-login approval.                                                                                                                                                                                                        |
+| `ask`          | Required `kind`: `microphone` or `application-capture`                                  | Only this action requests that kind through WP5's sealed target Engine API. `application-capture` maps to WP5's `applicationCapture`.                                                                                                                                                                                                                                                                |
+| `waive`        | Required `kind`                                                                         | Explicitly waive that required kind only. Explain that its sources may remain silent until Engine access is allowed.                                                                                                                                                                                                                                                                                 |
+| `continue`     | Optional Booleans `allowActivation`, `retryFailedAttempt` (default false)                 | Resume E3 if needed, require E4 evidence/waiver for every kind, then send exactly one `migrate` or `identity-account-finish` (or `repair` while restoration debt is owed). A recorded rollback requires the explicit retry choice and is capped at two failed migration attempts. After a recorded commit, only renew proof and retry registration cleanup. |
+| `recover`      | Optional Booleans `allowActivation`, `retryFailedAttempt` (default false)                                      | With no account record, explicitly request helper `repair` to recover a machine context; while prepared without restoration debt, refuse with `invalid-identity-transition` so it cannot bypass E4. After an uncertain E5, recompute required kinds, combine persisted helper requirements, enforce consent, and send one explicit recovery request. Account recovery uses `identity-account-finish`; machine recovery uses `repair`. |
+| `cancel`       | None                                                                                    | Before E5, E7 restores owned registration intent while preserving legacy registrations. During Ask now, cancel only that consent request and return to the prepared sheet; a later explicit Start over runs E7. An uncertain request, account pending on a committed machine, or a committed result awaiting proof rejects cancellation with `recovery-required`. The interface derives Start over from `pendingPhase`: it is offered only for a `prepared` record without restoration debt (for example a launch that cannot read the saved mix publishes `recovery-required` with `pendingPhase: prepared`; native recover is refused there, cancel is accepted, so Start over is then the only action), and is disabled with a one-line reason for every other phase.                                                                                       |
+
+With migration enabled, results are version-1 snapshots also present as
+`identityMigration` in desktop `state`. Native WebKit fixtures may explicitly
+inject this feature with `LZBridge.setIdentityMigration` even in gate-OFF builds;
+this is not selectable over IPC. The registered `loopz-webkit-identity-bridge`
+fixture uses this gate bypass and a fake `askConsent`; production consent host
+construction is separately covered by `loopz-microphone-setup-tests`. The
+`loopz-webkit-migration-smoke-*` tests instead run the production login adapter and
+consent decoder end to end with only system edges faked (docs/validation.md). Mutating bridge actions emit
+`loopz-identity-migration` on `window` with their result in `event.detail`. Poll
+`status` for intermediate progress while an action promise is pending. A saved
+`prepared` record resumes the choice sheet on relaunch or another `prepare`;
+`pendingPhase` identifies the durable phase. A launch status check stays in the
+background on a healthy installation; a pending record or migration-required
+probe shows progress. A launch status check that finds an account record saved
+after an uncertain helper outcome (`maintenance-timeout`, `maintenance-interrupted`
+or `helper-unavailable`), with the machine since verified, publishes
+`recovery-required` so the user lands on Recover rather than a generic failure.
+Resume only observes Login Item status; an explicit user choice may register it. Concurrent mutations return structured `busy` errors.
+The page watchdog reports a missing reply after ten idle seconds; it suspends
+that idle timer while native reports work in progress, and shows a non-error
+working state at the 70-second Ask or 170-second Continue/Recover outer cap.
+
+Snapshots expose `state`, `busy`, `loginChoice`, `loginObserved`,
+`legacyLoginObserved`, `legacyLoginKnown`, `requiredConsent`, `consent`,
+`consentWaived`, `audioRestoreRequired`, `restorationAttempts`,
+`restartCheckAvailable` and `steps` when available. Step ids, in order, are `setup-helper`,
+`pending-account`, `target-login`, `consent`, `helper-migration`, `retire-legacy`
+and `rollback`; status is `pending`, `running`, `done`, `waiting`, `blocked`,
+`needs-approval`, `skipped` or `warning`. States include `idle`, `preparing`,
+`awaiting-choices`, `asking-consent`, `consent-required`, `migrating`, `retiring`,
+`rolling-back`, `cancelled`, `complete`, `recovery-required`,
+`committed-pending-proof`, `retirement-pending`, `failed` or an exact helper code.
+`result` retains structured helper fields such as `accounts`, dormant-account
+warnings, `forwardOnly`, `consentWaiverRequired`, `requiredConsentWaivers`,
+`requiredConsent`, `activationRequired` and rollback/recovery details.
+
+Busy snapshots include `progress: {state, phase, elapsed, startedAt}`. `elapsed`
+is seconds in the current native state; `phase` is a copy key (`updating`,
+`audio-restarting`, `restoring`, or the busy state name), not raw helper detail.
+The optional helper `audio-restarting` marker is accepted; older helpers need
+not send it. The editor labels an explicitly authorized reload while it waits.
+
+An activated rollback records a version-1 `failedAttempt` subrecord containing
+bounded `cause`, `lastStep`, `attemptCount` and epoch-seconds `failedAt` in the
+account-owned pending file. Older version-1 files without these optional fields
+remain readable. This stop survives relaunch and prepare, and is removed on
+commit or explicit cancel/start over. `legacy-reload-required` means that files
+were restored but an explicitly authorized audio reload is still owed;
+`update-rolled-back` retains the cause after that restoration. An ordinary
+Continue cannot retry this migration: the differently worded retry must send
+`retryFailedAttempt:true`. Two rolled-back migration attempts prevent further
+retry; finishing an already owed restoration remains separately available and
+does not consume a migration retry. Start over is only available once restoration
+has made the account record prepared. No root marker is cleared by Start over.
+Before a migration activation/readiness retry, `activationIntent` durably records
+the next attempt ordinal with `dispatched:false`. The dispatch adapter marks it
+true only on entry; a crash at `E5-intent` before dispatch is not a failed attempt.
+Successful repair converts a dispatched unknown attempt into the failed-attempt
+stop exactly once. Old records without this optional Boolean are conservatively
+treated as possibly dispatched. Neither a repair dispatch nor a persistence
+retry may turn a never-dispatched migration intent into a charged failure.
+
+`identity-recovered` describes neutral cleanup of an earlier pre-activation
+attempt and offers Continue. An `ok:true` repair without a commit marker maps to
+`identity-restored`, never `failed`; if a failed-attempt record exists, the
+restored screen retains it and requires the explicit retry choice. An
+`audio-not-ready` result, or an activation checkpoint returned after an explicitly
+authorized reload without rollback, does not re-offer the first reload prompt.
+`choicesKept:true` provides visible feedback after preparing an existing record.
+The known legacy login observation is saved in new pending files and restored
+after relaunch; old records without it retain the conservative unknown value.
+
+The desktop `identityMigration.deviceUidGeneration` field and identity action responses
+contain `deviceUidGeneration`, `legacy` or `target`
+from the generated target Core Audio identity binding. Before prepare, status
+reads the legacy Login Item without changing registration; enabled and
+requires-approval are known, while not-registered and unavailable are unknown.
+
+A `notice` with `blocking:false` is separate from helper failure.
+`login-item-approval-required` means start at login needs approval; offer
+`login-settings` or an explicit `login-choice: off`. It never blocks the machine
+flip or account data commit. After commit, cleanup waits until the target item is
+enabled for on, or is absent for off; the legacy Login Item and pending record
+remain until then. `accountCommitted:true` identifies this post-commit approval
+state. After macOS approves the target item, the page must offer a `continue`
+action to renew proof and finish account registration cleanup; status polling
+alone does not run that cleanup. `approval-required` instead means Setup-helper
+approval and blocks E1.
+
+After target registration, enabled continues; requires-approval preserves on and
+records `needs-approval`; not-registered invokes LaunchServices registration and
+one retry. Persistent not-registered/not-found records off plus
+`login-item-unavailable`. Before T2 establishes an authoritative old setting, the
+initial choice is conservatively on; `legacyLoginKnown:false` tells the page to
+explain that it could not read the previous setting.
+
+Nothing prompts during prepare. Microphone is required for an `input-device`
+binding or an authorized old native runtime; application capture is required for
+an `application` binding. Requirements learned from the authenticated helper
+remain in the durable pending record across restarts and combine with newly
+computed native requirements. Denied, restricted, not-determined, unverified,
+timeout, cancelled, unavailable Engine and malformed responses fail closed.
+WP5 timeout maps to helper `timed-out`; cancelled/unavailable map to `unverified`.
+Ask now and Check again preserve that kind's earlier waiver unless macOS now
+reports authorized. Waivers and consent choices are
+persisted, and never inferred from missing fields. Helper replies in the pending
+record are stored as bounded JSON data so null values survive plist persistence.
+The record reader uses the same bounded account-state budget as its writer;
+retaining both a deferral and a final reply must not quarantine a valid record.
+
+E5 sends version 1, explicit `loginChoice`, enum `loginObserved`, `consent`,
+per-kind Boolean `consentWaived` and Boolean `allowActivation`. No helper code,
+including `consentWaiverRequired`, triggers automatic resubmission. Surface
+`other-account-active`, `account-finish-required` and waiver/consent deferrals as
+final states; a new user choice is required.
+
+The real success replies use these completion markers:
+
+- Machine migration completes account work with `ok:true` and
+  `identityMigrated:true`.
+- Account finish completes with `ok:true` and either `accountDataMigrated:true`
+  (including its idempotent reply) or `identityMigrated:true` when recovering
+  the initiating account after an interrupted machine commit. These two real
+  reply shapes are both accepted.
+- E6 additionally requires both `identityMachineMigrated:true` and
+  `targetIdentityVerified:true` from root-authenticated helper replies. These
+  machine flags are also present on non-final account deferrals, so they alone
+  never authorize per-account Login Item retirement or pending-file deletion.
+
+A committed response without current machine proof is durably
+`committed-pending-proof`: never reset it to prepared, offer Cancel, or run E7.
+A later `continue` or launch renews proof via authenticated `identity-status`,
+then retries cleanup without another E5 mutation. `identityMigrated:true`
+also records a historical machine commit when `ok:false`: without current proof
+it must remain `committed-pending-proof`, never become cancellable. Once proof
+returns, an unsuccessful account result becomes `account-finish-required` and
+requires an explicit account-finish action rather than being treated as account
+completion. The cheap `status` acknowledgement is never commit proof.
+
+Account retirement requires a recorded final success for that request kind and
+the target Login Item matching the user's choice, with a currently successful
+authenticated machine proof. Setup may already have retired independently while
+waiting for Login Item approval. If the target registration was lost, restore it
+and wait for approval or an explicit off choice before removing legacy. A target
+registration failure publishes `retirement-pending` / `target-login-unavailable`
+with Retry and Keep it off; it retains the committed account record. Other real
+retirement failures retain that record and offer Retry without repeating E5.
+
+`audio-not-ready` (`ok:false`) is a distinct incomplete result, never successful
+rollback. It takes precedence over an older `failedAttempt`. A reply carrying
+`restartRequired:true` is treated this way even with an older exhausted-retry
+code (retained as diagnostic `originalCode`). The normal shapes contain none of
+`rollbackCompleted`, `activationRequired` or `audioReloadRequired`.
+
+With `restartRequired:true`, the editor retains E2 and shows a Mac restart
+instruction, without a reload action. Positive `legacyServicesRestored` evidence
+means the previous version was put back, not that its HAL is currently loaded.
+`restartBootSession` records `kern.bootsessionuuid` for BOTH audio-not-ready
+shapes. A positively different boot re-arms migration admission but retains any
+restoration debt. Debt sets `restoreCheckRequired:true`: Finish restoring sends
+`recover` with `allowActivation:false`, since the new boot may already have loaded
+the restored component. Only a subsequent explicit activation-required reply
+enables Restore and reload. If either boot UUID is unavailable,
+one explicit Check after restart per editor launch sends
+`{action:"recover",allowActivation:false,retryFailedAttempt:true}` for debt or
+`{action:"continue",allowActivation:false,retryFailedAttempt:true}` otherwise.
+No poll or launch sends this check automatically; the helper's root-owned marker
+still refuses a second reload. A known same-boot stop cannot be overridden.
+
+Without `restartRequired:true`, nothing was reloaded in that request. A migration
+retry is explicit and counts toward its two-attempt budget. Owed restoration is
+a different operation: it reasserts the previous version, always routes to
+`repair`, and never consumes or depends on that migration budget. A no-reload
+restoration failure always offers one Try again, even after two migration
+failures and whatever reply came last. Every dispatched repair increments the
+separate persisted `restorationAttempts` diagnostic (bounded at 1,000,000).
+The helper's root admission, rather than that diagnostic count, bounds actual
+reloads. Form A can also mean a second boot-keyed no-signal deferral, without a
+root restart-failure marker; its copy therefore says audio is still too slow,
+not that a restart necessarily happened. Preservation assurances require their
+positive fields. The boot-keyed stop still requires a Mac restart.
+
+`audioRestoreRequired:true` is published independently of `pendingPhase`; an
+activation checkpoint can change the phase to `prepared` without satisfying the
+debt. Successful recovery clears debt, while preserving the old migration cause.
+Until then the Restore previous version row is Waiting. New machine proof clears
+all old-generation debt, boot metadata and migration failure state. An audio
+failure or a relaunch alone never clears them.
+
+One rule on every screen/banner adds the Sound settings warning for
+`audioDefaultsPreserved:false`, `audioDefaultsRestorationCancelled:true`, or
+`audio-default-restoration-cancelled` in notices. Relevant evidence includes the
+current result, its wrapped migration result, and the published durable
+`lastResult`/`committedResult`, so a retirement exception cannot hide the warning.
+Cancelled
+restoration can also carry `audioDefaultsRestorationCancelled:true` and
+`notices:["audio-default-restoration-cancelled"]`. The UI only says Nothing was
+changed for the no-reload form with positive defaults evidence. Legacy/mix
+assurances on the restart-required screen require the matching positive fields.
+Optional maintenance progress fields are `maintenancePhase:"audio-restarting"`,
+`audioRestartElapsedMs` and `audioRestartBudgetMs`; elapsed/budget are diagnostic,
+not permission to resend. The 170-second Continue/Recover and 70-second Ask
+watchdogs only change display feedback. Ownership follows the real bridge promise
+until settlement. If a bridge promise is lost, status-only probes may release
+ownership after ten continuous seconds of positive native `busy:false`,
+non-migrating/non-launch-retrying observations after the display cap. Missing,
+failed or busy observations reset that window. No mutation is sent by this
+escape; the next action still requires a click. A late promise settlement cannot
+release a newer request's ownership.
+
+Verified machine proof (`identityMachineMigrated:true` and
+`targetIdentityVerified:true`) clears any earlier failed-attempt/activation stop.
+It is not account commit proof: the next screen must still finish/retire this
+account. A lost account reply cannot display the old-generation rollback screen.
+
+The diagnostic retry request for a second activation is exactly
+`{action:"continue",allowActivation:true,retryFailedAttempt:true}`. A debt recovery
+is `{action:"recover",allowActivation:true}`; it does not itself authorize a new
+migration. After successful recovery, a later Continue still needs the explicit
+retry field. A same-boot restart-required stop cannot be overridden by these fields.
+
+Legacy Login Item and Setup observations are independent and both are recorded
+in a single run, even if the first unregister fails. Fresh status 0
+(notRegistered) or 3 (notFound) skips unregister and completes silently. Status
+1 (enabled) or 2 (requiresApproval) permits one unregister attempt. After an
+attempt, fresh 0/3 is retired, including errors 1, 113 and kSMErrorJobNotFound.
+With fresh 1/2, an accepted unregister or SMAppServiceErrorDomain errors 1,
+kSMErrorJobNotFound (SDK value 6) or 113 become `legacy-items-remain`; unexpected
+errors or domains initially remain genuine failures, subject to the two-attempt
+legacy-only bound below. A status is the calling identity's
+view and does not prove another identity's BTM entry exists or is absent.
+
+`legacy-items-remain` is non-blocking and `ok:true`. For an account transaction it
+requires both machine and account commit and clears the pending record. A
+machine-only shared-setup receipt may instead publish `sharedSetup:true`, without
+claiming account commit or creating account debt. Both variants preserve the
+helper's saved-graph/defaults fields. The standalone note offers Open Login Items
+and Done. When the installation probe still requires this account to finish,
+the same note is nested inside its actionable Finish updating sheet instead.
+Shared refusal history and its delivered bit carry into account preparation,
+so completing that account neither repeats unregister nor announces the note twice.
+It is never shown for fresh 0/3. Open Login Items first uses
+`SMAppService.openSystemSettingsLoginItems`; the
+`x-apple.systempreferences:com.apple.LoginItems-Settings.extension` URL is its
+fallback. It does not
+retry migration or registration. A helper failure or failure to enable target
+components never becomes this outcome.
+
+### Published action admission and interrupted outcomes
+
+`actionPolicy` publishes Boolean availability for `prepare`, `continue`,
+`recover`, `cancel`, `ask`, `waive`, and `login-choice`. It is UI guidance, not an
+authorization token: native validates every actual request again. The page uses
+the selected request's policy; it cannot enable a mutation absent from a supplied
+policy. Consent prompt cancellation remains the native special case while Ask
+is running. Prepared records with restoration debt cannot Start over.
+
+For `requesting` plus a stale audio-not-ready outcome and no restoration debt,
+load/relaunch or action admission normalizes the record to `prepared` and
+removes the stale `activationIntent`. The previously charged failed-attempt
+count stays intact. This was a no-reload readiness/check retry, so an interrupted
+bridge call cannot leave a permanently refused Continue. F=2 still exposes the
+explicit Start over path rather than admitting a third migration attempt.
+
+A requesting migration with unknown outcome publishes `outcomeUnknown:true`.
+In particular, `maintenance-timeout`, `maintenance-interrupted` and
+`helper-unavailable` never prove rollback, including after a previous failure.
+The page says LoopZ may still be working and asks the user to wait a few minutes,
+then Check again. The explicit check sends `{action:"status", checkHelper:true}`;
+native dispatches only `identity-status`, on the asynchronous bridge setup queue.
+Ordinary status polling remains local and never contacts the helper. An
+explicit check owns busy state `migrating` with progress phase `checking-update`
+while its read-only IPC is pending; it does not imply an audio mutation. This
+keeps display-watchdog ownership for the client's potentially 150-second status
+exchange. A successful check publishes ephemeral `recoveryCheckedIdle:true`;
+only then does the page
+offer secondary Restore and reload (`recover`, `allowActivation:true`). The next
+maintenance dispatch resets that observation, and relaunch requires a new check.
+A busy check or any non-final maintenance reply leaves `requesting` and
+`outcomeUnknown:true`, published as `outcome-unknown`. This includes
+`audio-maintenance-busy`, the client's `busy`, registration/incomplete-app errors,
+and unrecognised non-final replies. They never prove rollback or complete repair.
+Prepared records from an earlier editor with such an outcome return to requesting.
+The reload copy states that sound pauses and this can take several minutes.
+Helper-unavailable instead asks the user to allow LoopZ in Login Items & Extensions;
+its Try again performs the same read-only check, and Open Login Items & Extensions
+opens that pane. A check never repairs, registers an item or reloads audio.
+For an already committed account, the check preserves the committed phase and
+performs no retirement. Continue subsequently verifies the proof and finishes
+retirement. Unconfirmed commit-proof screens explicitly ask the user to wait;
+old failed-attempt markers cannot replace that screen with a rollback prompt.
+An already verified account-only finish keeps account recovery
+separate from restoring the machine generation. Busy, known activation stops,
+and explicit consent collection retain their own views.
+
+After Ask/Skip, `awaiting-choices` stays on the consent sheet in both prepared
+and requesting phases, including with debt. Its Update callback resumes repair
+when debt/interruption is owed; otherwise a recorded failure uses the explicit
+retry field without authorizing audio activation. A capped migration cannot
+enable that Continue. `cancelAvailable` controls every Start over button. Consent
+controls appear only after preparation and honour native's action policy.
+A missing/legacy accountFinish bit on account-pending normalises to true;
+historical migration retry counts cannot prohibit finishing that account. This
+is not commit authority: the helper still verifies the machine receipt.
+
+Normalising an interrupted audio-not-ready retry sets bounded Boolean
+`interrupted:true` in the version-1 record and snapshot. Its copy is neutral and
+cannot say Nothing was changed based on the previous reply. A fresh maintenance
+reply clears the flag. The fresh no-change assurance also requires positive
+legacy-service, saved-graph and audio-default preservation flags. Confirmed
+rollback with no reload owed normalises to
+prepared, rather than leaving an always-refused Continue in requesting.
+An intent with `dispatched:false` is never charged merely by a rollback reply.
+Publication and step repainting perform no file saves. Automatic status refresh
+logs adapter/read failures and returns the last snapshot rather than throwing;
+real mutations retain their persistence failure handling.
+
+Shared Setup cleanup records `noticeDelivered` before its one informational note;
+later launches only observe, once, and do not repeat the note or unregister.
+An unregister's candidate count is committed in memory only after its intent
+save succeeds. Failed persistence therefore retries the same count, not the next
+real removal slot. Directory creation/metadata checks remain no-follow,
+owner-checked and protected from group/other writes.
+
+The admission regression test uses real JSX Button/LinkButton callbacks and the
+real LZBridge dispatch against the native state machine. It asserts every
+phase/result/debt/count/account-finish structural key under same, new and unknown
+boot kinds, rotating relaunch, consent and next-reply details across those cells.
+It then follows a second action without reseeding the journal.
+Every enabled migration action must be admitted, and every unsettled view must
+have a forward action or explicit busy/restart instruction. Logs alone do not
+satisfy this invariant. The fixture's record-seeding access exists only in tests;
+the shipping bridge exposes no such command. Separate WebKit checks cover layout,
+focus and localized rendered text; these tests do not prove installed audio.
+
+Snapshots and the app log expose bounded `legacyRetirement.login` and `.setup`
+objects: `before`, `after` (SMAppService numeric statuses), `attempted`, `ok`,
+`unregisterOK` when available, `legacyItemsRemain`, `outcome`, and optional
+`error:{domain,code,description}`. Descriptions are at most 1024 UTF-16 units,
+domains 128, each item 4096 JSON bytes and the pair 8192. Technical details are
+logged rather than shown in the note. These snapshot fields are also available
+to a diagnostic driver that serializes IdentityEditorMigration snapshots.
+
+Before clearing E2, a version-1 account-owned
+`identity-account-retirement.plist` durably records account completion,
+`retirementId`, `legacyItemsRemain`, both observations and `noticeDelivered`.
+It is diagnostic/completion metadata, never root commit proof. A matching id
+also resolves a crash between receipt publication and E2 deletion without another
+unregister or notice. A later verified launch makes at most one read-only
+observation of each legacy item, stores `lastObservedStatus`, and stays silent;
+polling and later observations do not retry unregister. A known refusal saved
+in a still-pending record (for example while target approval is owed) likewise
+permits only read-only rechecks, retaining the original error and updating
+`lastObservedStatus`; genuine failures on the other item remain retriable.
+Unknown errors with a fresh active status remain failures on the first removal
+attempt. Before entering unregister, its intent increments the item's persisted
+`attemptCount` (maximum 2) and sets `unregisterPending:true`; settlement clears
+that flag. A hang/crash therefore consumes a slot. At two interrupted intents,
+only observation is allowed: an active old item settles as `legacy-items-remain`.
+A second settled active failure has the same result. Only
+legacy removal is bounded this way: target registration and helper failures
+remain real failures. A no-pending machine-only launch also writes a version-1
+receipt with `scope:"shared-setup"` and `accountCommitted:false`. That receipt
+remembers refusals/counters but cannot claim account completion or authorize
+privileged work. Known refusals and exhausted attempts permit only observation
+on later launches, including for accounts migrated before this receipt existed.
+
+An already absent shared Setup item does not write a receipt or create a support
+directory. Only attempted, failed or remaining cleanup needs that metadata.
+When needed, the leaf support directory is created 0700 and checked with a
+no-follow directory open, ownership and mode checks. A diagnostic write failure
+on an already clean, no-pending account cannot create a retirement-pending banner.
+
+Status reads the completion receipt once without unregistering or writing it,
+so diagnostic status retains the last retirement result after E2 is gone.
+New explicit preparation
+has a fresh id. The informational note is announced at most once per completion
+(publication is recorded before consuming E2; a crash before delivery can omit
+that one informational note). Unknown receipt versions or invalid receipt data
+cannot authorize cleanup or substitute for machine proof.
+
+Machine-only helper retirement is independent: verified launch/status and
+maintenance replies may retire the shared legacy Setup alias while this
+account's work is pending. A recorded final commit waiting in
+`login-item-approval-required` also retires the shared Setup alias immediately;
+it retains the account Login Item and pending record while waiting for approval
+or an explicit off choice. That path never changes this account's legacy Login
+Item or consumes the pending record. An E5 reply lost before durable recording
+therefore retains the account record and E3 ownership; machine proof changes it
+to account-finish work requiring an explicit user action. Waive/Ask now/Continue
+remain available for real account deferrals, including after restart.
+
+E7 removes the target Login Item only if E3 registered it and its recorded
+pre-state was not-registered (0) or not-found (3). Existing enabled or
+approval-pending registrations and all legacy registrations survive rollback.
+The not-found rule reflects the normal pre-registration state; T1/T2 still
+provide installed acceptance evidence.
+
+An invalid pending file is renamed aside as
+`identity-account-pending.plist.invalid-<UUID>` with a structured
+`identity-account-pending-quarantined` notice containing its path. The entry is
+renamed without following symlinks or opening special files. It is preserved for
+diagnosis; a new prepare is possible and machine-only Setup retirement still
+runs. `pendingFileNotice` retains the quarantine detail alongside newer notices.
+Synchronous maintenance observation uses a thread-local re-entry guard before
+touching the operation mutex; status snapshots remain readable while busy.
+
+The legacy Login executable exits without starting a session for a root
+pre-commit transaction, or after a root machine receipt when its launch label or
+account job is legacy. The receipt is used only for suppression, never as
+retirement authority. Native launch-policy fixtures test this path without
+reading installed root state or starting a real session.
+
+For isolated UI work, run `loopz-identity-editor-tests --bridge-fixture` and send
+one inner request object per stdin line; stdout returns one result per line. Its
+BTM, helper and consent operations are fake and its pending file is temporary.
+Helper response shapes come from
+`tests/editor/fixtures/identity-editor-helper-replies.json`, generated by the
+actual target helper fixture. The target CTest
+`loopz-identity-editor-helper-replies` compares fresh helper output against these
+snapshots.
+
+The `loopz-migration-consent-link` CTest rejects a gate-ON editor resolving WP5 to
+the weak/missing consent stub. Until WP5 is merged, isolated gate-ON development
+may explicitly set `-DLOOPZ_ALLOW_MIGRATION_CONSENT_STUB=ON`; the default is OFF
+and the test reports this exception. Release acceptance must use OFF and the
+strong WP5 implementation.

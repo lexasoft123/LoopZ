@@ -1,5 +1,11 @@
 """Validate the real bundle-pin loader in isolated, locally signed fixtures."""
 
+import sys as _fixture_sys
+from pathlib import Path as _FixturePath
+
+_fixture_sys.path.insert(0, str(_FixturePath(__file__).resolve().parents[3] / "scripts"))
+import loopz_identities as fixture_ids
+
 import json
 from pathlib import Path
 import plistlib
@@ -11,7 +17,7 @@ import tempfile
 
 def main(binary, runner):
     source = binary.parents[2]
-    expected = 'identifier "com.lexasoft.loopz.bundle-pin-test.broker"'
+    expected = f'identifier "{fixture_ids.LEGACY_PREFIX_PREFIX}bundle-pin-test.broker"'
     valid = {"protocol": 2, "brokerRequirement": expected}
     malformed = [
         {},
@@ -60,11 +66,11 @@ def main(binary, runner):
                 target.write_text(json.dumps(valid))
                 pin.unlink()
                 pin.symlink_to(target)
-            identifier = "com.lexasoft.loopz.driver.routing"
+            identifier = fixture_ids.BUNDLES_DRIVER_ROUTING
             if mode == "legacy-valid":
-                identifier = "com.lexasoft.loopz.driver"
+                identifier = fixture_ids.BUNDLES_DRIVER_COMBINED
             if mode == "identity":
-                identifier = "com.lexasoft.loopz.bundle-pin-test.wrong"
+                identifier = f"{fixture_ids.LEGACY_PREFIX_PREFIX}bundle-pin-test.wrong"
             subprocess.run(
                 [
                     "codesign",
@@ -107,7 +113,9 @@ def main(binary, runner):
                 assert report["status"] == 1, (name, report)
             checks.append({"name": name, "stage": report["stage"]})
         info = plistlib.loads((source / "Contents/Info.plist").read_bytes())
-        assert info["AudioServerPlugIn_MachServices"] == ["com.lexasoft.loopz.routing.bridge"]
+        assert info["AudioServerPlugIn_MachServices"] == [
+            fixture_ids.MACH_SERVICES_ROUTING_AUDIO_SERVER_PLUGIN
+        ]
     print(
         json.dumps(
             {

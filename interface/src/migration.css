@@ -1,0 +1,120 @@
+/* Identity update screen. Host layout only; kit primitives are not restyled. */
+.lz-migration {
+    display: grid;
+    align-content: start;
+    justify-items: start;
+    gap: 12px;
+    width: min(560px, 100%);
+    margin: 0 auto;
+    padding: 28px 24px 0;
+    overflow-y: auto;
+    max-height: 100%;
+}
+.lz-main > .lz-migration {
+    height: 100%;
+}
+.lz-mig-progress {
+    display: grid;
+    gap: 20px;
+    width: 100%;
+}
+.lz-migration p {
+    max-width: 60ch;
+    line-height: 1.6;
+}
+.lz-migration .lz-setting-row {
+    width: 100%;
+}
+.lz-mig-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+}
+.lz-mig-footer {
+    margin-top: 8px;
+}
+/* The primary action stays visible when the sheet scrolls. */
+.lz-migration > .lz-mig-footer {
+    position: sticky;
+    bottom: 0;
+    width: 100%;
+    padding: 12px 0 24px;
+    background: var(--sz-bg);
+}
+/* A soft fade above the sticky footer, so a row scrolling under it never
+   looks cut off mid-line. */
+.lz-migration > .lz-mig-footer::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: -28px;
+    height: 28px;
+    background: linear-gradient(transparent, var(--sz-bg));
+    pointer-events: none;
+}
+.lz-mig-consent,
+.lz-mig-steps {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    display: grid;
+    gap: 10px;
+}
+.lz-mig-consent li {
+    display: grid;
+    gap: 8px;
+    padding: 12px 0;
+    border-bottom: 1px solid var(--sz-line);
+}
+.lz-mig-consent p {
+    font-size: 12px;
+    margin: 2px 0 0;
+}
+.lz-mig-consent-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+}
+.lz-mig-chip {
+    padding: 2px 10px;
+    border: 1px solid var(--sz-line-strong);
+    border-radius: 999px;
+    font-size: 11px;
+    line-height: 1.5;
+    color: var(--sz-dim);
+    white-space: nowrap;
+}
+.lz-mig-chip[data-group="allowed"] {
+    color: inherit;
+}
+.lz-mig-chip[data-group="denied"],
+.lz-mig-chip[data-group="unverified"] {
+    color: inherit;
+    border-color: var(--sz-accent, currentColor);
+}
+.lz-mig-hint {
+    font-size: 11px;
+}
+/* Buttons keep their caption on one line at every width and language. */
+.lz-migration button,
+.lz-migration .lz-mig-actions > * {
+    white-space: nowrap;
+}
+.lz-mig-steps li {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 12px;
+    padding: 4px 0;
+}
+.lz-mig-step-state {
+    color: var(--sz-dim);
+    text-align: right;
+}
+.lz-mig-steps li[data-status="done"] .lz-mig-step-state {
+    color: inherit;
+}

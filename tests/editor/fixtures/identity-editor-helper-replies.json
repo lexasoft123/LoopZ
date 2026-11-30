@@ -1,0 +1,158 @@
+{
+    "account-consent-reprompt": {
+        "audioDefaultsPreserved": true,
+        "code": "consent-reprompt-expected",
+        "consentRepromptExpected": true,
+        "detail": "LoopZ Engine did not report the required access. This account's update was undone.",
+        "identityMachineMigrated": true,
+        "identityMigrationPending": true,
+        "identityMigrationState": "consent-reprompt-expected",
+        "legacyRetained": true,
+        "ok": false,
+        "savedGraphPreserved": true,
+        "targetIdentityVerified": true
+    },
+    "account-finish-idempotent": {
+        "accountDataMigrated": true,
+        "identityMachineMigrated": true,
+        "ok": true,
+        "targetIdentityVerified": true
+    },
+    "account-finish-recovered-machine-commit": {
+        "consentRepromptExpected": true,
+        "forwardOnly": false,
+        "identityMachineMigrated": true,
+        "identityMigrated": true,
+        "ok": true,
+        "recoveredInterruptedUpdate": true,
+        "targetIdentityVerified": true
+    },
+    "account-finish-required": {
+        "audioDefaultsPreserved": true,
+        "code": "account-finish-required",
+        "consentRepromptExpected": true,
+        "detail": "Finish the update for this account; other accounts keep their own settings.",
+        "identityMachineMigrated": true,
+        "identityMigrationPending": true,
+        "identityMigrationState": "account-finish-required",
+        "legacyRetained": true,
+        "ok": false,
+        "otherAccountsLegacyActive": [],
+        "savedGraphPreserved": true,
+        "targetIdentityVerified": true
+    },
+    "account-finish-success": {
+        "accountDataMigrated": true,
+        "consentWaived": {},
+        "identityMachineMigrated": true,
+        "loginChoice": "on",
+        "ok": true,
+        "targetIdentityVerified": true
+    },
+    "account-finish-success-off": {
+        "accountDataMigrated": true,
+        "consentWaived": {},
+        "identityMachineMigrated": true,
+        "loginChoice": "off",
+        "ok": true,
+        "targetIdentityVerified": true
+    },
+    "account-login-approval": {
+        "audioDefaultsPreserved": true,
+        "code": "login-item-approval-required",
+        "consentRepromptExpected": true,
+        "detail": "Allow LoopZ in Login Items to start it at login.",
+        "identityMachineMigrated": true,
+        "identityMigrationPending": true,
+        "identityMigrationState": "login-item-approval-required",
+        "legacyRetained": false,
+        "ok": false,
+        "savedGraphPreserved": true,
+        "targetIdentityVerified": true
+    },
+    "account-waiver-required": {
+        "audioDefaultsPreserved": true,
+        "code": "consent-reprompt-expected",
+        "consentRepromptExpected": true,
+        "consentWaiverRequired": true,
+        "detail": "This account has no audio session to verify access. Choose whether to continue without access for each listed kind.",
+        "identityMachineMigrated": true,
+        "identityMigrationPending": true,
+        "identityMigrationState": "consent-reprompt-expected",
+        "legacyRetained": true,
+        "ok": false,
+        "preMigrationConsentRequired": true,
+        "requiredConsent": ["microphone"],
+        "requiredConsentWaivers": ["microphone"],
+        "savedGraphPreserved": true,
+        "targetIdentityVerified": true
+    },
+    "identity-status": {
+        "identityMachineMigrated": true,
+        "ok": true,
+        "targetIdentityVerified": true
+    },
+    "identity-status-legacy": {
+        "identityMachineMigrated": false,
+        "ok": true,
+        "targetIdentityVerified": false
+    },
+    "migrate-account-pending": {
+        "audioDefaultsPreserved": true,
+        "code": "account-finish-required",
+        "consentRepromptExpected": true,
+        "consentWaived": {},
+        "detail": "Finish the update for this account.",
+        "identityMachineMigrated": true,
+        "identityMigrated": true,
+        "identityMigrationPending": true,
+        "identityMigrationState": "account-finish-required",
+        "legacyRetained": false,
+        "loginChoice": "off",
+        "ok": false,
+        "savedGraphPreserved": true,
+        "targetIdentityVerified": true
+    },
+    "migrate-account-pending-without-proof": {
+        "audioDefaultsPreserved": true,
+        "code": "account-finish-required",
+        "consentRepromptExpected": true,
+        "consentWaived": {},
+        "detail": "Finish the update for this account.",
+        "identityMachineMigrated": false,
+        "identityMigrated": true,
+        "identityMigrationPending": true,
+        "identityMigrationState": "account-finish-required",
+        "legacyRetained": false,
+        "loginChoice": "off",
+        "ok": false,
+        "savedGraphPreserved": true,
+        "targetIdentityVerified": false
+    },
+    "migrate-success": {
+        "audioDefaultsPreserved": true,
+        "consentRepromptExpected": true,
+        "consentWaived": {},
+        "forwardOnly": false,
+        "identityMachineMigrated": true,
+        "identityMigrated": true,
+        "identityMigrationState": "consent-reprompt-expected",
+        "loginChoice": "on",
+        "ok": true,
+        "savedGraphPreserved": true,
+        "targetIdentityVerified": true
+    },
+    "migrate-success-off": {
+        "audioDefaultsPreserved": true,
+        "consentRepromptExpected": true,
+        "consentWaived": {},
+        "forwardOnly": false,
+        "identityMachineMigrated": true,
+        "identityMigrated": true,
+        "identityMigrationState": "consent-reprompt-expected",
+        "loginChoice": "off",
+        "ok": true,
+        "savedGraphPreserved": true,
+        "targetIdentityVerified": true
+    }
+}

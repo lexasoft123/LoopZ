@@ -26,6 +26,8 @@ def main():
         if record_path.name.endswith((".notary.json", ".manifest.json")):
             continue
         record = json.loads(record_path.read_text())
+        if record.get("diagnosticOnly") is not False:
+            raise SystemExit("Diagnostic builds are developer-only and are never published")
         tagged_commit = subprocess.check_output(
             ["git", "rev-parse", args.tag + "^{commit}"], text=True
         ).strip()

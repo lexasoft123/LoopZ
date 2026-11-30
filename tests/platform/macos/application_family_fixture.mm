@@ -1,3 +1,4 @@
+#include "../../../native/platform/macos/include/loopz/macos/identities.hpp"
 #include <loopz/macos/application_ownership.hpp>
 #include "routing_io_support.hpp"
 #import <AppKit/AppKit.h>
@@ -19,7 +20,7 @@ namespace {
 using namespace loopz;
 using namespace loopz::macos;
 using Clock = std::chrono::steady_clock;
-constexpr auto parentID = "com.lexasoft.loopz.fixture.family";
+constexpr auto parentID = "" LOOPZ_ID_LEGACY_PREFIX_PREFIX "fixture.family";
 void emit(NSDictionary* value) {
     NSData* bytes = [NSJSONSerialization dataWithJSONObject:value options:0 error:nil];
     if (!bytes || std::fwrite(bytes.bytes, 1, bytes.length, stdout) != bytes.length ||
@@ -118,8 +119,8 @@ struct Output {
 };
 int child(const Options& selected) {
     NSString* bundle = NSBundle.mainBundle.bundleIdentifier;
-    if (![bundle isEqualToString:@"com.lexasoft.loopz.fixture.family.helper.a"] &&
-        ![bundle isEqualToString:@"com.lexasoft.loopz.fixture.family.helper.b"])
+    if (![bundle isEqualToString:@"" LOOPZ_ID_LEGACY_PREFIX_PREFIX "fixture.family.helper.a"] &&
+        ![bundle isEqualToString:@"" LOOPZ_ID_LEGACY_PREFIX_PREFIX "fixture.family.helper.b"])
         throw std::invalid_argument("Child must run from its prepared helper app");
     const bool a = [bundle hasSuffix:@".a"];
     Output output(a ? 1100 : 1300);
@@ -162,7 +163,8 @@ struct Child {
     NSPipe* output;
     NSString* bundle;
     Child(char name, const Options& selected) {
-        bundle = [NSString stringWithFormat:@"com.lexasoft.loopz.fixture.family.helper.%c", name];
+        bundle = [NSString
+            stringWithFormat:@"" LOOPZ_ID_LEGACY_PREFIX_PREFIX "fixture.family.helper.%c", name];
         NSString* path = [NSBundle.mainBundle.bundlePath
             stringByAppendingPathComponent:
                 [NSString

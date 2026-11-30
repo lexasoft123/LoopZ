@@ -1,3 +1,4 @@
+#include "include/loopz/macos/identity_recognition.hpp"
 #include <loopz/macos/device_settings.hpp>
 #include <loopz/macos/device_inventory.hpp>
 #include <loopz/macos/driver_protocol.hpp>
@@ -18,8 +19,8 @@ struct UnsupportedSettings : std::runtime_error {
 };
 void validate(const std::string& uid, uint32_t frames) {
     if (uid.empty() || uid.size() > 4096 || uid.find('\0') != std::string::npos ||
-        uid == kDeviceUID || uid.starts_with("com.lexasoft.loopz.device.") || !frames ||
-        frames > 4096 || (frames & (frames - 1)))
+        loopz_identity::isLoopZDeviceUid(uid) || !frames || frames > 4096 ||
+        (frames & (frames - 1)))
         throw std::invalid_argument("Invalid saved device buffer");
 }
 id parsed(std::string_view bytes) {
@@ -119,7 +120,7 @@ struct DeviceSettings::Impl {
         Preferences result;
         for (const auto& [selector, input] : routingSelectors) {
             const auto uid = resolve(selector, input);
-            if (!uid.empty() && uid != kDeviceUID && !uid.starts_with("com.lexasoft.loopz.device."))
+            if (!uid.empty() && !loopz_identity::isLoopZDeviceUid(uid))
                 result[uid] = routingFrames;
         }
         return result;
@@ -135,6 +136,7 @@ struct DeviceSettings::Impl {
     }
     std::map<std::string, bool> applied;
     std::map<std::string, std::string> failures;
+    std::map<std::string, uint64_t> writeRetryAt, writeRetryDelay;
     std::string loadError;
     bool recoveredBackup{false}, loaded{false};
     uint64_t nextPoll{0}, lastPoll{0}, hardwareGeneration{0};
@@ -206,16 +208,17 @@ struct DeviceSettings::Impl {
         if (!loaded)
             return;
         latest = inventory.snapshot(now);
-        if ([latest[@"devicesRefreshing"] boolValue]) {
-            // A read-only refresh cannot revoke an already-applied preference
-            // or write a buffer from stale metadata. New preferences remain
-            // unconfirmed until a current-generation discovery completes.
+        if ([latest[@"devicesRefreshing"] boolValue] && ![latest[@"devicesFresh"] boolValue]) {
+            // Explicit retries and local writes revoke the pre-action cache.
+            // Ordinary notification refreshes keep their last usable snapshot;
+            // the target hardware value is still validated before any write.
             nextPoll = now + 50;
             return;
         }
         for (const auto& [uid, frames] : effective()) {
             applied[uid] = false;
-            failures[uid] = "Saved device is unavailable; waiting to restore its buffer";
+            if (!(now < writeRetryAt[uid] && !failures[uid].empty()))
+                failures[uid] = "Saved device is unavailable; waiting to restore its buffer";
             if (![latest[@"devicesFresh"] boolValue])
                 continue;
             for (NSDictionary* device in latest[@"devices"])
@@ -223,13 +226,26 @@ struct DeviceSettings::Impl {
                     try {
                         const auto current = [device[@"bufferFrames"] unsignedIntValue];
                         if (current != frames) {
+                            if (now < writeRetryAt[uid]) {
+                                if (failures[uid] ==
+                                    "Saved device is unavailable; waiting to restore its buffer")
+                                    failures[uid] = "Waiting to retry the saved hardware buffer";
+                                break;
+                            }
                             inventory.setBufferFrames(uid, current, frames);
                             ++hardwareGeneration;
                         }
                         applied[uid] = true;
                         failures[uid].clear();
+                        writeRetryAt.erase(uid);
+                        writeRetryDelay.erase(uid);
                     } catch (const std::exception& error) {
                         failures[uid] = error.what();
+                        auto& delay = writeRetryDelay[uid];
+                        if (!delay)
+                            delay = 2000;
+                        writeRetryAt[uid] = now + delay;
+                        delay = std::min<uint64_t>(delay * 2, 30000);
                     }
                     break;
                 }
@@ -279,9 +295,12 @@ void DeviceSettings::setRoutingDocument(const RouteDocument& document) {
 void DeviceSettings::poll(uint64_t now) {
     impl_->reconcile(now);
 }
-void DeviceSettings::retryNow() noexcept {
+void DeviceSettings::retryNow(InventoryRefresh refresh) noexcept {
     impl_->nextPoll = 0;
-    impl_->inventory.invalidate();
+    if (refresh == InventoryRefresh::Force) {
+        impl_->writeRetryAt.clear();
+        impl_->inventory.invalidate();
+    }
 }
 std::string DeviceSettings::snapshot(uint64_t now) {
     auto& self = *impl_;
@@ -305,8 +324,7 @@ std::string DeviceSettings::snapshot(uint64_t now) {
     std::set<std::string> seen;
     for (const auto& [selector, input] : self.routingSelectors) {
         const auto uid = self.resolve(selector, input);
-        if (uid.empty() || uid == kDeviceUID || uid.starts_with("com.lexasoft.loopz.device.") ||
-            !seen.insert(uid).second)
+        if (uid.empty() || loopz_identity::isLoopZDeviceUid(uid) || !seen.insert(uid).second)
             continue;
         [targets addObject:@(uid.c_str())];
     }
@@ -336,8 +354,7 @@ std::string DeviceSettings::apply(std::string_view json) {
         if (!self.loaded)
             throw std::runtime_error("Saved audio settings need recovery before changing buffers");
         self.latest = self.inventory.snapshot(self.lastPoll);
-        if (![self.latest[@"devicesFresh"] boolValue] ||
-            [self.latest[@"devicesRefreshing"] boolValue])
+        if (![self.latest[@"devicesFresh"] boolValue])
             throw std::runtime_error("Waiting for current audio device information");
         // Validate every connected target before persisting or changing any hardware.
         std::set<std::string> targets;
@@ -345,14 +362,17 @@ std::string DeviceSettings::apply(std::string_view json) {
             targets.insert(self.resolve(selector, input));
         for (NSDictionary* device in self.latest[@"devices"]) {
             const std::string uid = [device[@"uid"] UTF8String];
-            if (targets.contains(uid) && uid != kDeviceUID &&
-                !uid.starts_with("com.lexasoft.loopz.device."))
+            if (targets.contains(uid) && !loopz_identity::isLoopZDeviceUid(uid))
                 self.inventory.validateBufferFrames(uid, [device[@"bufferFrames"] unsignedIntValue],
                                                     request.frames);
         }
         if (!self.path.empty())
             self.save(self.desired, request.frames);
         self.routingFrames = request.frames;
+        for (const auto& uid : targets) {
+            self.writeRetryAt.erase(uid);
+            self.writeRetryDelay.erase(uid);
+        }
         self.applied.clear();
         self.failures.clear();
         self.recoveredBackup = false;
@@ -384,6 +404,8 @@ std::string DeviceSettings::apply(std::string_view json) {
         throw std::invalid_argument("Use the routing buffer setting for all used devices");
     self.save(candidate, 0); // Save accepted intent before effects or acknowledgement.
     self.desired.swap(candidate);
+    self.writeRetryAt.erase(request.uid);
+    self.writeRetryDelay.erase(request.uid);
     self.recoveredBackup = false;
     bool applied = false;
     try {

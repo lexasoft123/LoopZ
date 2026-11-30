@@ -19,6 +19,8 @@ struct InstallationSnapshot {
     bool maintenanceAvailable{false};
     std::string maintenanceUnavailableReason;
     bool activationRequired{false};
+    bool migrationPending{false};
+    std::string identityMigrationState;
 };
 using InstallationProbe = std::function<InstallationSnapshot()>;
 struct InstallationPaths {
@@ -35,6 +37,8 @@ InstallationProbe makeInstallationProbe(InstallationPaths paths, InstallationCod
 struct ProductionInstallationPaths {
     InstallationPaths components;
     std::filesystem::path app, expectedApp, support, preferredEngine;
+    std::filesystem::path document{};
+    bool migrateIdentity{false};
 };
 using InstallationDigest = std::function<std::string(const std::filesystem::path&)>;
 InstallationProbe makeProductionInstallationProbe(ProductionInstallationPaths paths,
@@ -42,5 +46,7 @@ InstallationProbe makeProductionInstallationProbe(ProductionInstallationPaths pa
                                                   InstallationDaemonCheck daemon,
                                                   InstallationDigest digest);
 InstallationProbe productionInstallationProbe();
+// Pure policy check of a parsed routing-daemon job: the fresh policy or the exact P1 com-only one.
+bool routingDaemonDefinitionValid(id value);
 NSDictionary* installationJSON(const InstallationSnapshot& snapshot);
 } // namespace loopz::macos

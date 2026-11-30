@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
 """Build a signed, self-contained DMG. Python is a build tool, never shipped."""
+import os
+
+# Release packaging must use the same generated identities as release-target.
+if __name__ == "__main__":
+    os.environ["LOOPZ_IDENTITY_SET"] = "target"
+
+import loopz_identities as loopz_id
+from loopz_recognition import pin_clause
 import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
-import os
 from pathlib import Path
 import plistlib
 import shutil
@@ -14,9 +21,10 @@ import tempfile
 from desktop_install import requirement
 from distribution_signing import require_distribution_signature
 from stage_signed import ROOT, certificate_password, signing_environment
+from identity_binary_provenance import verify as verify_binary_provenance
 
 VERSION = "0.2.4"
-TEAM = "USJ7H3X44X"
+TEAM = loopz_id.TEAM_ID
 
 
 def run(args, **kwargs):
@@ -48,10 +56,36 @@ def sign(path, identifier, environment, engine=False):
     require_distribution_signature(path, identifier, requirement(identifier), engine=engine)
 
 
-def build(build_dir, output, config):
+def verify_release_identities(build_dir):
+    app = build_dir / "LoopZ.app"
+    bundles = {
+        app: loopz_id.TARGET["BUNDLES_EDITOR"],
+        build_dir / "LoopZ Engine.app": loopz_id.TARGET["BUNDLES_ENGINE"],
+        build_dir
+        / "routing-migration/LoopZAudio.driver": loopz_id.TARGET["BUNDLES_DRIVER_COMBINED"],
+    }
+    for bundle, expected in bundles.items():
+        with (bundle / "Contents/Info.plist").open("rb") as plist:
+            if plistlib.load(plist).get("CFBundleIdentifier") != expected:
+                raise ValueError("Release bundle identity does not match the target set")
+    identity = json.loads(run([app / "Contents/MacOS/LoopZ", "--identity-info"]).stdout)
+    if identity != {
+        "bundleId": loopz_id.TARGET["BUNDLES_EDITOR"],
+        "migrationEnabled": True,
+        "targetIdentityBuild": True,
+    }:
+        raise ValueError("Release editor does not report target identity migration enabled")
+
+
+def build(build_dir, output, config, diagnostic=False):
     cache = (build_dir / "CMakeCache.txt").read_text()
     if "CMAKE_BUILD_TYPE:STRING=Release" not in cache:
         raise ValueError("Distribution requires a Release build")
+    diagnostic_build = "LOOPZ_IDENTITY_DIAGNOSTIC_DRIVER:BOOL=ON" in cache
+    if diagnostic_build != diagnostic:
+        raise ValueError(
+            "Diagnostic builds require explicit --diagnostic packaging; never ship them"
+        )
     binaries = [
         "LoopZ.app/Contents/MacOS/LoopZ",
         "LoopZ.app/Contents/MacOS/LoopZLogin",
@@ -66,6 +100,15 @@ def build(build_dir, output, config):
         metadata = run(["/usr/bin/xcrun", "vtool", "-show-build", build_dir / binary]).stdout
         if not any(line.strip() == "minos 14.2" for line in metadata.splitlines()):
             raise ValueError("Every shipped executable must target macOS 14.2")
+    if (
+        "LOOPZ_IDENTITY_SET:STRING=target" not in cache
+        or "LOOPZ_MIGRATE_IDENTITY:BOOL=ON" not in cache
+    ):
+        raise ValueError("Distribution requires the release-target preset")
+    verify_binary_provenance(
+        build_dir / "LoopZ.app/Contents/MacOS/LoopZ", build_dir / "LoopZSetup", diagnostic
+    )
+    verify_release_identities(build_dir)
     architecture = run(
         ["/usr/bin/lipo", "-archs", build_dir / "LoopZ.app/Contents/MacOS/LoopZ"]
     ).stdout.strip()
@@ -75,7 +118,8 @@ def build(build_dir, output, config):
     if json.loads((ROOT / "interface/package.json").read_text())["version"] != VERSION:
         raise ValueError("Release versions disagree")
     output.mkdir(parents=True, exist_ok=True)
-    dmg = output / f"LoopZ-{VERSION}-macOS-{architecture}.dmg"
+    suffix = "-diag" if diagnostic else ""
+    dmg = output / f"LoopZ-{VERSION}{suffix}-macOS-{architecture}.dmg"
     if dmg.exists():
         raise ValueError("Refusing to replace an existing release artifact")
     certificate = Path(config["certificateFile"]).expanduser().resolve()
@@ -98,12 +142,12 @@ def build(build_dir, output, config):
         for name in ("loopz-routing-broker", "loopz-config", "loopz-routing-install-check"):
             shutil.copy2(build_dir / name, audio / name)
         broker_requirement = (
-            'anchor apple generic and identifier "com.lexasoft.loopz.routing.broker" and '
+            f"anchor apple generic and {pin_clause(loopz_id.BUNDLES_ROUTING_BROKER)} and "
             f'certificate leaf[subject.OU] = "{TEAM}" and '
             "certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
         )
         engine_requirement = (
-            'anchor apple generic and identifier "com.lexasoft.loopz.engine" and '
+            f"anchor apple generic and {pin_clause(loopz_id.BUNDLES_ENGINE)} and "
             f'certificate leaf[subject.OU] = "{TEAM}" and '
             "certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
         )
@@ -113,38 +157,39 @@ def build(build_dir, output, config):
         resources.mkdir(exist_ok=True)
         (resources / "routing-service.json").write_text(pin)
         daemon = {
-            "AssociatedBundleIdentifiers": ["com.lexasoft.loopz.editor"],
-            "Label": "com.lexasoft.loopz.routing",
+            "AssociatedBundleIdentifiers": [loopz_id.BUNDLES_EDITOR],
+            "Label": loopz_id.LAUNCHD_LABELS_ROUTING_DAEMON,
             "ProgramArguments": [
                 "/Library/Application Support/LoopZ/loopz-routing-broker",
                 "--engine-requirement",
                 engine_requirement,
             ],
-            "MachServices": {"com.lexasoft.loopz.routing.bridge": True},
+            "MachServices": {loopz_id.MACH_SERVICES_ROUTING_AUDIO_SERVER_PLUGIN: True},
             "KeepAlive": True,
             "RunAtLoad": True,
             "ProcessType": "Background",
             "ThrottleInterval": 3,
         }
-        (audio / "com.lexasoft.loopz.routing.plist").write_bytes(plistlib.dumps(daemon))
+        (audio / loopz_id.LAUNCHD_PLISTS_ROUTING_DAEMON).write_bytes(plistlib.dumps(daemon))
         components = {
-            helper: "com.lexasoft.loopz.setup",
-            app / "Contents/MacOS/LoopZLogin": "com.lexasoft.loopz.login",
-            audio / "LoopZ Engine.app": "com.lexasoft.loopz.engine",
-            audio / "LoopZAudio.driver": "com.lexasoft.loopz.driver",
-            audio / "loopz-routing-broker": "com.lexasoft.loopz.routing.broker",
-            audio / "loopz-config": "com.lexasoft.loopz.config",
-            audio / "loopz-routing-install-check": "com.lexasoft.loopz.routing.install-check",
+            helper: loopz_id.BUNDLES_SETUP_HELPER,
+            app / "Contents/MacOS/LoopZLogin": loopz_id.BUNDLES_LOGIN_ITEM,
+            audio / "LoopZ Engine.app": loopz_id.BUNDLES_ENGINE,
+            audio / "LoopZAudio.driver": loopz_id.BUNDLES_DRIVER_COMBINED,
+            audio / "loopz-routing-broker": loopz_id.BUNDLES_ROUTING_BROKER,
+            audio / "loopz-config": loopz_id.BUNDLES_CONFIG,
+            audio / "loopz-routing-install-check": loopz_id.ROUTING_INSTALL_CHECK,
         }
         with signing_environment(certificate, certificate_password(password_store)) as environment:
             for path, identifier in components.items():
                 sign(path, identifier, environment, engine=identifier.endswith(".engine"))
-            sign(app, "com.lexasoft.loopz.editor", environment)
+            sign(app, loopz_id.BUNDLES_EDITOR, environment)
             # Read-only end-to-end payload validation. No admin prompt or installation.
             run([helper, "--verify-payload"])
             (image / "Applications").symlink_to("/Applications")
             (image / "Read me.txt").write_text(
-                "LoopZ 0.2.4 for macOS 14.2 or later\n\n"
+                ("DEVELOPER DIAGNOSTIC BUILD — NOT A RELEASE\n\n" if diagnostic else "")
+                + "LoopZ 0.2.4 for macOS 14.2 or later\n\n"
                 "Drag LoopZ to Applications, then open it. On a fresh Mac, choose\n"
                 "Settings > Install audio components and authorize macOS once.\n"
                 "The driver and background service stay installed separately.\n"
@@ -188,13 +233,14 @@ def build(build_dir, output, config):
             "sha256": hashlib.sha256(dmg.read_bytes()).hexdigest(),
             "createdAt": datetime.now(timezone.utc).isoformat(),
             "notarized": False,
+            "diagnosticOnly": diagnostic,
             "payloadVerified": True,
             "pythonRequiredByUser": False,
             "firstInstallVerified": False,
             "commit": run(["git", "rev-parse", "HEAD"]).stdout.strip(),
             "sourceDirty": bool(run(["git", "status", "--porcelain"]).stdout.strip()),
         }
-        (output / f"LoopZ-{VERSION}-{architecture}.json").write_text(
+        (output / f"LoopZ-{VERSION}{suffix}-{architecture}.json").write_text(
             json.dumps(record, indent=2) + "\n"
         )
         print(json.dumps(record, indent=2))
@@ -203,11 +249,19 @@ def build(build_dir, output, config):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--build", type=Path, default=ROOT / "build/editor-release")
+    parser.add_argument("--build", type=Path, default=ROOT / "build/release-target")
     parser.add_argument("--output", type=Path, default=ROOT / "artifacts/release-0.2.4")
     parser.add_argument("--config", type=Path, default=ROOT / ".local/macos-signing.json")
+    parser.add_argument(
+        "--diagnostic", action="store_true", help="Explicitly package a developer diagnostic build"
+    )
     args = parser.parse_args()
-    build(args.build.resolve(), args.output.resolve(), json.loads(args.config.read_text()))
+    build(
+        args.build.resolve(),
+        args.output.resolve(),
+        json.loads(args.config.read_text()),
+        args.diagnostic,
+    )
 
 
 if __name__ == "__main__":

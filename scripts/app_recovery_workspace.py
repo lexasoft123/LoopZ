@@ -1,5 +1,7 @@
 """Cooperative guard shutdown and bounded cleanup of the recorded update workspace."""
 
+import loopz_identities as loopz_id
+
 import os
 import re
 import stat
@@ -15,7 +17,7 @@ from suite_workspace import stop_request
 from uninstall_files import open_directory
 from uninstall_workspace import diagnostic_processes
 
-CHECKER_REQUIREMENT = requirement("com.lexasoft.loopz.routing.install-check")
+CHECKER_REQUIREMENT = requirement(loopz_id.ROUTING_INSTALL_CHECK)
 
 
 class AppRecoveryWorkspace:
@@ -50,9 +52,7 @@ class AppRecoveryWorkspace:
                 validate_process(before, owner=self.state.owner, executable=CHECKER)
                 self.dynamic_code(pid, CHECKER_REQUIREMENT)
                 if not same_generation(self.generation(pid, self.state.owner), before):
-                    raise RuntimeError(
-                        "The continuity guard generation changed during inspection"
-                    )
+                    raise RuntimeError("The continuity guard generation changed during inspection")
                 result.append(before)
             except ProcessLookupError:
                 continue
@@ -74,9 +74,7 @@ class AppRecoveryWorkspace:
                 current = None
             if current is not None and same_generation(recorded, current):
                 if not any(same_generation(recorded, process) for process in observed):
-                    raise RuntimeError(
-                        "The recorded guard is not bound to this update workspace"
-                    )
+                    raise RuntimeError("The recorded guard is not bound to this update workspace")
         # This fixed owned stop file also covers a crash just after spawning the
         # guard but before its PID can be recorded. No PID signal is sent.
         stop_request(self.state.work, self.state.owner)
@@ -107,9 +105,7 @@ class AppRecoveryWorkspace:
             if info.st_uid != self.state.owner or info.st_mode & 0o022:
                 raise RuntimeError("Workspace ownership or permissions changed")
             if stat.S_ISDIR(info.st_mode):
-                child = os.open(
-                    name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent
-                )
+                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
                 try:
                     if identity(os.fstat(child)) != identity(info):
                         raise RuntimeError("The workspace changed during inspection")

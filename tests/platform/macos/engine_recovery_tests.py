@@ -1,5 +1,11 @@
 """Exercise production engine lifecycle with a private fault-injecting bridge."""
 
+import sys as _fixture_sys
+from pathlib import Path as _FixturePath
+
+_fixture_sys.path.insert(0, str(_FixturePath(__file__).resolve().parents[3] / "scripts"))
+import loopz_identities as fixture_ids
+
 import json
 import os
 from pathlib import Path
@@ -106,10 +112,10 @@ run([], pause=True)
 run(
     [
         "--app",
-        "com.lexasoft.loopz.recovery-test.absent",
+        f"{fixture_ids.LEGACY_PREFIX_PREFIX}recovery-test.absent",
         "--mic",
-        "com.lexasoft.loopz.recovery-test.absent",
+        f"{fixture_ids.LEGACY_PREFIX_PREFIX}recovery-test.absent",
         "--monitor-muted",
-        "com.lexasoft.loopz.recovery-test.absent",
+        f"{fixture_ids.LEGACY_PREFIX_PREFIX}recovery-test.absent",
     ]
 )

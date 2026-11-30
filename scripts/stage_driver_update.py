@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Stage a signed desktop pair plus existing-slot routing driver; do not install."""
+import loopz_identities as loopz_id
 
 import argparse
 from datetime import datetime, timezone
@@ -80,7 +81,7 @@ def main():
                     "runtime",
                     "--timestamp" if args.distribution else "--timestamp=none",
                     "--identifier",
-                    "com.lexasoft.loopz.driver",
+                    loopz_id.BUNDLES_DRIVER_COMBINED,
                     str(driver),
                 ],
                 env=environment,
@@ -89,7 +90,9 @@ def main():
             )
         if args.distribution:
             require_distribution_signature(
-                driver, "com.lexasoft.loopz.driver", requirement("com.lexasoft.loopz.driver")
+                driver,
+                loopz_id.BUNDLES_DRIVER_COMBINED,
+                requirement(loopz_id.BUNDLES_DRIVER_COMBINED),
             )
         checked = json.loads(
             subprocess.run(

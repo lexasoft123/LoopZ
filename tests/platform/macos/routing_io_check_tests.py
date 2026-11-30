@@ -1,5 +1,11 @@
 """Invalid diagnostic requests cannot open a capture or physical output."""
 
+import sys as _fixture_sys
+from pathlib import Path as _FixturePath
+
+_fixture_sys.path.insert(0, str(_FixturePath(__file__).resolve().parents[3] / "scripts"))
+import loopz_identities as fixture_ids
+
 import subprocess
 import sys
 
@@ -78,9 +84,9 @@ for arguments in [
     ["--write-device", "BuiltInSpeakerDevice", "--read-device", "BuiltInMicrophoneDevice"],
     [
         "--write-device",
-        "com.lexasoft.loopz.device.missing",
+        f"{fixture_ids.LEGACY_PREFIX_PREFIX}device.missing",
         "--read-device",
-        "com.lexasoft.loopz.device.missing",
+        f"{fixture_ids.LEGACY_PREFIX_PREFIX}device.missing",
     ],
 ]:
     result = subprocess.run(
@@ -110,7 +116,7 @@ for arguments in [
     ["--buffer-frames", "96"],
     ["--read-device", "default"],
     ["--read-device", "BuiltInMicrophoneDevice"],
-    ["--read-device", "com.lexasoft.loopz.device.missing"],
+    ["--read-device", f"{fixture_ids.LEGACY_PREFIX_PREFIX}device.missing"],
 ]:
     result = subprocess.run(
         [sys.argv[1], "--routing-signal-check", *arguments],

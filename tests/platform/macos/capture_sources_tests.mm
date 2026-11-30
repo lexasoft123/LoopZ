@@ -1,3 +1,4 @@
+#include "../../../native/platform/macos/include/loopz/macos/identities.hpp"
 #include <loopz/macos/capture_sources.hpp>
 #include <loopz/macos/capture_layout.hpp>
 #include <loopz/macos/source_diagnostics.hpp>
@@ -232,13 +233,23 @@ void unopenedSources() {
     assert([encoded[@"stoppedDelivery"][@"minimumReadyEndAgeNs"] isEqual:@"-123"]);
     assert([NSJSONSerialization isValidJSONObject:encoded]);
     rejects([] {
-        createCaptureSource(SourceKind::InputDevice, "com.lexasoft.loopz.audio.feasibility.v1", 2);
+        createCaptureSource(SourceKind::InputDevice,
+                            "" LOOPZ_ID_LEGACY_PREFIX_PREFIX "audio.feasibility.v1", 2);
     });
     rejects([] {
-        createCaptureSource(SourceKind::InputDevice, "com.lexasoft.loopz.device.saved-device", 2);
+        createCaptureSource(SourceKind::InputDevice,
+                            "" LOOPZ_ID_LEGACY_PREFIX_PREFIX "device.saved-device", 2);
+    });
+    // A saved UID of either generation is the same LoopZ device and is refused as a source.
+    rejects([] {
+        createCaptureSource(SourceKind::InputDevice,
+                            LOOPZ_ID_CORE_AUDIO_DEVICE_UID_PREFIX "saved-device", 2);
     });
     rejects([] {
-        createCaptureSource(SourceKind::Application, "com.lexasoft.loopz.engine", 2);
+        createCaptureSource(SourceKind::Application, LOOPZ_ID_BUNDLES_ENGINE, 2);
+    });
+    rejects([] {
+        createCaptureSource(SourceKind::Application, "" LOOPZ_ID_LEGACY_PREFIX_PREFIX "engine", 2);
     });
     rejects([] {
         createCaptureSource(SourceKind::Application, "com.example.app", 64);

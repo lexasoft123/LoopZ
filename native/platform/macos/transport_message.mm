@@ -1,3 +1,4 @@
+#include "include/loopz/macos/identity_recognition.hpp"
 #include <loopz/macos/transport_message.hpp>
 
 #include <stdexcept>
@@ -20,7 +21,8 @@ std::string textField(xpc_object_t object, const char* name) {
 }
 
 void validateIdentity(const std::string& id, const std::string& uid, const std::string& name) {
-    if (!validText(id) || !validText(name) || uid != "com.lexasoft.loopz.device." + id)
+    if (!validText(id) || !validText(name) ||
+        loopz_identity::canonicalDeviceUid(uid) != LOOPZ_ID_CORE_AUDIO_DEVICE_UID_PREFIX + id)
         throw std::invalid_argument("Invalid device transport identity");
 }
 } // namespace

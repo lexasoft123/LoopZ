@@ -74,6 +74,11 @@ npm run format:check --prefix interface
 npm run build --prefix interface
 ```
 
+Identity changes must also pass with the target identity set (`io.s-dev.loopz*`), which proves the
+rename flip without shipping it: `cmake --preset target-identities`,
+`cmake --build --preset target-identities`, `ctest --preset target-identities`. See
+[docs/decisions/identity-recognition.md](docs/decisions/identity-recognition.md).
+
 For portable-core changes, also use the core-only configuration:
 
 ```sh

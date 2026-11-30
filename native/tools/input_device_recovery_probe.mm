@@ -1,3 +1,4 @@
+#include "../platform/macos/include/loopz/macos/identities.hpp"
 #include <loopz/macos/capture.hpp>
 #include <loopz/macos/capture_sources.hpp>
 #include <loopz/macos/editor_service.hpp>
@@ -60,7 +61,7 @@ class PrivateInputDevice {
   public:
     explicit PrivateInputDevice(std::string physical)
         : physical_(std::move(physical)),
-          uid_("com.lexasoft.loopz.test-input." + std::string(NSUUID.UUID.UUIDString.UTF8String)) {}
+          uid_(LOOPZ_ID_TEST_INPUT_PREFIX + std::string(NSUUID.UUID.UUIDString.UTF8String)) {}
     ~PrivateInputDevice() {
         if (id_)
             AudioHardwareDestroyAggregateDevice(id_);

@@ -1,3 +1,4 @@
+#include "../../../native/platform/macos/include/loopz/macos/identities.hpp"
 #include <loopz/macos/routing_service.hpp>
 #include <loopz/macos/engine_runtime.hpp>
 #include <loopz/macos/capture.hpp>
@@ -468,7 +469,8 @@ void identityRejection(const std::string& requirement) {
     auto console = std::make_shared<std::atomic<uint32_t>>(geteuid());
     {
         auto configuration = policy(requirement, console);
-        configuration.helperRequirement = "identifier \"com.lexasoft.loopz.never-signed-this\"";
+        configuration.helperRequirement =
+            "identifier \"" LOOPZ_ID_LEGACY_PREFIX_PREFIX "never-signed-this\"";
         auto broker = RoutingBroker::anonymous(std::move(configuration));
         RoutingDriverLink helper(endpoint(*broker, requirement));
         helper.poll(now());
@@ -476,7 +478,8 @@ void identityRejection(const std::string& requirement) {
     }
     {
         auto broker = RoutingBroker::anonymous(policy(requirement, console));
-        auto wrongServer = endpoint(*broker, "identifier \"com.lexasoft.loopz.wrong-server\"");
+        auto wrongServer =
+            endpoint(*broker, "identifier \"" LOOPZ_ID_LEGACY_PREFIX_PREFIX "wrong-server\"");
         RoutingDriverLink helper(wrongServer);
         helper.poll(now());
         assert(!helper.session() && !helper.lastError().empty());

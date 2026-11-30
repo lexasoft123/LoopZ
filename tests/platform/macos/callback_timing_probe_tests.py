@@ -1,9 +1,15 @@
 """Malformed or physical-device requests cannot reach device inspection."""
 
+import sys as _fixture_sys
+from pathlib import Path as _FixturePath
+
+_fixture_sys.path.insert(0, str(_FixturePath(__file__).resolve().parents[3] / "scripts"))
+import loopz_identities as fixture_ids
+
 import subprocess
 import sys
 
-owned = "com.lexasoft.loopz.device.fixture"
+owned = f"{fixture_ids.LEGACY_PREFIX_PREFIX}device.fixture"
 cases = [
     [],
     ["--device"],

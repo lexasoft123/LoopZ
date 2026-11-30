@@ -11,6 +11,8 @@
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <charconv>
+#include <utility>
 
 extern char** environ;
 namespace loopz::macos {
@@ -52,12 +54,12 @@ void ready(int fd, short events, Clock::time_point deadline) {
         if (result != 0)
             throw std::runtime_error("The catalog channel closed unexpectedly.");
     }
-    throw std::runtime_error("The catalog checker response timed out.");
+    throw CatalogChannelTimeout();
 }
 } // namespace
 CatalogChannel::CatalogChannel(const std::vector<std::string>& arguments,
                                std::chrono::milliseconds timeout)
-    : timeout_(timeout) {
+    : timeout_(timeout), arguments_(arguments) {
     if (arguments.empty() || arguments.front().empty() ||
         timeout <= std::chrono::milliseconds::zero() || timeout > std::chrono::seconds(30))
         throw std::invalid_argument("Invalid catalog channel launch.");
@@ -86,7 +88,15 @@ CatalogChannel::CatalogChannel(const std::vector<std::string>& arguments,
     for (const auto& value : arguments)
         argv.push_back(const_cast<char*>(value.c_str()));
     argv.push_back(nullptr);
-    if (posix_spawn(&child_, arguments.front().c_str(), &actions, nullptr, argv.data(), environ)) {
+    posix_spawnattr_t attributes;
+    if (posix_spawnattr_init(&attributes))
+        throw std::runtime_error("The catalog checker launch attributes could not be created.");
+    const auto flags = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT);
+    const auto launched = flags ? flags
+                                : posix_spawn(&child_, arguments.front().c_str(), &actions,
+                                              &attributes, argv.data(), environ);
+    posix_spawnattr_destroy(&attributes);
+    if (launched) {
         child_ = -1;
         throw std::runtime_error("The catalog checker could not be started.");
     }
@@ -143,23 +153,33 @@ void CatalogChannel::stop() noexcept {
     }
 }
 std::string CatalogChannel::exchange(std::string_view request) {
-    if (failed_ || input_ < 0 || request.empty() || request.size() > 64 || request.back() != '\n' ||
-        request.find('\n') != request.size() - 1)
+    return exchange(request, timeout_);
+}
+std::string CatalogChannel::exchange(std::string_view request, std::chrono::milliseconds timeout) {
+    if (timeout <= std::chrono::milliseconds::zero() || timeout > std::chrono::seconds(30))
+        throw std::invalid_argument("Invalid catalog timeout.");
+    if (failed_ || input_ < 0 || request.empty() || request.size() > 65536 ||
+        request.back() != '\n' || request.find('\n') != request.size() - 1)
         throw std::invalid_argument("Invalid catalog request.");
-    const auto deadline = Clock::now() + timeout_;
+    if (!pending_.empty() && pending_ != request)
+        throw std::invalid_argument("A catalog request is still in flight.");
+    if (pending_.empty()) {
+        pending_ = request;
+        sent_ = 0;
+        response_.clear();
+    }
+    const auto deadline = Clock::now() + timeout;
     try {
-        size_t sent = 0;
-        while (sent < request.size()) {
+        while (sent_ < pending_.size()) {
             ready(input_, POLLOUT, deadline);
-            const auto count = write(input_, request.data() + sent, request.size() - sent);
+            const auto count = write(input_, pending_.data() + sent_, pending_.size() - sent_);
             if (count > 0)
-                sent += static_cast<size_t>(count);
+                sent_ += static_cast<size_t>(count);
             else if (count < 0 && (errno == EAGAIN || errno == EINTR))
                 continue;
             else
                 throw std::runtime_error("The catalog checker stopped accepting requests.");
         }
-        std::string response;
         std::array<char, 4096> bytes{};
         while (true) {
             ready(output_, POLLIN, deadline);
@@ -168,21 +188,86 @@ std::string CatalogChannel::exchange(std::string_view request) {
                 continue;
             if (count <= 0)
                 throw std::runtime_error("The catalog checker closed without a response.");
-            if (response.size() + static_cast<size_t>(count) > 32 * 1024 * 1024)
+            if (response_.size() + static_cast<size_t>(count) > 32 * 1024 * 1024)
                 throw std::runtime_error("The catalog response exceeded its limit.");
-            response.append(bytes.data(), static_cast<size_t>(count));
-            const auto end = response.find('\n');
+            response_.append(bytes.data(), static_cast<size_t>(count));
+            const auto end = response_.find('\n');
             if (end == std::string::npos)
                 continue;
-            if (end != response.size() - 1)
+            if (end != response_.size() - 1)
                 throw std::runtime_error("The catalog checker sent an unexpected extra response.");
-            response.pop_back();
-            return response;
+            response_.pop_back();
+            pending_.clear();
+            return std::exchange(response_, {});
         }
+    } catch (const CatalogChannelTimeout&) {
+        // The request and partial reply still belong to this one child. Resume
+        // the same exchange; never pay HAL initialization again on a timer tick.
+        throw;
     } catch (...) {
         failed_ = true;
         stop();
         throw;
     }
+}
+std::chrono::milliseconds
+CatalogChannel::awaitReady(std::chrono::milliseconds budget,
+                           const std::function<void(std::chrono::milliseconds)>& progress,
+                           std::chrono::milliseconds interval) {
+    using namespace std::chrono_literals;
+    if (budget <= 0ms || budget > 10min || interval <= 0ms || interval > 15s)
+        throw std::invalid_argument("Invalid catalog readiness budget.");
+    if (ready_)
+        return readyElapsed_;
+    if (failed_ || output_ < 0 || !pending_.empty())
+        throw std::runtime_error("The catalog channel cannot await readiness.");
+    const auto start = Clock::now();
+    const auto deadline = start + budget;
+    bool firstTick = true;
+    while (Clock::now() < deadline) {
+        if (progress)
+            progress(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start));
+        const auto tick =
+            std::min(deadline,
+                     Clock::now() + (firstTick ? std::min(interval, std::chrono::milliseconds(3000))
+                                               : interval));
+        firstTick = false;
+        try {
+            while (true) {
+                ready(output_, POLLIN, tick);
+                char byte;
+                const auto count = read(output_, &byte, 1);
+                if (count < 0 && (errno == EAGAIN || errno == EINTR))
+                    continue;
+                if (count != 1)
+                    throw std::runtime_error("The catalog checker closed before readiness.");
+                if (byte == '\n') {
+                    constexpr std::string_view prefix = "ready ";
+                    uint64_t elapsed = 0;
+                    const auto parsed =
+                        readiness_.starts_with(prefix)
+                            ? std::from_chars(readiness_.data() + prefix.size(),
+                                              readiness_.data() + readiness_.size(), elapsed)
+                            : std::from_chars(readiness_.data(), readiness_.data(), elapsed);
+                    if (!readiness_.starts_with(prefix) || parsed.ec != std::errc{} ||
+                        parsed.ptr != readiness_.data() + readiness_.size())
+                        throw std::runtime_error("The catalog readiness response is invalid.");
+                    ready_ = true;
+                    readyElapsed_ = std::chrono::milliseconds(std::min<uint64_t>(elapsed, 600000));
+                    return readyElapsed_;
+                }
+                if (readiness_.size() >= 64)
+                    throw std::runtime_error("The catalog readiness response is too large.");
+                readiness_ += byte;
+            }
+        } catch (const CatalogChannelTimeout&) {
+            // A progress tick does not cancel or replace the initializing child.
+        } catch (...) {
+            failed_ = true;
+            stop();
+            throw;
+        }
+    }
+    throw CatalogChannelTimeout();
 }
 } // namespace loopz::macos

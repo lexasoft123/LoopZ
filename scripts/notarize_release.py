@@ -5,6 +5,7 @@ Submission is opt-in. Status checks use the recorded submission ID and never
 resubmit after a timeout. This does not install anything or staple/mutate the
 reviewed package. Credentials come from the existing SingZ environment wrapper.
 """
+import loopz_identities as loopz_id
 
 import argparse
 from datetime import datetime, timezone
@@ -119,7 +120,7 @@ def prepare(package, expected_manifest):
             engine=name == "LoopZ Engine.app",
         )
     signatures["driver/" + DRIVER_NAME] = require_distribution_signature(
-        package / "driver" / DRIVER_NAME, "com.lexasoft.loopz.driver", DRIVER_REQUIREMENT
+        package / "driver" / DRIVER_NAME, loopz_id.BUNDLES_DRIVER_COMBINED, DRIVER_REQUIREMENT
     )
     before = bounded_files(package)
     work = Path(tempfile.mkdtemp(prefix="notary-release-", dir=ROOT / "artifacts"))

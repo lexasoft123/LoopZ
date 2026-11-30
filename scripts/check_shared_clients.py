@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Repeat shared-writer recovery with a third prepared, nonrunning IO client."""
+import loopz_identities as loopz_id
 
 import argparse
 import copy
@@ -33,9 +34,9 @@ class SharedClientsCheck(Check):
             str(self.build / "LoopZ Test Source.app/Contents/MacOS/LoopZ Test Source"),
             "--multi-output-source",
             "--device-a",
-            "com.lexasoft.loopz.device." + self.devices[3]["id"],
+            loopz_id.CORE_AUDIO_DEVICE_UID_PREFIX + self.devices[3]["id"],
             "--device-b",
-            "com.lexasoft.loopz.device." + self.devices[0]["id"],
+            loopz_id.CORE_AUDIO_DEVICE_UID_PREFIX + self.devices[0]["id"],
             "--signal",
             "marker",
             "--buffer-frames",

@@ -15,5 +15,25 @@ int main() {
              ])
             assert(!loopzLocalUIURL([NSURL URLWithString:url]));
         assert(!loopzLocalUIURL(nil));
+        // Real startup wrapper: both success and refusal preserve the result,
+        // execute the Security work off-main, and deliver on the main thread.
+        for (bool valid : {false, true}) {
+            __block bool finished = false;
+            loopzValidateDesktopBundleAsync(
+                [valid] {
+                    assert(!NSThread.isMainThread);
+                    return valid;
+                },
+                ^(bool result) {
+                    assert(NSThread.isMainThread);
+                    assert(result == valid);
+                    finished = true;
+                });
+            const auto deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+            while (!finished && deadline.timeIntervalSinceNow > 0)
+                [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode
+                                       beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+            assert(finished);
+        }
     }
 }

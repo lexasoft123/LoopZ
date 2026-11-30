@@ -1,5 +1,11 @@
 """Interface-only replacement must preserve active routing and the Engine."""
 
+import sys as _fixture_sys
+from pathlib import Path as _FixturePath
+
+_fixture_sys.path.insert(0, str(_FixturePath(__file__).resolve().parents[1] / "scripts"))
+import loopz_identities as fixture_ids
+
 from contextlib import redirect_stdout, redirect_stderr
 import copy
 import io
@@ -160,7 +166,10 @@ class EditorTransactionTests(unittest.TestCase):
     def test_cli_as_user_does_not_require_empty_graph_or_replace_engine(self):
         self.host.user = SimpleNamespace(pw_dir=str(self.root))
         self.host.expected_login = {
-            "available": True, "enabled": False, "registered": False, "requiresApproval": False
+            "available": True,
+            "enabled": False,
+            "registered": False,
+            "requiresApproval": False,
         }
         self.support = self.root / "system"
         self.support.mkdir()
@@ -264,7 +273,7 @@ class NativeHostPolicyTests(unittest.TestCase):
             return_value=ENGINE_EXECUTABLE,
         ):
             result = editor_update.session_generations(host, ENGINE_TARGET)
-        self.assertIn("123", result["com.lexasoft.loopz.session"])
+        self.assertIn("123", result[f"{fixture_ids.LAUNCHD_LABELS_USER_SESSION}"])
         self.assertTrue(all("bootout" not in call and "bootstrap" not in call for call in calls))
 
     def test_validation_does_not_publish_device_or_open_output(self):

@@ -207,6 +207,8 @@ export function project(
         permissionSetup: envelope?.permissionSetup || {},
         installation: envelope?.installation || null,
         background: envelope?.background || {},
+        // Present only when the editor enables identity migration (gate ON).
+        identityMigration: envelope?.identityMigration || null,
     };
 }
 function telemetry(state, device) {

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Opt-in private device edits while one unrelated virtual client keeps streaming."""
+import loopz_identities as loopz_id
 
 import argparse
 import copy
@@ -13,11 +14,13 @@ from check_background_routing import Check, PIN, ROOT, definition, run, wait_for
 
 def same_intent(first, second):
     """Rate-request acknowledgements may change without changing saved audio intent."""
+
     def intent(document):
         value = copy.deepcopy(document)
         for device in value["devices"]:
             device.pop("formatRequestReceipt", None)
         return value
+
     return intent(first) == intent(second)
 
 
@@ -29,17 +32,17 @@ def public_endpoints(document):
         if not routing["enabled"]:
             continue
         passthrough = {
-            binding["id"] for binding in device["bindings"]
-            if binding["kind"] == "pass-through"
+            binding["id"] for binding in device["bindings"] if binding["kind"] == "pass-through"
         }
         output = any(
-            source["id"] in passthrough and source["enabled"]
-            for source in routing["sources"]
+            source["id"] in passthrough and source["enabled"] for source in routing["sources"]
         )
         channels = routing["outputChannels"]
-        result["com.lexasoft.loopz.device." + device["id"]] = {
-            "name": device["name"], "inputs": channels,
-            "outputs": channels if output else 0, "rate": device["sampleRate"],
+        result[loopz_id.CORE_AUDIO_DEVICE_UID_PREFIX + device["id"]] = {
+            "name": device["name"],
+            "inputs": channels,
+            "outputs": channels if output else 0,
+            "rate": device["sampleRate"],
         }
     return result
 
@@ -47,10 +50,14 @@ def public_endpoints(document):
 class LifecycleCheck(Check):
     def __init__(self, package, build):
         engine = package.resolve() / "LoopZ Engine.app/Contents/MacOS/LoopZ Engine"
-        run(["/usr/bin/codesign", "--verify", "--strict", "-R=" + PIN, str(engine)]).check_returncode()
+        run(
+            ["/usr/bin/codesign", "--verify", "--strict", "-R=" + PIN, str(engine)]
+        ).check_returncode()
         permission = json.loads(run([str(engine), "--permission-status"]).stdout)
         if permission.get("microphone") != "authorized":
-            raise RuntimeError("This virtual-only check requires existing access; it never requests it")
+            raise RuntimeError(
+                "This virtual-only check requires existing access; it never requests it"
+            )
         self.client = None
         self.client_files = []
         self.epoch = None
@@ -60,8 +67,8 @@ class LifecycleCheck(Check):
         self.devices = [definition(2), definition(2)]
         for index, device in enumerate(self.devices):
             device["name"] = f"LoopZ Lifecycle Review {index} {device['id']}"
-        self.stable_uid = "com.lexasoft.loopz.device." + self.devices[0]["id"]
-        self.edited_uid = "com.lexasoft.loopz.device." + self.devices[1]["id"]
+        self.stable_uid = loopz_id.CORE_AUDIO_DEVICE_UID_PREFIX + self.devices[0]["id"]
+        self.edited_uid = loopz_id.CORE_AUDIO_DEVICE_UID_PREFIX + self.devices[1]["id"]
         self.known_uids = [self.stable_uid, self.edited_uid]
         self.document_value = {"version": 2, "devices": self.devices}
         self.original = json.dumps(self.document_value, indent=2) + "\n"
@@ -95,7 +102,8 @@ class LifecycleCheck(Check):
             restoration["phase"] != "restored"
             or restoration["activeGeneration"] != restoration["desiredGeneration"]
             or restoration["activeGeneration"] == "0"
-            or not runtime["restored"] or not runtime["rendering"]
+            or not runtime["restored"]
+            or not runtime["rendering"]
         ):
             return None
         if self.epoch is not None and value["revision"]["epoch"] != self.epoch:
@@ -121,8 +129,10 @@ class LifecycleCheck(Check):
                 continue
             wanted = expected[uid]
             if (
-                not device["present"] or not device["alive"]
-                or device["name"] != wanted["name"] or device["rate"] != wanted["rate"]
+                not device["present"]
+                or not device["alive"]
+                or device["name"] != wanted["name"]
+                or device["rate"] != wanted["rate"]
                 or any(
                     sum(stream["channels"] for stream in device[key]) != wanted[key]
                     for key in ("inputs", "outputs")
@@ -133,7 +143,9 @@ class LifecycleCheck(Check):
             stable = actual[self.stable_uid]
             identity = {key: stable[key] for key in ("object", "inputs", "outputs")}
             if identity != self.stable_identity:
-                raise RuntimeError("An unrelated device edit replaced the streaming device or streams")
+                raise RuntimeError(
+                    "An unrelated device edit replaced the streaming device or streams"
+                )
         return actual
 
     def require_client(self):
@@ -193,20 +205,22 @@ class LifecycleCheck(Check):
             if status is None:
                 return None
             device = next(
-                item for item in status["runtime"]["devices"]
-                if item["id"] == self.devices[0]["id"]
+                item for item in status["runtime"]["devices"] if item["id"] == self.devices[0]["id"]
             )
             return device["active"] and int(device["renderedFrames"]) >= 96000
 
         wait_for(active)
+
         def source_controls(**controls):
             def change(doc):
                 doc["devices"][1]["routing"]["sources"][0].update(controls)
+
             return change
 
         def device_controls(**controls):
             def change(doc):
                 doc["devices"][1]["routing"].update(controls)
+
             return change
 
         self.apply("rename", lambda doc: doc["devices"][1].update(name="LoopZ Lifecycle Renamed"))
@@ -224,12 +238,16 @@ class LifecycleCheck(Check):
             doc["devices"][1]["routing"]["sources"] = []
 
         self.apply("remove-pass-through", remove_source)
+
         def restore_source(doc):
             doc["devices"][1] = copy.deepcopy(restored)
 
         self.apply("restore-pass-through", restore_source)
         self.apply("delete", lambda doc: doc["devices"].pop())
-        self.apply("restore-saved-identity", lambda doc: doc["devices"].append(copy.deepcopy(self.devices[1])))
+        self.apply(
+            "restore-saved-identity",
+            lambda doc: doc["devices"].append(copy.deepcopy(self.devices[1])),
+        )
         edit_seconds = time.monotonic() - began
         code = self.client.wait(timeout=35)
         for stream in self.client_files:
@@ -242,19 +260,30 @@ class LifecycleCheck(Check):
         if not self.probe(2, 1, 1, "restored"):
             raise RuntimeError("The restored edited device did not pass audio validation")
         final = wait_for(self.catalog_matches)
-        self.save("result.json", {
-            "passed": True, "edits": 12, "editsCoveredByOneOpenClient": True,
-            "editIntervalSeconds": edit_seconds, "continuousSeconds": 30,
-            "channels": 2, "sampleRate": 48000, "clientBufferFrames": 64,
-            "engineEpoch": self.epoch, "stableIdentity": self.stable_identity,
-            "initialCatalog": initial, "finalCatalog": final,
-            "continuousMeasurement": measurement,
-            "physicalDevicesOpened": False, "permissionRequested": False,
-            "limits": [
-                "Private document reload path; no desktop UI gesture or physical IO",
-                "No active client on the edited device during visibility transitions",
-            ],
-        })
+        self.save(
+            "result.json",
+            {
+                "passed": True,
+                "edits": 12,
+                "editsCoveredByOneOpenClient": True,
+                "editIntervalSeconds": edit_seconds,
+                "continuousSeconds": 30,
+                "channels": 2,
+                "sampleRate": 48000,
+                "clientBufferFrames": 64,
+                "engineEpoch": self.epoch,
+                "stableIdentity": self.stable_identity,
+                "initialCatalog": initial,
+                "finalCatalog": final,
+                "continuousMeasurement": measurement,
+                "physicalDevicesOpened": False,
+                "permissionRequested": False,
+                "limits": [
+                    "Private document reload path; no desktop UI gesture or physical IO",
+                    "No active client on the edited device during visibility transitions",
+                ],
+            },
+        )
 
     def cleanup(self):
         try:

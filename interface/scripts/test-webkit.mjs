@@ -58,6 +58,28 @@ import {
     beforeStatusReload,
     afterStatusReload,
 } from "../tests/webkit-status-scenarios.mjs";
+import {
+    beforeLogsReload,
+    afterLogsReload,
+    beforeLogsRuReload,
+    afterLogsRuReload,
+    beforeLogsHeaderReload,
+    afterLogsHeaderReload,
+    beforeLogsHeaderRuReload,
+} from "../tests/webkit-logs-scenarios.mjs";
+
+import {
+    beforeMigrationEn,
+    afterMigrationEn,
+    beforeMigrationRu,
+    afterMigrationRu,
+    beforeMigrationZh,
+    afterMigrationZh,
+    beforeMigrationFocus,
+    afterMigrationFocus,
+    beforeMigrationFocusRu,
+    afterMigrationFocusRu,
+} from "../tests/webkit-migration-scenarios.mjs";
 
 assert.equal(
     process.platform,
@@ -69,6 +91,73 @@ const output = resolve(process.argv[2] || `${root}/artifacts/webkit-interface`);
 const keyboard = process.argv[3] === "keyboard";
 const sanitized = process.argv[4] === "sanitized";
 const profiles = new Map([
+    // Identity migration screens at the 1080 pt native minimum width.
+    ...[
+        ["migration", beforeMigrationEn, afterMigrationEn],
+        ["migration-ru", beforeMigrationRu, afterMigrationRu],
+        ["migration-zh", beforeMigrationZh, afterMigrationZh],
+        ["migration-focus", beforeMigrationFocus, afterMigrationFocus],
+        ["migration-focus-ru", beforeMigrationFocusRu, afterMigrationFocusRu],
+    ].map(([name, before, after]) => [
+        name,
+        { before, after, label: `identity-${name}`, width: 1080 },
+    ]),
+    [
+        "logs",
+        { before: beforeLogsReload, after: afterLogsReload, label: "app-logs" },
+    ],
+    [
+        "logs-header",
+        {
+            before: beforeLogsHeaderReload,
+            after: afterLogsHeaderReload,
+            label: "app-logs-header",
+        },
+    ],
+    [
+        "logs-min",
+        {
+            before: beforeLogsHeaderReload,
+            after: afterLogsHeaderReload,
+            label: "app-logs-header-min",
+            width: 1080,
+        },
+    ],
+    [
+        "logs-min-ru",
+        {
+            before: beforeLogsHeaderRuReload,
+            after: afterLogsHeaderReload,
+            label: "app-logs-header-min-ru",
+            width: 1080,
+        },
+    ],
+    [
+        "logs-680",
+        {
+            before: beforeLogsHeaderReload,
+            after: afterLogsHeaderReload,
+            label: "app-logs-header-680",
+            width: 680,
+        },
+    ],
+    [
+        "logs-680-ru",
+        {
+            before: beforeLogsHeaderRuReload,
+            after: afterLogsHeaderReload,
+            label: "app-logs-header-680-ru",
+            width: 680,
+        },
+    ],
+    [
+        "logs-ru",
+        {
+            before: beforeLogsRuReload,
+            after: afterLogsRuReload,
+            label: "app-logs-ru",
+        },
+    ],
     [
         "visibility",
         {
@@ -181,6 +270,7 @@ const profiles = new Map([
 const profile = profiles.get(process.argv[3] ?? "appearance");
 process.env.LOOPZ_WEBKIT_VISIBILITY_TEST =
     profile?.label === "window-visibility" ? "1" : "0";
+process.env.LOOPZ_WEBKIT_WIDTH = String(profile?.width ?? "");
 assert(profile, "Unknown WebKit validation profile");
 assert([undefined, "sanitized"].includes(process.argv[4]));
 await mkdir(output, { recursive: true });
@@ -232,9 +322,13 @@ await run("/usr/bin/clang++", [
     `${root}/native/include`,
     "-I",
     `${root}/native/platform/macos/include`,
+    "-I",
+    `${root}/vendor/zcore/zcore/include`,
     `${root}/tests/editor/webkit_fixture.mm`,
     `${root}/native/platform/macos/desktop/resources.mm`,
     `${root}/native/platform/macos/desktop/window_visibility.mm`,
+    `${root}/native/platform/macos/desktop/app_log.cpp`,
+    `${root}/native/platform/macos/desktop/app_log_bridge.mm`,
     "-framework",
     "Cocoa",
     "-framework",
@@ -264,7 +358,7 @@ const result = await run(
         `${output}/after.js`,
         `${output}/interface.png`,
     ],
-    90000,
+    190000,
 ).catch(async (error) => {
     await writeFile(
         `${output}/failure.json`,
@@ -319,7 +413,11 @@ for (const path of [
     "interface/tests/webkit-recovery-scenarios.mjs",
     "interface/tests/webkit-upstream-recovery-scenarios.mjs",
     "interface/tests/webkit-installation-scenarios.mjs",
+    "interface/tests/webkit-logs-scenarios.mjs",
     "interface/tests/webkit-tour-scenarios.mjs",
+    "interface/tests/webkit-migration-scenarios.mjs",
+    "interface/src/Migration.jsx",
+    "interface/src/migration.js",
     "interface/src/components/StartupTour.jsx",
     "interface/src/components/PassThroughHelp.jsx",
     "interface/src/tour.js",

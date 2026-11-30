@@ -17,6 +17,7 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: interface/package-lock.json
+      - run: python3 scripts/generate_identities.py --check
       - run: npm ci --ignore-scripts
         working-directory: interface
       - run: npm test && npm run format:check && npm run build

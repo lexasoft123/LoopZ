@@ -1,23 +1,31 @@
 """Verified routing-package and guarded initial-activation transaction primitives."""
 
+import loopz_identities as loopz_id
+
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import plistlib
 
-from engine_location import ENGINE_TARGET
+from engine_location import lazy_installed_engine_path
 from install_transaction import FileTransaction, check_ancestors, compatible_driver, files
-from prepare_routing_install import COMPONENTS, SERVICE, stable_requirement, component_identities
+from prepare_routing_install import (
+    COMPONENTS,
+    SERVICE,
+    component_identities,
+    peer_requirement,
+    stable_requirement,
+)
 
-TEAM = "USJ7H3X44X"
+TEAM = loopz_id.TEAM_ID
 SUPPORT = Path("/Library/Application Support/LoopZ")
-DAEMON = "com.lexasoft.loopz.routing.plist"
-AGENT = "com.lexasoft.loopz.engine.plist"
+DAEMON = loopz_id.LAUNCHD_PLISTS_ROUTING_DAEMON
+AGENT = loopz_id.LAUNCHD_PLISTS_ENGINE_LEGACY_AGENT
 NAMES = (*COMPONENTS, "routing-service.json", DAEMON, AGENT)
 TARGETS = {name: SUPPORT / name for name in NAMES}
 TARGETS.update(
     {
-        "LoopZ Engine.app": ENGINE_TARGET,
+        "LoopZ Engine.app": lazy_installed_engine_path(),
         "LoopZRoutingAudio.driver": Path("/Library/Audio/Plug-Ins/HAL/LoopZRoutingAudio.driver"),
         "loopz-probe": SUPPORT / "routing/loopz-probe",
         DAEMON: Path("/Library/LaunchDaemons") / DAEMON,
@@ -84,7 +92,7 @@ def verify_package(stage, verify_code, expected_manifest=None, *, legacy_slot=Fa
         raise ValueError("Helper and driver broker trust pins differ")
     if json.loads(pin_bytes) != {
         "protocol": 2,
-        "brokerRequirement": stable_requirement(COMPONENTS["loopz-routing-broker"], TEAM),
+        "brokerRequirement": peer_requirement(COMPONENTS["loopz-routing-broker"], TEAM),
     }:
         raise ValueError("Routing broker pin does not match the expected publisher")
     document = manifest.get("documentPath")
@@ -92,11 +100,11 @@ def verify_package(stage, verify_code, expected_manifest=None, *, legacy_slot=Fa
         raise ValueError("Invalid routing document location")
     daemon = plistlib.loads((stage / DAEMON).read_bytes())
     expected = {
-        "Label": "com.lexasoft.loopz.routing",
+        "Label": loopz_id.LAUNCHD_LABELS_ROUTING_DAEMON,
         "ProgramArguments": [
             str(TARGETS["loopz-routing-broker"]),
             "--engine-requirement",
-            stable_requirement(COMPONENTS["LoopZ Engine.app"], TEAM),
+            peer_requirement(COMPONENTS["LoopZ Engine.app"], TEAM),
         ],
         "MachServices": {SERVICE: True},
         "KeepAlive": True,
@@ -108,7 +116,7 @@ def verify_package(stage, verify_code, expected_manifest=None, *, legacy_slot=Fa
         raise ValueError("Routing root job differs from the fixed signed-component policy")
     agent = plistlib.loads((stage / AGENT).read_bytes())
     if agent != {
-        "Label": "com.lexasoft.loopz.engine",
+        "Label": loopz_id.LAUNCHD_LABELS_ENGINE_LEGACY_AGENT,
         "KeepAlive": True,
         "RunAtLoad": True,
         "ProcessType": "Interactive",
@@ -124,7 +132,7 @@ def verify_package(stage, verify_code, expected_manifest=None, *, legacy_slot=Fa
     if info.get("AudioServerPlugIn_MachServices") != [SERVICE]:
         raise ValueError("Routing driver does not declare its broker Mach service")
     if legacy_slot and (
-        info.get("CFBundleIdentifier") != "com.lexasoft.loopz.driver"
+        info.get("CFBundleIdentifier") != loopz_id.BUNDLES_DRIVER_COMBINED
         or info.get("CFBundleExecutable") != "LoopZAudio"
         or info.get("CFPlugInFactories")
         != {"F2F8AC9D-AE84-4550-955C-E35A027F56B2": "LoopZAudio_Create"}

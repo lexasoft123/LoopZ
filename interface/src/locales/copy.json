@@ -18,6 +18,11 @@
     "Redo": ["Повторить", "重做"],
     "Done": ["Готово", "完成"],
     "Cancel": ["Отмена", "取消"],
+    "Start over": ["Начать заново", "重新开始"],
+    "LoopZ is still working. You can check the logs.": [
+        "LoopZ продолжает работу. Можно проверить журналы.",
+        "LoopZ 仍在运行。您可以查看日志。"
+    ],
     "Delete": ["Удалить", "删除"],
     "Disabled": ["Выключено", "已停用"],
     "Connected": ["Подключено", "已连接"],
@@ -303,10 +308,6 @@
         "Установка аудиокомпонентов…",
         "正在安装音频组件…"
     ],
-    "Install the driver and background service once. macOS will ask for administrator authorization.": [
-        "Установите драйвер и фоновую службу один раз. macOS запросит права администратора.",
-        "只需安装一次驱动和后台服务。macOS 将请求管理员授权。"
-    ],
     "Audio setup could not finish.": [
         "Не удалось завершить настройку звука.",
         "无法完成音频设置。"
@@ -342,19 +343,11 @@
         "Переместите полный комплект LoopZ в «Программы» для обслуживания аудиокомпонентов.",
         "将完整的 LoopZ 下载移到“应用程序”以维护音频组件。"
     ],
-    "Maintenance briefly stops LoopZ routing, then restores your saved mixes. Close apps using LoopZ audio before continuing. macOS will ask for administrator authorization.": [
-        "Обслуживание ненадолго остановит маршрутизацию LoopZ, затем восстановит сохранённые миксы. Закройте приложения, использующие звук LoopZ. macOS запросит права администратора.",
-        "维护会短暂停止 LoopZ 路由，然后恢复保存的混音。继续前请关闭使用 LoopZ 音频的应用。macOS 将请求管理员授权。"
-    ],
-    "Allow LoopZ in System Settings → General → Login Items & Extensions, then try again.": [
-        "Разрешите LoopZ в «Системные настройки → Основные → Объекты входа и расширения» и повторите попытку.",
-        "在“系统设置 → 通用 → 登录项与扩展”中允许 LoopZ，然后重试。"
+    "Allow LoopZ in System Settings → General → Login Items & Extensions. Setup continues automatically once you do.": [
+        "Разрешите LoopZ в «Системные настройки → Основные → Объекты входа и расширения». Настройка продолжится автоматически.",
+        "在“系统设置 → 通用 → 登录项与扩展”中允许 LoopZ。允许后将自动继续设置。"
     ],
     "Finish audio setup": ["Завершить настройку звука", "完成音频设置"],
-    "Audio components installed. Choose Finish audio setup to activate the driver.": [
-        "Аудиокомпоненты установлены. Выберите «Завершить настройку звука», чтобы активировать драйвер.",
-        "音频组件已安装。选择“完成音频设置”以激活驱动。"
-    ],
     "Activating the driver briefly interrupts audio in other apps. Your saved mixes and audio selections will be restored.": [
         "Активация драйвера ненадолго прервёт звук в других приложениях. Сохранённые миксы и выбранные аудиоустройства будут восстановлены.",
         "激活驱动会短暂停止其他应用的音频。保存的混音和音频设备选择将会恢复。"
@@ -558,10 +551,6 @@
         "Эта копия LoopZ неполная. Скачайте полный выпуск LoopZ и замените эту копию.",
         "此 LoopZ 副本不完整。请下载完整的 LoopZ 发行版并替换此副本。"
     ],
-    "This older LoopZ audio installation must be removed before audio setup can continue. Contact support for help preserving your audio setup.": [
-        "Прежде чем продолжить настройку аудио, нужно удалить старую установку LoopZ. Обратитесь в поддержку, чтобы сохранить настройки аудио.",
-        "必须先移除旧版 LoopZ 音频安装才能继续设置。请联系支持以保留音频设置。"
-    ],
     "LoopZ Engine is missing or damaged. Use Install audio components or Repair audio in Settings.": [
         "LoopZ Engine отсутствует или повреждён. Выберите «Установить аудиокомпоненты» или «Восстановить аудио» в настройках.",
         "LoopZ Engine 缺失或损坏。请在设置中选择“安装音频组件”或“修复音频”。"
@@ -582,5 +571,526 @@
     "This separate routing driver layout cannot be maintained in-app. Contact support before changing audio components.": [
         "Эту схему с отдельным драйвером маршрутизации нельзя обслуживать в приложении. Обратитесь в поддержку перед изменением аудиокомпонентов.",
         "此独立路由驱动布局无法在应用内维护。更改音频组件前请联系支持。"
-    ]
+    ],
+    "LoopZ keeps using the current audio engine for this setup. You do not need to do anything.": [
+        "Для этой настройки LoopZ продолжает использовать текущий аудиодвижок. Ничего делать не нужно.",
+        "LoopZ 会继续为此配置使用当前音频引擎。您无需进行任何操作。"
+    ],
+    "Install the driver and background service once. Allow LoopZ in System Settings → General → Login Items & Extensions if asked. macOS may request a password.": [
+        "Установите драйвер и фоновую службу один раз. При необходимости разрешите LoopZ в «Системные настройки → Основные → Объекты входа и расширения». macOS может запросить пароль.",
+        "只需安装一次驱动和后台服务。如有提示，请在“系统设置 → 通用 → 登录项与扩展”中允许 LoopZ。macOS 可能会要求输入密码。"
+    ],
+    "Maintenance briefly stops LoopZ routing, then restores your saved mixes. Close apps using LoopZ audio before continuing. Allow LoopZ in System Settings → General → Login Items & Extensions if asked. macOS may request a password.": [
+        "Обслуживание ненадолго остановит маршрутизацию LoopZ, затем восстановит сохранённые миксы. Закройте приложения, использующие звук LoopZ. При необходимости разрешите LoopZ в «Системные настройки → Основные → Объекты входа и расширения». macOS может запросить пароль.",
+        "维护会短暂停止 LoopZ 路由，然后恢复保存的混音。继续前请关闭使用 LoopZ 音频的应用。如有提示，请在“系统设置 → 通用 → 登录项与扩展”中允许 LoopZ。macOS 可能会要求输入密码。"
+    ],
+    "Audio components are installed. Choose Finish audio setup to activate the driver. Sound in other apps pauses briefly, then your saved mixes and audio selections are restored.": [
+        "Аудиокомпоненты установлены. Выберите «Завершить настройку звука», чтобы активировать драйвер. Звук в других приложениях ненадолго прервётся, затем сохранённые миксы и выбранные аудиоустройства будут восстановлены.",
+        "音频组件已安装。选择“完成音频设置”以激活驱动。其他应用的声音将短暂停止，随后恢复保存的混音和音频设备选择。"
+    ],
+    "Audio components are installed. Open Settings and choose Finish audio setup. Sound in other apps pauses briefly.": [
+        "Аудиокомпоненты установлены. Откройте настройки и выберите «Завершить настройку звука». Звук в других приложениях ненадолго прервётся.",
+        "音频组件已安装。打开设置并选择“完成音频设置”。其他应用的声音将短暂停止。"
+    ],
+    "The audio setup helper could not start. Open Login Items & Extensions, turn LoopZ off and on, then retry.": [
+        "Не удалось запустить помощник настройки звука. Откройте «Объекты входа и расширения», выключите и снова включите LoopZ, затем повторите попытку.",
+        "无法启动音频设置助手。打开“登录项与扩展”，关闭并重新开启 LoopZ，然后重试。"
+    ],
+    "Checking audio setup helper…": [
+        "Проверка помощника настройки звука…",
+        "正在检查音频设置助手…"
+    ],
+    "Audio maintenance did not finish responding. It may still be running. Wait, then check audio setup before retrying.": [
+        "Обслуживание звука не вернуло результат и может ещё выполняться. Подождите, затем проверьте настройку звука перед повторной попыткой.",
+        "音频维护未返回结果，可能仍在运行。请稍候，检查音频设置后再重试。"
+    ],
+    "The audio helper is still stopping. Retry shortly.": [
+        "Помощник настройки звука ещё останавливается. Повторите попытку чуть позже.",
+        "音频助手仍在停止。请稍后重试。"
+    ],
+    "The audio update could not finish and was undone. Your previous audio components are still installed. Choose Repair audio to try again.": [
+        "Обновление аудио не завершилось и было отменено. Предыдущие аудиокомпоненты остались на месте. Выберите «Восстановить аудио», чтобы повторить попытку.",
+        "音频更新未能完成，已撤销。原有音频组件仍然保留。请选择“修复音频”以重试。"
+    ],
+    "Input and output devices could not be refreshed. Reconnect the device or retry audio connection.": [
+        "Не удалось обновить список устройств ввода и вывода. Переподключите устройство или повторите подключение аудио.",
+        "无法刷新输入和输出设备。请重新连接设备或重试音频连接。"
+    ],
+    "Audio setup details": ["Сведения о настройке аудио", "音频设置详情"],
+    "Application capture keeps the current Engine location until migration can preserve its macOS permissions.": [
+        "Для захвата звука приложений сохраняется текущее расположение Engine, пока перенос не сможет сохранить разрешения macOS.",
+        "在迁移能够保留 macOS 权限之前，应用音频捕获将继续使用当前 Engine 位置。"
+    ],
+    "Some audio devices could not be refreshed. Retrying automatically.": [
+        "Не удалось обновить сведения о некоторых аудиоустройствах. Попытка будет повторена автоматически.",
+        "部分音频设备无法刷新。正在自动重试。"
+    ],
+    "The audio update still needs activation. Choose Finish audio setup to complete it. Sound in other apps pauses briefly, then your saved mixes and audio selections are restored.": [
+        "Для завершения обновления аудио требуется активация. Выберите «Завершить настройку звука». Звук в других приложениях ненадолго прервётся, затем сохранённые миксы и выбранные аудиоустройства будут восстановлены.",
+        "音频更新仍需激活。请选择“完成音频设置”。其他应用的声音将短暂停止，随后恢复保存的混音和音频设备选择。"
+    ],
+    "The audio components were not replaced. Choose Repair audio to try again.": [
+        "Аудиокомпоненты не были заменены. Выберите «Восстановить аудио», чтобы повторить попытку.",
+        "音频组件未被替换。请选择“修复音频”以重试。"
+    ],
+    "The audio update was undone because an audio permission changed. Open System Settings > Privacy & Security, check LoopZ permissions, then choose Repair audio.": [
+        "Обновление аудио отменено из-за изменения разрешений. Откройте «Системные настройки > Конфиденциальность и безопасность», проверьте разрешения LoopZ, затем выберите «Восстановить аудио».",
+        "音频更新因权限发生变化而撤销。请打开“系统设置 > 隐私与安全性”，检查 LoopZ 权限，然后选择“修复音频”。"
+    ],
+    "Audio maintenance could not finish. Choose Repair audio to try again.": [
+        "Не удалось завершить обслуживание аудио. Выберите «Восстановить аудио», чтобы повторить попытку.",
+        "音频维护未能完成。请选择“修复音频”以重试。"
+    ],
+    "Waiting to retry the saved hardware buffer": [
+        "Ожидание повторной попытки применить сохранённый размер аппаратного буфера",
+        "正在等待重试已保存的硬件缓冲区设置"
+    ],
+    "App logs": ["Журнал приложения", "应用日志"],
+    "Open app logs": ["Открыть журнал", "打开应用日志"],
+    "Show logs": ["Показать журнал", "查看日志"],
+    "What LoopZ, its audio engine and setup helper did, in order. Open this to find out why something did not work.": [
+        "Что делали LoopZ, его аудиодвижок и помощник установки, по порядку. Откройте, чтобы выяснить, почему что-то не сработало.",
+        "LoopZ、其音频引擎和安装助手按顺序做了什么。如果某项操作没有生效，请打开查看原因。"
+    ],
+    "Which launch": ["Какой запуск", "哪次启动"],
+    "This launch (live)": ["Этот запуск (онлайн)", "本次启动（实时）"],
+    "{n} lines": ["Строк: {n}", "{n} 行"],
+    "Showing the last {shown} of {total} lines": [
+        "Показаны последние {shown} из {total} строк",
+        "显示最后 {shown} 行，共 {total} 行"
+    ],
+    "Copy all": ["Копировать всё", "全部复制"],
+    "Copied": ["Скопировано", "已复制"],
+    "Save to file…": ["Сохранить в файл…", "保存到文件…"],
+    "Close": ["Закрыть", "关闭"],
+    "Loading…": ["Загрузка…", "正在加载…"],
+    "Nothing has been logged yet.": ["Пока ничего не записано.", "尚无记录。"],
+    "Saved to {path}": ["Сохранено: {path}", "已保存到 {path}"],
+    "The log could not be saved.": [
+        "Не удалось сохранить журнал.",
+        "无法保存日志。"
+    ],
+    "That launch's log is no longer kept.": [
+        "Журнал этого запуска больше не хранится.",
+        "不再保留该次启动的日志。"
+    ],
+    "Copies every row shown, each with its full UTC time and level as saved in the log file. Hover a row to see them.": [
+        "Копирует все показанные строки с полным временем UTC и уровнем, как в файле журнала. Наведите на строку, чтобы их увидеть.",
+        "复制显示的每一行，附带日志文件中的完整 UTC 时间和级别。将鼠标悬停在行上即可查看。"
+    ],
+    "Logs": ["Журнал", "日志"],
+    "Logs: what LoopZ, its audio engine and setup helper did": [
+        "Журнал: что делали LoopZ, его аудиодвижок и помощник установки",
+        "日志：LoopZ、其音频引擎和安装助手做了什么"
+    ],
+    "Finish updating LoopZ": ["Завершите обновление LoopZ", "完成 LoopZ 更新"],
+    "Finish updating LoopZ. Your audio keeps playing with the previous version until you do.": [
+        "Завершите обновление LoopZ. Пока вы этого не сделаете, звук продолжает работать на предыдущей версии.",
+        "请完成 LoopZ 更新。在此之前，音频会继续由旧版本处理。"
+    ],
+    "LoopZ has a new app identity. Updating replaces its background audio components.": [
+        "У LoopZ новая идентичность приложения. При обновлении будут заменены его фоновые аудиокомпоненты.",
+        "LoopZ 使用了新的应用标识。更新会替换其后台音频组件。"
+    ],
+    "macOS will ask again for microphone and app audio access. Your earlier choices cannot be carried over.": [
+        "macOS снова запросит доступ к микрофону и звуку приложений. Ваш прежний выбор перенести нельзя.",
+        "macOS 会再次请求麦克风和应用音频的访问权限。你之前的选择无法沿用。"
+    ],
+    "macOS may ask you to allow LoopZ in Login Items.": [
+        "macOS может попросить вас разрешить LoopZ в пунктах входа.",
+        "macOS 可能会要求你在“登录项”中允许 LoopZ。"
+    ],
+    "We could not read your previous setting.": [
+        "Не удалось прочитать ваш прежний параметр.",
+        "我们无法读取你之前的设置。"
+    ],
+    "Select your LoopZ devices again in apps such as Zoom or OBS after the update.": [
+        "После обновления снова выберите устройства LoopZ в приложениях, например Zoom или OBS.",
+        "更新后，请在 Zoom 或 OBS 等应用中重新选择你的 LoopZ 设备。"
+    ],
+    "Other accounts on this Mac need to open LoopZ once to finish the update. LoopZ will not start at login for them until then.": [
+        "Другим учётным записям на этом Mac нужно один раз открыть LoopZ, чтобы завершить обновление. До этого LoopZ не будет запускаться для них при входе.",
+        "此 Mac 上的其他账户需要打开一次 LoopZ 才能完成更新。在此之前，LoopZ 不会在他们登录时启动。"
+    ],
+    "Sign out of {names} or quit LoopZ there, then try again.": [
+        "Выйдите из учётной записи {names} или закройте там LoopZ, затем повторите попытку.",
+        "请退出 {names} 的登录，或在那里退出 LoopZ，然后重试。"
+    ],
+    "Allow LoopZ Engine to use the microphone to continue.": [
+        "Чтобы продолжить, разрешите LoopZ Engine использовать микрофон.",
+        "请允许 LoopZ Engine 使用麦克风以继续。"
+    ],
+    "Allow LoopZ Engine to use app audio to continue.": [
+        "Чтобы продолжить, разрешите LoopZ Engine использовать звук приложений.",
+        "请允许 LoopZ Engine 使用应用音频以继续。"
+    ],
+    "Reload audio to finish. Sound from all apps pauses briefly.": [
+        "Перезагрузите аудио, чтобы завершить. Звук всех приложений ненадолго прервётся.",
+        "重新加载音频以完成。所有应用的声音会短暂暂停。"
+    ],
+    "Allow LoopZ in Login Items to start it at login.": [
+        "Разрешите LoopZ в пунктах входа, чтобы он запускался при входе.",
+        "请在“登录项”中允许 LoopZ，以便登录时启动。"
+    ],
+    "macOS could not add LoopZ to Login Items. You can turn it on later in Settings.": [
+        "macOS не удалось добавить LoopZ в пункты входа. Вы можете включить это позже в настройках.",
+        "macOS 无法将 LoopZ 添加到登录项。你可以稍后在“设置”中开启。"
+    ],
+    "Finish the update for this account.": [
+        "Завершите обновление для этой учётной записи.",
+        "请为此账户完成更新。"
+    ],
+    "An update was interrupted. Recover to continue.": [
+        "Обновление было прервано. Выполните восстановление, чтобы продолжить.",
+        "更新被中断。请恢复以继续。"
+    ],
+    "The update did not finish. LoopZ restored the previous version. Nothing was lost.": [
+        "Обновление не завершилось. LoopZ восстановил предыдущую версию. Ничего не потеряно.",
+        "更新未能完成。LoopZ 已恢复到之前的版本。没有任何内容丢失。"
+    ],
+    "LoopZ Engine was not allowed to use the microphone, so LoopZ restored the previous version.": [
+        "LoopZ Engine не получил разрешения использовать микрофон, поэтому LoopZ восстановил предыдущую версию.",
+        "LoopZ Engine 未获准使用麦克风，因此 LoopZ 已恢复到之前的版本。"
+    ],
+    "LoopZ Engine was not allowed to use app audio, so LoopZ restored the previous version.": [
+        "LoopZ Engine не получил разрешения использовать звук приложений, поэтому LoopZ восстановил предыдущую версию.",
+        "LoopZ Engine 未获准使用应用音频，因此 LoopZ 已恢复到之前的版本。"
+    ],
+    "The previous LoopZ Engine is missing, so there is no earlier version to return to. Your mixes are kept.": [
+        "Предыдущий LoopZ Engine отсутствует, поэтому вернуться к прежней версии нельзя. Ваши миксы сохранены.",
+        "之前的 LoopZ Engine 已缺失，因此无法返回更早的版本。你的混音已保留。"
+    ],
+    "The previous audio components changed. Reinstall LoopZ before finishing setup.": [
+        "Предыдущие аудиокомпоненты изменились. Переустановите LoopZ, прежде чем завершать настройку.",
+        "之前的音频组件已发生变化。请先重新安装 LoopZ，再完成设置。"
+    ],
+    "An earlier update is unfinished and could not be recovered here.": [
+        "Предыдущее обновление не завершено, и восстановить его здесь не удалось.",
+        "之前的更新尚未完成，且无法在此处恢复。"
+    ],
+    "LoopZ could not verify the installed audio components. Remove them and install again.": [
+        "LoopZ не удалось проверить установленные аудиокомпоненты. Удалите их и установите заново.",
+        "LoopZ 无法验证已安装的音频组件。请将其移除后重新安装。"
+    ],
+    "An old LoopZ background item is still registered. LoopZ will retry.": [
+        "Старый фоновый элемент LoopZ всё ещё зарегистрирован. LoopZ повторит попытку.",
+        "旧的 LoopZ 后台项目仍处于注册状态。LoopZ 会重试。"
+    ],
+    "Some settings could not be restored. Open LoopZ again to retry.": [
+        "Некоторые настройки не удалось восстановить. Откройте LoopZ снова, чтобы повторить.",
+        "部分设置无法恢复。请重新打开 LoopZ 以重试。"
+    ],
+    "LoopZ kept a copy of a mix you changed during the update: {path}.": [
+        "LoopZ сохранил копию микса, который вы изменили во время обновления: {path}.",
+        "LoopZ 保留了你在更新期间修改的混音副本：{path}。"
+    ],
+    "LoopZ is up to date.": ["LoopZ обновлён.", "LoopZ 已是最新版本。"],
+    "Microphone": ["Микрофон", "麦克风"],
+    "App audio": ["Звук приложений", "应用音频"],
+    "Allowed": ["Разрешено", "已允许"],
+    "Not asked yet": ["Ещё не запрашивалось", "尚未请求"],
+    "Allow the setup helper": ["Разрешить помощник настройки", "允许设置助手"],
+    "Prepare this account": ["Подготовить эту учётную запись", "准备此账户"],
+    "Set up start at login": ["Настроить запуск при входе", "设置登录时启动"],
+    "Check access": ["Проверить доступ", "检查访问权限"],
+    "Replace audio components": ["Заменить аудиокомпоненты", "替换音频组件"],
+    "Remove old items": ["Удалить старые элементы", "移除旧项目"],
+    "Restore previous version": [
+        "Восстановить предыдущую версию",
+        "恢复之前的版本"
+    ],
+    "Not started": ["Не начато", "未开始"],
+    "In progress": ["Выполняется", "进行中"],
+    "Waiting for you": ["Ждёт вашего выбора", "等待你的操作"],
+    "Blocked": ["Заблокировано", "已阻止"],
+    "Needs approval": ["Требуется разрешение", "需要批准"],
+    "Skipped": ["Пропущено", "已跳过"],
+    "Needs attention": ["Требует внимания", "需要注意"],
+    "Update steps": ["Шаги обновления", "更新步骤"],
+    "Continue": ["Продолжить", "继续"],
+    "Update LoopZ": ["Обновить LoopZ", "更新 LoopZ"],
+    "LoopZ could not reach LoopZ Engine.": [
+        "LoopZ не удалось связаться с LoopZ Engine.",
+        "LoopZ 无法连接 LoopZ Engine。"
+    ],
+    "The request timed out before macOS answered.": [
+        "Запрос истёк до ответа macOS.",
+        "在 macOS 回应之前请求已超时。"
+    ],
+    "LoopZ could not confirm the answer.": [
+        "LoopZ не удалось подтвердить ответ.",
+        "LoopZ 无法确认结果。"
+    ],
+    "Retry": ["Повторить", "重试"],
+    "Recover": ["Восстановить", "恢复"],
+    "Try again": ["Повторить попытку", "重试"],
+    "Check again": ["Проверить снова", "再次检查"],
+    "Check microphone again": ["Проверить микрофон снова", "再次检查麦克风"],
+    "Check app audio again": [
+        "Проверить звук приложений снова",
+        "再次检查应用音频"
+    ],
+    "macOS has this blocked for LoopZ Engine. Allow it in System Settings → Privacy & Security → Microphone, or skip for now.": [
+        "macOS запретила это для LoopZ Engine. Разрешите доступ в «Системных настройках» → «Конфиденциальность и безопасность» → «Микрофон» или пропустите пока.",
+        "macOS 已阻止 LoopZ Engine 使用此项。请在“系统设置”→“隐私与安全性”→“麦克风”中允许，或暂时跳过。"
+    ],
+    "macOS has this blocked for LoopZ Engine. Allow it in System Settings → Privacy & Security → System Audio Recording, or skip for now.": [
+        "macOS запретила это для LoopZ Engine. Разрешите доступ в «Системных настройках» → «Конфиденциальность и безопасность» → «Запись системного звука» или пропустите пока.",
+        "macOS 已阻止 LoopZ Engine 使用此项。请在“系统设置”→“隐私与安全性”→“系统音频录制”中允许，或暂时跳过。"
+    ],
+    "Allow the LoopZ setup helper in System Settings, then continue.": [
+        "Разрешите помощник настройки LoopZ в системных настройках, затем продолжите.",
+        "请在“系统设置”中允许 LoopZ 设置助手，然后继续。"
+    ],
+    "LoopZ could not finish the update. Show logs for details.": [
+        "LoopZ не удалось завершить обновление. Подробности смотрите в журнале.",
+        "LoopZ 无法完成更新。详情请查看日志。"
+    ],
+    "An unreadable update record was set aside. You can start the update again.": [
+        "Нечитаемая запись обновления отложена. Вы можете начать обновление заново.",
+        "无法读取的更新记录已被搁置。你可以重新开始更新。"
+    ],
+    "The update was applied, but LoopZ has not confirmed it yet. Continue to check again.": [
+        "Обновление применено, но LoopZ пока не подтвердил его. Нажмите «Продолжить», чтобы проверить снова.",
+        "更新已应用，但 LoopZ 尚未确认。请继续以再次检查。"
+    ],
+    "Start LoopZ at login.": [
+        "Запускать LoopZ при входе.",
+        "登录时启动 LoopZ。"
+    ],
+    "another account": ["другой учётной записи", "另一个账户"],
+    "{names} and another account": [
+        "{names} и другой учётной записи",
+        "{names} 和另一个账户"
+    ],
+    "LoopZ could not find the record of the interrupted update. Quit LoopZ and open it again to continue.": [
+        "LoopZ не нашёл запись о прерванном обновлении. Закройте LoopZ и откройте его снова, чтобы продолжить.",
+        "LoopZ 找不到被中断更新的记录。请退出 LoopZ 并重新打开以继续。"
+    ],
+    "If you skip, microphone sources stay silent until you allow LoopZ Engine in Privacy settings.": [
+        "Если пропустить, источники с микрофона останутся без звука, пока вы не разрешите LoopZ Engine в настройках конфиденциальности.",
+        "如果跳过，在你于“隐私”设置中允许 LoopZ Engine 之前，麦克风音源将保持静音。"
+    ],
+    "If you skip, app audio sources stay silent until you allow LoopZ Engine in Privacy settings.": [
+        "Если пропустить, источники звука приложений останутся без звука, пока вы не разрешите LoopZ Engine в настройках конфиденциальности.",
+        "如果跳过，在你于“隐私”设置中允许 LoopZ Engine 之前，应用音频音源将保持静音。"
+    ],
+    "Not allowed": ["Не разрешено", "未允许"],
+    "Couldn't verify": ["Не удалось проверить", "无法验证"],
+    "Allow": ["Разрешить", "允许"],
+    "Skip for now": ["Пропустить", "暂时跳过"],
+    "Keep it off": ["Оставить выключенным", "保持关闭"],
+    "Reload audio": ["Перезагрузить аудио", "重新加载音频"],
+    "Allow microphone": ["Разрешить микрофон", "允许麦克风"],
+    "Try microphone again": ["Повторить попытку для микрофона", "重试麦克风"],
+    "Skip microphone for now": ["Пока пропустить микрофон", "暂时跳过麦克风"],
+    "Open microphone privacy settings": [
+        "Открыть настройки приватности микрофона",
+        "打开麦克风隐私设置"
+    ],
+    "Allow app audio": ["Разрешить звук приложений", "允许应用音频"],
+    "Try app audio again": [
+        "Повторить попытку для звука приложений",
+        "重试应用音频"
+    ],
+    "Skip app audio for now": [
+        "Пока пропустить звук приложений",
+        "暂时跳过应用音频"
+    ],
+    "Open app audio privacy settings": [
+        "Открыть настройки приватности звука приложений",
+        "打开应用音频隐私设置"
+    ],
+    "Your audio workspace": ["Ваше звуковое пространство", "您的音频工作区"],
+    "Connecting to LoopZ": ["Подключение к LoopZ", "正在连接 LoopZ"],
+    "The background engine is still starting.": [
+        "Фоновый аудиодвижок ещё запускается.",
+        "后台音频引擎仍在启动。"
+    ],
+    "Another engine job occupies LoopZ’s session. Quit that session before starting this one.": [
+        "Сеанс LoopZ занят другой задачей движка. Завершите тот сеанс, прежде чем запускать этот.",
+        "另一个引擎任务占用了 LoopZ 的会话。请先退出该会话，再启动此会话。"
+    ],
+    "Routing is provided by a separate Engine session.": [
+        "Маршрутизацию обеспечивает отдельный сеанс Engine.",
+        "路由由单独的 Engine 会话提供。"
+    ],
+    "Start over is unavailable while the update is interrupted.": [
+        "Начать заново нельзя, пока обновление прервано.",
+        "更新中断期间无法重新开始。"
+    ],
+    "LoopZ could not read what it saved for this update. Start over to try again.": [
+        "LoopZ не удалось прочитать сохранённые данные этого обновления. Нажмите «Начать заново», чтобы повторить попытку.",
+        "LoopZ 无法读取为此次更新保存的数据。请选择“重新开始”重试。"
+    ],
+    "LoopZ cleaned up an earlier update that did not finish. Nothing was lost. Continue to update LoopZ.": [
+        "LoopZ убрал следы прошлого незавершённого обновления. Ничего не потеряно. Нажмите «Продолжить», чтобы обновить LoopZ.",
+        "LoopZ 已清理上一次未完成的更新，没有丢失任何内容。继续以更新 LoopZ。"
+    ],
+    "Skipped. Microphone sources stay silent until you allow LoopZ Engine in System Settings → Privacy & Security → Microphone.": [
+        "Пропущено. Источники с микрофона останутся без звука, пока вы не разрешите LoopZ Engine в «Системных настройках» → «Конфиденциальность и безопасность» → «Микрофон».",
+        "已跳过。在“系统设置”→“隐私与安全性”→“麦克风”中允许 LoopZ Engine 之前，麦克风音源将保持静音。"
+    ],
+    "Skipped. App audio sources stay silent until you allow LoopZ Engine in System Settings → Privacy & Security → System Audio Recording.": [
+        "Пропущено. Источники звука приложений останутся без звука, пока вы не разрешите LoopZ Engine в «Системных настройках» → «Конфиденциальность и безопасность» → «Запись системного звука».",
+        "已跳过。在“系统设置”→“隐私与安全性”→“系统音频录制”中允许 LoopZ Engine 之前，应用音频音源将保持静音。"
+    ],
+    "The update could not finish, so LoopZ put the previous version back. Reload audio once more to restore it. Sound from all apps pauses briefly.": [
+        "Обновление не удалось завершить, поэтому LoopZ вернул предыдущую версию. Перезагрузите аудио ещё раз, чтобы восстановить её. Звук всех приложений ненадолго прервётся.",
+        "更新未能完成，LoopZ 已恢复之前的版本。请再次重新加载音频以完成恢复。所有应用的声音会短暂暂停。"
+    ],
+    "Updating audio components. This can take up to a minute.": [
+        "Обновляем аудиокомпоненты. Это может занять до минуты.",
+        "正在更新音频组件，可能需要一分钟左右。"
+    ],
+    "Reloading audio. Sound from all apps pauses for a moment, and it can take a few minutes on some Macs.": [
+        "Перезагружаем аудио. Звук всех приложений на время прервётся. На некоторых Mac это может занять несколько минут.",
+        "正在重新加载音频。所有应用的声音会暂停片刻，在某些 Mac 上可能需要几分钟。"
+    ],
+    "Restoring the previous version.": [
+        "Восстанавливаем предыдущую версию.",
+        "正在恢复之前的版本。"
+    ],
+    "LoopZ reloaded audio but still could not finish the update. Show logs for details.": [
+        "LoopZ перезагрузил аудио, но всё ещё не смог завершить обновление. Подробности — в журналах.",
+        "LoopZ 已重新加载音频，但仍无法完成更新。详情请查看日志。"
+    ],
+    "Your choices are kept. Select Update LoopZ to try again.": [
+        "Ваш выбор сохранён. Нажмите «Обновить LoopZ», чтобы попробовать снова.",
+        "你的选择已保留。选择“更新 LoopZ”以重试。"
+    ],
+    "Retry and reload": ["Повторить с перезагрузкой", "重试并重新加载"],
+    "Restore and reload": ["Восстановить с перезагрузкой", "恢复并重新加载"],
+    "LoopZ could not confirm access to your audio sources.": [
+        "LoopZ не смог подтвердить доступ к вашим источникам звука.",
+        "LoopZ 无法确认能否访问你的音源。"
+    ],
+    "Your saved audio connections did not reconnect in time.": [
+        "Сохранённые аудиоподключения не успели восстановиться.",
+        "保存的音频连接未能及时恢复。"
+    ],
+    "macOS did not make the updated audio components ready in time.": [
+        "macOS не успела подготовить обновлённые аудиокомпоненты.",
+        "macOS 未能及时准备好更新后的音频组件。"
+    ],
+    "LoopZ could not confirm that the updated audio components were ready. Show logs for the cause.": [
+        "LoopZ не смог подтвердить готовность обновлённых аудиокомпонентов. Причина указана в журналах.",
+        "LoopZ 无法确认更新后的音频组件是否已就绪。请查看日志了解原因。"
+    ],
+    "Removing old background items.": [
+        "Удаляем старые фоновые объекты.",
+        "正在移除旧的后台项目。"
+    ],
+    "LoopZ is updated.": ["LoopZ обновлён.", "LoopZ 已更新。"],
+    "LoopZ is updated, but start at login is not ready. Try again or keep it off.": [
+        "LoopZ обновлён, но запуск при входе ещё не настроен. Попробуйте снова или оставьте его выключенным.",
+        "LoopZ 已更新，但登录时启动尚未就绪。请重试或保持关闭。"
+    ],
+    "LoopZ could not finish setup. Try again or show the logs.": [
+        "LoopZ не смог завершить настройку. Попробуйте снова или откройте журнал.",
+        "LoopZ 无法完成设置。请重试或查看日志。"
+    ],
+    "An old LoopZ item may still be listed in System Settings > General > Login Items & Extensions. You can turn it off.": [
+        "В «Системных настройках» > «Основные» > «Объекты входа и расширения» может остаться старый объект LoopZ. Его можно выключить.",
+        "“系统设置” > “通用” > “登录项与扩展”中可能仍列有旧的 LoopZ 项目。你可以将其关闭。"
+    ],
+    "Audio was too slow to start. Nothing was changed. Try again in a few minutes.": [
+        "Звук запускался слишком долго. Ничего не изменилось. Повторите попытку через несколько минут.",
+        "音频启动时间过长。未作任何更改。请过几分钟重试。"
+    ],
+    "Your Mac's default sound devices may have changed; check Sound settings.": [
+        "Устройства звука по умолчанию на Mac могли измениться. Проверьте настройки звука.",
+        "Mac 的默认声音设备可能已更改；请检查声音设置。"
+    ],
+    "Audio was too slow to start. Try again in a few minutes.": [
+        "Звук запускался слишком долго. Повторите попытку через несколько минут.",
+        "音频启动时间过长。请过几分钟重试。"
+    ],
+    "The update stopped twice. Show logs for help.": [
+        "Обновление остановилось дважды. Откройте журнал для диагностики.",
+        "更新已停止两次。请查看日志以获取帮助。"
+    ],
+    "The previous version of LoopZ was put back. Your mixes were kept. You can try the update again.": [
+        "Предыдущая версия LoopZ восстановлена. Ваши миксы сохранены. Можно повторить обновление.",
+        "之前版本的 LoopZ 已放回，混音已保留。你可以重试更新。"
+    ],
+    "The previous version of LoopZ was put back. Your mixes were kept.": [
+        "Предыдущая версия LoopZ восстановлена. Ваши миксы сохранены.",
+        "之前版本的 LoopZ 已放回，混音已保留。"
+    ],
+    "The update stopped twice. Choose Start over or Show logs.": [
+        "Обновление остановилось дважды. Выберите «Начать заново» или «Показать журнал».",
+        "更新已停止两次。请选择“重新开始”或“查看日志”。"
+    ],
+    "Audio was too slow to start.": [
+        "Звук запускался слишком долго.",
+        "音频启动时间过长。"
+    ],
+    "Check after restart": ["Проверить после перезагрузки", "重启后检查"],
+    "If you restarted your Mac, choose Check after restart.": [
+        "Если вы перезагрузили Mac, выберите «Проверить после перезагрузки».",
+        "如果你已重新启动 Mac，请选择“重启后检查”。"
+    ],
+    "Audio is still too slow to start. The previous version of LoopZ was put back and your mixes are safe. Restart your Mac, then open LoopZ to finish updating.": [
+        "Звук по-прежнему запускается слишком долго. Предыдущая версия LoopZ восстановлена, ваши миксы сохранены. Перезагрузите Mac, затем откройте LoopZ, чтобы завершить обновление.",
+        "音频启动仍然过慢。之前版本的 LoopZ 已放回，混音已安全保留。请重新启动 Mac，然后打开 LoopZ 完成更新。"
+    ],
+    "Audio is still too slow to start. Restart your Mac, then open LoopZ to finish updating.": [
+        "Звук по-прежнему запускается слишком долго. Перезагрузите Mac, затем откройте LoopZ, чтобы завершить обновление.",
+        "音频启动仍然过慢。请重新启动 Mac，然后打开 LoopZ 完成更新。"
+    ],
+    "The previous version of LoopZ was put back. You can try the update again.": [
+        "Предыдущая версия LoopZ восстановлена. Можно повторить обновление.",
+        "之前版本的 LoopZ 已放回。你可以重试更新。"
+    ],
+    "LoopZ could not confirm how the update ended. Restore the previous version before continuing. Sound from all apps may pause briefly.": [
+        "LoopZ не смог подтвердить результат обновления. Восстановите предыдущую версию, прежде чем продолжить. Звук во всех приложениях может ненадолго прерваться.",
+        "LoopZ 无法确认更新结果。请先恢复之前的版本再继续。所有 App 的声音可能会短暂停止。"
+    ],
+    "Finish restoring": ["Завершить восстановление", "完成恢复"],
+    "Check the previous version to finish restoring it.": [
+        "Проверьте предыдущую версию, чтобы завершить восстановление.",
+        "检查之前的版本以完成恢复。"
+    ],
+    "Open Login Items & Extensions": [
+        "Объекты входа и расширения",
+        "打开登录项与扩展"
+    ],
+    "LoopZ is still working or could not confirm how the update ended. Wait a few minutes, then check again.": [
+        "LoopZ ещё работает или не смог подтвердить результат обновления. Подождите несколько минут, затем проверьте снова.",
+        "LoopZ 仍在处理，或无法确认更新结果。请等几分钟后再检查。"
+    ],
+    "The check finished. You can choose Restore and reload. Sound from all apps pauses, and this can take several minutes.": [
+        "Проверка завершена. Можно выбрать «Восстановить с перезагрузкой». Звук во всех приложениях прервётся. Это может занять несколько минут.",
+        "检查已完成。现在可以选择“恢复并重新加载”。所有 App 的声音会暂停，这可能需要几分钟。"
+    ],
+    "Allow LoopZ in System Settings > General > Login Items & Extensions, then try again.": [
+        "Разрешите LoopZ в «Системных настройках» > «Основные» > «Объекты входа и расширения», затем повторите попытку.",
+        "请在“系统设置” > “通用” > “登录项与扩展”中允许 LoopZ，然后重试。"
+    ],
+    "The last attempt did not finish. Try again in a few minutes.": [
+        "Последняя попытка не завершилась. Повторите попытку через несколько минут.",
+        "上次尝试未完成。请过几分钟重试。"
+    ],
+    "The previous version's files are back. Audio needs one more reload to finish restoring. Sound from all apps pauses, and this can take several minutes.": [
+        "Файлы предыдущей версии возвращены. Для завершения восстановления нужно ещё раз перезагрузить аудио. Звук во всех приложениях прервётся. Это может занять несколько минут.",
+        "之前版本的文件已放回。还需要再加载一次音频才能完成恢复。所有 App 的声音会暂停，这可能需要几分钟。"
+    ],
+    "Audio needs one more reload to finish restoring the previous version. Sound from all apps pauses, and this can take several minutes.": [
+        "Для завершения восстановления предыдущей версии нужно ещё раз перезагрузить аудио. Звук во всех приложениях прервётся. Это может занять несколько минут.",
+        "还需要再加载一次音频才能完成恢复之前的版本。所有 App 的声音会暂停，这可能需要几分钟。"
+    ],
+    "The last attempt did not finish.": [
+        "Последняя попытка не завершилась.",
+        "上次尝试未完成。"
+    ],
+    "Reload audio to finish. Sound from all apps pauses, and this can take several minutes.": [
+        "Перезагрузите аудио, чтобы завершить обновление. Звук во всех приложениях прервётся. Это может занять несколько минут.",
+        "重新加载音频以完成更新。所有 App 的声音会暂停，这可能需要几分钟。"
+    ],
+    "The update was applied, but LoopZ has not confirmed it yet. Wait a few minutes, then choose Continue to check again.": [
+        "Обновление применено, но LoopZ ещё не подтвердил результат. Подождите несколько минут, затем выберите «Продолжить», чтобы проверить снова.",
+        "更新已应用，但 LoopZ 尚未确认结果。请等几分钟后选择“继续”再次检查。"
+    ],
+    "Checking the update.": ["Проверяем обновление.", "正在检查更新。"]
 }

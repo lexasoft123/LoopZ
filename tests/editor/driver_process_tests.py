@@ -1,5 +1,12 @@
 """Explicit private loaded-library/host recovery, never the real audio driver."""
 
+import sys as _fixture_sys
+from pathlib import Path as _FixturePath
+
+_fixture_sys.path.insert(0, str(_FixturePath(__file__).resolve().parents[2] / "scripts"))
+import loopz_identities as fixture_ids
+from loopz_recognition import id_prefix_pattern as fixture_prefix_pattern
+
 import json
 import os
 from pathlib import Path
@@ -26,8 +33,8 @@ from process_code import process_generation, same_generation
 from suite_files import SuiteFiles
 from suite_update import NAMES, BROKER
 
-HOST_ID = "com.lexasoft.loopz.driver-host-fixture"
-IMAGE_ID = "com.lexasoft.loopz.driver-image-fixture"
+HOST_ID = f"{fixture_ids.LEGACY_PREFIX_PREFIX}driver-host-fixture"
+IMAGE_ID = f"{fixture_ids.LEGACY_PREFIX_PREFIX}driver-image-fixture"
 MARKER = b"private fixture; never production routing or audio"
 
 
@@ -48,7 +55,7 @@ def private_policy(root):
     if root.is_symlink() or info.st_uid != os.geteuid() or info.st_mode & 0o077:
         raise RuntimeError("Unprotected private driver workspace")
     label = plistlib.loads((root / "driver-host.plist").read_bytes())["Label"]
-    if not re.fullmatch(r"com\.lexasoft\.loopz\.test\.driver-process\.[a-f0-9]{32}", label):
+    if not re.fullmatch(fixture_prefix_pattern() + r"test\.driver-process\.[a-f0-9]{32}", label):
         raise RuntimeError("A non-fixture job cannot be controlled by this test")
     policy = BrokerPolicy(
         program=root / "driver-host",
@@ -206,7 +213,7 @@ def run(host, original, replacement, *, crash_at=None, mixed_first=False):
             else:
                 path.mkdir()
                 (path / "payload").write_text(label + name)
-    label = "com.lexasoft.loopz.test.driver-process." + uuid.uuid4().hex
+    label = f"{fixture_ids.LEGACY_PREFIX_PREFIX}test.driver-process." + uuid.uuid4().hex
     definition = BrokerPolicy(
         program=root / "driver-host",
         definition=root / "driver-host.plist",

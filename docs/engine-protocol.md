@@ -44,18 +44,35 @@ readiness/restoration rather than interpreting exit0 as working audio.
 
 Every request has `version:1` and string `operation`.
 
-| Operation | Additional fields | Response |
-| --- | --- | --- |
-| `hello` | none | `{version:1,ok:true,protocol:"loopz.engine",major:1,minor:0,pcm:"native-only"}` |
-| `state` | none | Canonical state below; no generic `ok` envelope |
-| `retry`, `retry-session` | none | Reconciles latched storage from disk, then retries activation; success does not guarantee activation; read state |
-| `initialize` | `request` below | Creates the first nonempty routing document; conflicts if one exists |
-| `edit` | `request` below | Changes an existing document; conflicts if none exists |
+| Operation                | Additional fields | Response                                                                                                         |
+| ------------------------ | ----------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `hello`                  | none              | `{version:1,ok:true,protocol:"loopz.engine",major:1,minor:0,pcm:"native-only"}`                                  |
+| `state`                  | none              | Canonical state below; no generic `ok` envelope                                                                  |
+| `retry`, `retry-session` | none              | Reconciles latched storage from disk, then retries activation; success does not guarantee activation; read state |
+| `initialize`             | `request` below   | Creates the first nonempty routing document; conflicts if one exists                                             |
+| `edit`                   | `request` below   | Changes an existing document; conflicts if none exists                                                           |
 
 Mutation shape (epoch is opaque, generation is an unsigned64 decimal string):
 
 ```json
-{"version":1,"operation":"initialize","request":{"version":1,"expected":{"epoch":"COPY_FROM_STATE","generation":"0"},"commands":[{"type":"createDevice","id":"mix","name":"Mix","channels":2,"sampleRate":48000,"passThrough":false}]}}
+{
+    "version": 1,
+    "operation": "initialize",
+    "request": {
+        "version": 1,
+        "expected": { "epoch": "COPY_FROM_STATE", "generation": "0" },
+        "commands": [
+            {
+                "type": "createDevice",
+                "id": "mix",
+                "name": "Mix",
+                "channels": 2,
+                "sampleRate": 48000,
+                "passThrough": false
+            }
+        ]
+    }
+}
 ```
 
 Use `passThrough:false` on Linux: the generic editor default is true, but Linux
@@ -71,30 +88,30 @@ optional fields are in parentheses. Controls are any subset of
 0..1. All channel indices are zero-based. A connection is
 `{sourceChannel:uint32,outputChannel:uint32,gain:0..1}`.
 
-| Type | Fields |
-| --- | --- |
-| createDevice | id, name (channels=2, sampleRate=48000, passThrough=true) |
-| duplicateDevice | device, id, name |
-| renameDevice | device, name |
-| deleteDevice | device |
-| resizeDevice | device, channels |
-| removeOutputPair | device, firstChannel (even zero-based pair start) |
-| setDeviceRate | device, sampleRate |
-| setDeviceControls | device, controls (safetyLimiter:boolean) |
-| addSource | device, id, kind, selector (channels=2, muteOriginal=true, connectByDefault=true) |
-| removeSource | device, source |
-| setSourceControls | device, source, controls (muteOriginal:boolean) |
-| setSourceWiring | device, source, connections |
-| setInputChannels | device, source, channels |
-| setSourceSelector | device, source, selector |
-| addMonitor | device, id, selector (channels=2, connectByDefault=true) |
-| removeMonitor | device, monitor |
-| setMonitorControls | device, monitor, controls |
-| setMonitorWiring | device, monitor, connections |
-| setMonitorEndpoint | device, monitor, selector, channels |
-| reorderDevices | ids |
-| reorderSources | device, ids |
-| reorderMonitors | device, ids |
+| Type               | Fields                                                                            |
+| ------------------ | --------------------------------------------------------------------------------- |
+| createDevice       | id, name (channels=2, sampleRate=48000, passThrough=true)                         |
+| duplicateDevice    | device, id, name                                                                  |
+| renameDevice       | device, name                                                                      |
+| deleteDevice       | device                                                                            |
+| resizeDevice       | device, channels                                                                  |
+| removeOutputPair   | device, firstChannel (even zero-based pair start)                                 |
+| setDeviceRate      | device, sampleRate                                                                |
+| setDeviceControls  | device, controls (safetyLimiter:boolean)                                          |
+| addSource          | device, id, kind, selector (channels=2, muteOriginal=true, connectByDefault=true) |
+| removeSource       | device, source                                                                    |
+| setSourceControls  | device, source, controls (muteOriginal:boolean)                                   |
+| setSourceWiring    | device, source, connections                                                       |
+| setInputChannels   | device, source, channels                                                          |
+| setSourceSelector  | device, source, selector                                                          |
+| addMonitor         | device, id, selector (channels=2, connectByDefault=true)                          |
+| removeMonitor      | device, monitor                                                                   |
+| setMonitorControls | device, monitor, controls                                                         |
+| setMonitorWiring   | device, monitor, connections                                                      |
+| setMonitorEndpoint | device, monitor, selector, channels                                               |
+| reorderDevices     | ids                                                                               |
+| reorderSources     | device, ids                                                                       |
+| reorderMonitors    | device, ids                                                                       |
 
 Batch maximum128 commands. Apply is transactional and validates each resulting
 step; order removals before deleting referenced buses. Reorder lists are stable
@@ -166,17 +183,17 @@ promised. Temporary pending intent remains pending until preparation succeeds or
 
 Errors use `{version:1,ok:false,code,detail}`. No `retryable` field is implemented:
 
-| Code | Meaning and client action |
-| --- | --- |
-| unsupported-version | Envelope/request version unsupported; negotiate a compatible client |
-| unsupported-operation | Unknown operation |
-| invalid-request | Parse/shape/range/graph/history failure; fix input; transport framing failures may also close without a reply |
-| conflict | Epoch/generation or initialization state differs; reread canonical state |
-| unsupported-configuration | Runtime rejects a configuration it cannot support; fix the edit; desired state is unchanged |
-| storage-error | Failure before state rename; edit was not accepted; correct the storage failure and retry with current revision |
-| storage-unavailable | Saved state is unreadable/invalid or durability failure is latched; preserve and repair state, then retry-session |
-| uncertain | Rename succeeded but directory durability failed; desired state/generation now reflect the published replacement; reconcile from disk with retry-session |
-| generation-exhausted | uint64 desired generation exhausted; administrative migration required |
+| Code                      | Meaning and client action                                                                                                                                |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| unsupported-version       | Envelope/request version unsupported; negotiate a compatible client                                                                                      |
+| unsupported-operation     | Unknown operation                                                                                                                                        |
+| invalid-request           | Parse/shape/range/graph/history failure; fix input; transport framing failures may also close without a reply                                            |
+| conflict                  | Epoch/generation or initialization state differs; reread canonical state                                                                                 |
+| unsupported-configuration | Runtime rejects a configuration it cannot support; fix the edit; desired state is unchanged                                                              |
+| storage-error             | Failure before state rename; edit was not accepted; correct the storage failure and retry with current revision                                          |
+| storage-unavailable       | Saved state is unreadable/invalid or durability failure is latched; preserve and repair state, then retry-session                                        |
+| uncertain                 | Rename succeeded but directory durability failed; desired state/generation now reflect the published replacement; reconcile from disk with retry-session |
+| generation-exhausted      | uint64 desired generation exhausted; administrative migration required                                                                                   |
 
 Activation errors appear as restoration text, not dedicated hardware error codes.
 A post-rename durability error latches storage unavailable. `retry` and
@@ -200,8 +217,8 @@ inputChannelNames,outputChannelNames}]}` and `snapshot`:
 - `restoration:{phase,desiredGeneration,activeGeneration,error}`; phase is
   `no-document`, `retry` or `restored`;
 - `runtime:{platform:"linux",sampleRates:[48000],metersFresh,devices,monitors,
-  sources,inputs,outputs,renderedFrames,graphFailures,missedDeadlines,
-  editCapabilities:{removeOutputPair:true}}`.
+sources,inputs,outputs,renderedFrames,graphFailures,missedDeadlines,
+editCapabilities:{removeOutputPair:true}}`.
 
 `runtime.devices` contains active scene buses `{id,active,meter,sources}`; each
 source is `{id,online,missingFrames,meter}`. `runtime.monitors` contains
@@ -324,3 +341,120 @@ output opens with a negotiated profile.
 counters. A late scheduling wake can catch up without skipping the render grid;
 skipped frames and reanchors remain separately visible. `missedDeadlines`
 counts blocks published after their tagged interval end or skipped blocks.
+
+## macOS consent commands and live-session evidence
+
+These macOS commands are separate from the portable socket protocol above. Each
+accepts exactly one mode and no other arguments; invalid combinations exit 2
+before routing, permission requests, or audio IO.
+
+- `LoopZ Engine --permission-status` reads the calling Engine's microphone
+  status without prompting. It does not certify another running Engine.
+- `LoopZ Engine --request-microphone` is an explicit user request, bounded to
+  60 seconds inside the Engine. Its existing JSON contains `microphone`,
+  `requested`, and `requestCompleted`.
+- `LoopZ Engine --verify-application-capture` performs an explicit, bounded
+  signal verification. It prepares a separate source process from its own
+  executable, creates and starts a private process tap with `CATapMuted`, then
+  signals that source to start. The source produces distinct stereo tones at
+  -80 dBFS. The source stops before the tap is removed. No default device, shared
+  rate/buffer, system volume, saved graph, or TCC database is changed.
+
+Application capture has no public read-only consent query. A successful tap or
+connected/restored graph alone is insufficient. The verification command emits:
+
+```json
+{
+    "version": 1,
+    "applicationCapture": "unverified",
+    "tapStarted": true,
+    "sourceStarted": true,
+    "knownSignal": false,
+    "denied": false,
+    "detail": "known-signal-not-received"
+}
+```
+
+All four evidence fields are JSON booleans. `authorized` requires a started tap,
+a started source, a matching signal in both channels, and no explicit permission
+error. An explicit Core Audio permission error reports `denied`; silence,
+unsupported format, missing process object, startup failure, or indeterminate
+errors report `unverified`. Exit 0 means verified authorization; exit 1 means
+`denied` or `unverified`. This is consent evidence, not an audio continuity test.
+The internal `--application-capture-test-source` mode requires a private pipe
+preparation/start handshake and cannot start IO with closed or terminal stdin.
+
+For migration the installed editor uses `productionMigrationConsentRequest()`
+in `desktop/microphone_setup.hpp`. Its fixed Engine is
+`/Applications/LoopZ.app/Contents/Resources/AudioComponents/LoopZ Engine.app`.
+Before launch it validates the exact `io.s-dev.loopz.engine` identifier, Apple
+anchor, Developer ID markers, and team OU; a legacy recognition alias is
+insufficient. The native launcher selects `SessionCommandResponsibility::Disclaim`
+and resolves `responsibility_spawnattrs_setdisclaim` at runtime. Missing SPI or
+attribute failure refuses the request without an inherited-responsibility
+fallback. Ordinary commands can select `Inherit`. This follows the mechanism
+used by [LLDB's responsible-process launcher](https://lldb.llvm.org/cpp_reference/PosixSpawnResponsible_8h_source.html).
+
+The editor API accepts `microphone` or `applicationCapture` and returns
+`{kind,status,detail,launchMechanism}`. Status is `authorized`, `denied`,
+`unverified`, `timeout`, `cancelled`, or `engine-unavailable`; mechanism is
+`posix-spawn-disclaimed` after that launch or `not-launched` when no consent
+command started. Validation and command execution share a 65-second deadline;
+cancellation kills and reaps only the invocation's own direct command child.
+The application-capture decoder checks the evidence, status, exit code, exact
+shape, and boolean types. It never accepts an authorization claim contradicted
+by denied or missing signal evidence.
+
+`LoopZ --routing-status` returns the authenticated **live** Engine snapshot.
+Its `runtime.permissions` object contains `microphone` and
+`applicationCapture`. The microphone value is read in that Engine.
+Application capture uses only a process-local known-signal proof with a
+five-second validity bound; a fresh process starts `unverified`, and failed
+verification clears earlier proof. The status read does not prompt or start a
+source. Idle snapshot caching also observes permission changes. The sealed
+preflight process cannot write or transfer its proof to the live Engine.
+
+WP4b's helper already requires `runtime.started`, the matching loaded target
+session, `runtime.permissions.applicationCapture == "authorized"`, and restored
+application sources for an unwaived application-capture graph. Missing,
+`denied`, or `unverified` evidence fails closed. The native
+`verifyApplicationCapture()` / `recordApplicationCaptureProof()` seam can publish
+proof obtained in the live Engine itself; this package does not automatically
+run a probe on ordinary status reads or session restoration. Until a separately
+qualified live-session verification trigger is connected, production live
+application-capture status remains `unverified`, requiring the explicit per-kind
+waiver for migration of those graphs.
+
+The muted-tap design follows [Apple's Core Audio tap API](https://developer.apple.com/documentation/coreaudio/capturing-system-audio-with-core-audio-taps).
+Actual TCC identity attribution, signal delivery, denied-branch silence, and
+source behavior if the tap owner is killed remain hardware spikes T3/T4. No
+hardware qualification or permission transfer is implied by unit fixtures, and
+the migration gate stays off pending that acceptance. If a denied tap fails to
+mute, the source must use a proven destination reaching no hardware; do not
+qualify this mechanism or enable the gate based on a low signal level alone.
+
+### Ordinary microphone setup and child identity limits
+
+Ordinary `productionMicrophoneSetup()` also now selects disclaimed launch,
+including in gate-off builds. This changes the non-migration setup path: macOS
+should attribute the microphone request to LoopZ Engine rather than its editor
+parent. The grant is intended for the Engine's identity. T3 must cover the
+ordinary setup flow as well as sealed-payload migration consent, including
+subsequent launchd-session authorization without a second prompt. A disclaimed
+development executable on `/Volumes` can stall in dyld while opening its own
+binary until the launcher's 65-second timeout; this is separate from microphone
+authorization. No volume grant is requested or reset by the tests, which copy
+only their capture-free child fixture to a private local temporary directory.
+
+Signature validation currently checks the bundle on disk **before** spawning.
+Migration uses the exact target requirement; ordinary setup uses its existing
+Engine recognition requirement. The short-lived consent child is not checked
+with `SecCodeCopyGuestWithAttributes` / `SecCodeCheckValidity` after launch, and
+production does not query that child's responsible PID. The `launchMechanism`
+string records the successful spawn configuration, not a running-code identity
+or TCC attribution attestation. Replacing mutable bundle/executable bytes between
+validation and spawn is therefore outside this check's guarantee. Qualification
+must use stable installed payload bytes and record the launched executable's
+path, hash, signature and responsible PID; checking the disk bundle alone cannot
+close this gap. The existing authenticated live editor-control session is a
+separate check and does not attest the earlier consent subprocess.

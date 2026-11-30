@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Opt-in mixed-source Engine recovery with private routes and muted physical outputs."""
+import loopz_identities as loopz_id
 
 import argparse
 import copy
@@ -290,7 +291,7 @@ class MixedCheck(Check):
             or options.wide_output == options.monitor_output
         ):
             raise RuntimeError("Use two distinct inputs and two distinct monitor outputs")
-        self.identity = "com.lexasoft.loopz.mixed-review." + uuid.uuid4().hex
+        self.identity = loopz_id.MIXED_REVIEW_PREFIX + uuid.uuid4().hex
         self.expected_providers = {
             ("application", self.identity),
             ("input-device", options.microphone),
@@ -350,9 +351,9 @@ class MixedCheck(Check):
             str(self.bundle / "Contents/MacOS/LoopZ Test Source"),
             "--multi-output-source",
             "--device-a",
-            "com.lexasoft.loopz.device." + self.devices[4]["id"],
+            loopz_id.CORE_AUDIO_DEVICE_UID_PREFIX + self.devices[4]["id"],
             "--device-b",
-            "com.lexasoft.loopz.device." + self.devices[7]["id"],
+            loopz_id.CORE_AUDIO_DEVICE_UID_PREFIX + self.devices[7]["id"],
             "--signal",
             "marker",
             "--buffer-frames",

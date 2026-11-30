@@ -1,5 +1,11 @@
 """Real launchd restart of a signed, capture-free fixture in a private job."""
 
+import sys as _fixture_sys
+from pathlib import Path as _FixturePath
+
+_fixture_sys.path.insert(0, str(_FixturePath(__file__).resolve().parents[2] / "scripts"))
+import loopz_identities as fixture_ids
+
 import json
 import os
 from pathlib import Path
@@ -23,7 +29,7 @@ with tempfile.TemporaryDirectory(prefix="loopz-session-") as temporary:
     (app / "Contents/Info.plist").write_bytes(
         plistlib.dumps(
             {
-                "CFBundleIdentifier": "com.lexasoft.loopz.session-fixture",
+                "CFBundleIdentifier": f"{fixture_ids.LEGACY_PREFIX_PREFIX}session-fixture",
                 "CFBundleExecutable": "LoopZ Engine",
                 "CFBundlePackageType": "APPL",
                 "CFBundleVersion": "1",
@@ -44,7 +50,7 @@ with tempfile.TemporaryDirectory(prefix="loopz-session-") as temporary:
     document = parent / "routes.json"
     marker = b'{"fixture":"do not modify"}'
     document.write_bytes(marker)
-    label = "com.lexasoft.loopz.session-test." + uuid.uuid4().hex
+    label = f"{fixture_ids.LEGACY_PREFIX_PREFIX}session-test." + uuid.uuid4().hex
     domain = f"gui/{os.getuid()}"
     service = label + ".control"
     arguments = [

@@ -37,7 +37,7 @@ target_link_libraries(loopz_device_inventory PUBLIC loopz_macos_headers SingZ::z
   "-framework Foundation" "-framework CoreAudio")
 
 add_library(loopz_capture STATIC capture.mm capture_layout.mm application_routes.mm
-  application_ownership.mm permissions.mm)
+  application_ownership.mm permissions.mm application_capture_permission.mm)
 loopz_macos_objc(loopz_capture)
 target_link_libraries(loopz_capture PUBLIC LoopZ::Core loopz_macos_headers SingZ::zcore_device
   "-framework Foundation" "-framework AppKit" "-framework AVFoundation" "-framework CoreAudio" "-framework AudioToolbox")
@@ -127,7 +127,7 @@ target_link_libraries(LoopZAudio PRIVATE loopz_bridge
 set_target_properties(LoopZAudio PROPERTIES
   BUNDLE TRUE BUNDLE_EXTENSION driver PREFIX ""
   LIBRARY_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}"
-  MACOSX_BUNDLE_INFO_PLIST "${PROJECT_SOURCE_DIR}/packaging/driver.plist")
+  MACOSX_BUNDLE_INFO_PLIST "${PROJECT_BINARY_DIR}/packaging/driver.plist")
 
 # Separately named while native lifecycle and broker integration are validated.
 # It is deliberately absent from the current installer component list.
@@ -139,7 +139,7 @@ target_link_libraries(LoopZRoutingAudio PRIVATE loopz_routing_service
 set_target_properties(LoopZRoutingAudio PROPERTIES
   BUNDLE TRUE BUNDLE_EXTENSION driver PREFIX ""
   LIBRARY_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}"
-  MACOSX_BUNDLE_INFO_PLIST "${PROJECT_SOURCE_DIR}/packaging/routing-driver.plist")
+  MACOSX_BUNDLE_INFO_PLIST "${PROJECT_BINARY_DIR}/packaging/routing-driver.plist")
 
 # An explicit migration candidate for the already-discovered legacy HAL slot.
 # Building it never replaces the installed driver or changes the normal bundle.
@@ -152,7 +152,7 @@ target_link_libraries(LoopZRoutingMigration PRIVATE loopz_routing_service
 set_target_properties(LoopZRoutingMigration PROPERTIES
   BUNDLE TRUE BUNDLE_EXTENSION driver PREFIX "" OUTPUT_NAME "LoopZAudio"
   LIBRARY_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/routing-migration"
-  MACOSX_BUNDLE_INFO_PLIST "${PROJECT_SOURCE_DIR}/packaging/routing-migration-driver.plist")
+  MACOSX_BUNDLE_INFO_PLIST "${PROJECT_BINARY_DIR}/packaging/routing-migration-driver.plist")
 
 add_library(loopz_virtual_input_probe STATIC probe/main.mm probe/multi_output_source.mm)
 loopz_macos_objc(loopz_virtual_input_probe)
@@ -166,7 +166,7 @@ loopz_macos_objc(loopz-engine)
 target_link_libraries(loopz-engine PRIVATE LoopZ::Core loopz_bridge loopz_capture loopz_routing_runtime_cli loopz_virtual_input_probe SingZ::zcore_device
   "-framework Foundation" "-framework AppKit" "-framework AVFoundation" "-framework CoreAudio")
 set_target_properties(loopz-engine PROPERTIES OUTPUT_NAME "LoopZ Engine"
-  MACOSX_BUNDLE_INFO_PLIST "${PROJECT_SOURCE_DIR}/packaging/engine.plist")
+  MACOSX_BUNDLE_INFO_PLIST "${PROJECT_BINARY_DIR}/packaging/engine.plist")
 
 add_executable(loopz-probe probe/main.mm probe/multi_output_source.mm)
 loopz_macos_objc(loopz-probe)
@@ -178,7 +178,7 @@ loopz_macos_objc(loopz-test-source)
 target_link_libraries(loopz-test-source PRIVATE LoopZ::Core loopz_macos_headers SingZ::zcore_device
   "-framework Foundation" "-framework CoreAudio" "-framework AudioToolbox")
 set_target_properties(loopz-test-source PROPERTIES OUTPUT_NAME "LoopZ Test Source"
-  MACOSX_BUNDLE_INFO_PLIST "${PROJECT_SOURCE_DIR}/packaging/test-source.plist")
+  MACOSX_BUNDLE_INFO_PLIST "${PROJECT_BINARY_DIR}/packaging/test-source.plist")
 
 add_executable(loopz-install-check install/check.mm)
 loopz_macos_objc(loopz-install-check)

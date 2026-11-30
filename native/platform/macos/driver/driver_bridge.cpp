@@ -1,3 +1,4 @@
+#include "../include/loopz/macos/identities.hpp"
 #include "driver_bridge.h"
 #include <loopz/macos/bridge.hpp>
 #include <dispatch/dispatch.h>
@@ -32,7 +33,7 @@ uint64_t position(double sample) noexcept {
 extern "C" void LoopZBridgeInitialize() {
     mach_timebase_info(&timebase);
     anchor.store(mach_absolute_time());
-    auto queue = dispatch_queue_create("com.lexasoft.loopz.driver.bridge", DISPATCH_QUEUE_SERIAL);
+    auto queue = dispatch_queue_create(LOOPZ_ID_DRIVER_BRIDGE, DISPATCH_QUEUE_SERIAL);
     auto timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
     dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC, 100 * NSEC_PER_MSEC);
     dispatch_source_set_event_handler(timer, ^{

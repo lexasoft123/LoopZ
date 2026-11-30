@@ -1,9 +1,15 @@
 """Capture-free timing diagnostic rejects invalid requests before IO."""
 
+import sys as _fixture_sys
+from pathlib import Path as _FixturePath
+
+_fixture_sys.path.insert(0, str(_FixturePath(__file__).resolve().parents[3] / "scripts"))
+import loopz_identities as fixture_ids
+
 import subprocess
 import sys
 
-base = ["--device-uid", "com.lexasoft.loopz.device.missing-timing-check"]
+base = ["--device-uid", f"{fixture_ids.LEGACY_PREFIX_PREFIX}device.missing-timing-check"]
 for arguments in (
     [],
     ["--device-uid", "default"],

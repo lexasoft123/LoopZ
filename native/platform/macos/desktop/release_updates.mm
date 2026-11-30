@@ -1,10 +1,11 @@
+#include "../include/loopz/macos/identities.hpp"
 #include "release_updates.hpp"
 #import <AppKit/AppKit.h>
 
 namespace {
 NSString* const releasePage = @"https://github.com/lexasoft123/LoopZ/releases/latest";
 NSString* const releaseAPI = @"https://api.github.com/repos/lexasoft123/LoopZ/releases/latest";
-NSString* const preference = @"AutomaticReleaseChecks";
+NSString* const preference = @LOOPZ_ID_DEFAULTS_AUTOMATIC_RELEASE_CHECKS;
 BOOL stableVersion(NSString* value, NSArray<NSNumber*>** components) {
     if (![value isKindOfClass:NSString.class] || value.length > 64)
         return NO;

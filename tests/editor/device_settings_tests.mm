@@ -1,3 +1,4 @@
+#include "../../native/platform/macos/include/loopz/macos/identities.hpp"
 #include <loopz/macos/device_settings.hpp>
 #include <loopz/macos/local_file.hpp>
 #include <loopz/route_edits.hpp>
@@ -217,7 +218,8 @@ int main() {
         for (
             const auto* invalid :
             {R"({"version":1,"buffers":[{"uid":"hardware","frames":32},{"uid":"hardware","frames":64}]})",
-             R"({"version":1,"buffers":[{"uid":"com.lexasoft.loopz.device.mix","frames":32}]})",
+             R"({"version":1,"buffers":[{"uid":")" LOOPZ_ID_LEGACY_PREFIX_PREFIX
+             R"(device.mix","frames":32}]})",
              R"({"version":true,"buffers":[]})",
              R"({"version":1,"buffers":[{"uid":"hardware","frames":true}]})"}) {
             writeLocalFileAtomic(file, invalid);
@@ -339,6 +341,71 @@ int main() {
             result = parsed(empty.apply(R"({"version":2,"frames":32})"));
             assert([result[@"saved"] boolValue] && [result[@"applied"] boolValue]);
             assert(globalWrites == 7);
+        }
+        {
+            // Automatic reconciliation must not turn a permanent refusal into
+            // a two-second full-inventory read/write loop.
+            singz::AudioHostInventory hardware;
+            hardware.devices.push_back(device);
+            unsigned reads = 0, attempts = 0;
+            bool refuse = true;
+            DeviceSettings backingOff(
+                root / "write-backoff.json",
+                [&] {
+                    ++reads;
+                    return hardware;
+                },
+                [&](const auto&, uint32_t, uint32_t frames) {
+                    ++attempts;
+                    if (refuse)
+                        throw std::runtime_error("Device does not allow buffer changes");
+                    hardware.devices[0].bufferFrames.preferredFrames = frames;
+                });
+            backingOff.reload();
+            backingOff.poll(0);
+            id result = parsed(backingOff.apply(request(512, 64)));
+            assert(![result[@"applied"] boolValue]);
+            const auto initialAttempts = attempts, initialReads = reads;
+            for (uint64_t now = 2000; now <= 60000; now += 2000)
+                backingOff.poll(now);
+            assert(attempts - initialAttempts <= 5 && reads - initialReads <= 5);
+            assert(!backingOff.restoredFor(graph()));
+            assert([parsed(backingOff.snapshot(60001))[@"bufferPreferences"][0][@"error"] length]);
+            refuse = false;
+            backingOff.retryNow();
+            backingOff.poll(60002);
+            assert(backingOff.restoredFor(graph()) &&
+                   hardware.devices[0].bufferFrames.preferredFrames == 64);
+        }
+        {
+            singz::AudioHostInventory hardware;
+            hardware.devices.push_back(device);
+            unsigned attempts = 0;
+            bool refuse = true;
+            DeviceSettings explicitApply(
+                root / "explicit-routing.json",
+                [&] {
+                    return hardware;
+                },
+                [&](const auto&, auto, uint32_t frames) {
+                    ++attempts;
+                    if (refuse)
+                        throw std::runtime_error("Hardware refuses this buffer");
+                    hardware.devices[0].bufferFrames.preferredFrames = frames;
+                });
+            explicitApply.setRoutingDocument(graph());
+            explicitApply.reload();
+            explicitApply.poll(0);
+            (void)explicitApply.apply(R"({"version":2,"frames":64})");
+            for (const uint64_t now : {2000, 6000, 14000, 30000})
+                explicitApply.poll(now);
+            const auto before = attempts;
+            refuse = false;
+            id result = parsed(explicitApply.apply(R"({"version":2,"frames":128})"));
+            assert([result[@"applied"] boolValue] && attempts == before + 1);
+            assert(hardware.devices[0].bufferFrames.preferredFrames == 128);
+            assert(
+                ![parsed(explicitApply.snapshot(30001))[@"bufferPreferences"][0][@"error"] length]);
         }
         std::filesystem::remove_all(root);
         std::puts("Device buffer choices persist, restore on reconnect, and preserve corrupt/newer "

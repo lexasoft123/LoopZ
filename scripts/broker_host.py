@@ -1,5 +1,7 @@
 """Fail-closed audit of the fixed LoopZ launchd broker and its resident image."""
 
+import loopz_identities as loopz_id
+
 from dataclasses import dataclass
 import hashlib
 from pathlib import Path
@@ -8,7 +10,7 @@ import re
 
 from install_routing import command, verify_code
 from native_maps import mapped_identity, mapping_records
-from prepare_routing_install import SERVICE, stable_requirement
+from prepare_routing_install import SERVICE, peer_requirement
 from process_code import process_generation, require_process_code
 from routing_install import SUPPORT, TEAM
 from suite_update import BROKER, BROKER_IDENTIFIER, BROKER_REQUIREMENT
@@ -21,15 +23,15 @@ class BrokerPolicy:
     """Production uses these fixed defaults; fixtures use private GUI job paths."""
 
     program: Path = SUPPORT / BROKER
-    definition: Path = Path("/Library/LaunchDaemons/com.lexasoft.loopz.routing.plist")
+    definition: Path = Path(f"/Library/LaunchDaemons/{loopz_id.LAUNCHD_PLISTS_ROUTING_DAEMON}")
     domain: str = "system"
-    label: str = "com.lexasoft.loopz.routing"
+    label: str = loopz_id.LAUNCHD_LABELS_ROUTING_DAEMON
     owner: int = 0
     identifier: str = BROKER_IDENTIFIER
     requirement: str = BROKER_REQUIREMENT
     arguments: tuple = (
         "--engine-requirement",
-        stable_requirement("com.lexasoft.loopz.engine", TEAM),
+        peer_requirement(loopz_id.BUNDLES_ENGINE, TEAM),
     )
     mach_service: str = SERVICE
 
@@ -63,6 +65,28 @@ class BrokerPolicy:
             "ProcessType": "Background",
             "ThrottleInterval": 3,
         }
+
+    def installed_plists(self):
+        """Definitions accepted for an installed job: the fresh policy, plus (production defaults
+        only) the same job with the exact com-only Engine requirement that P1 installers wrote."""
+        result = [self.plist()]
+        if self.arguments == (
+            "--engine-requirement",
+            peer_requirement(loopz_id.BUNDLES_ENGINE, TEAM),
+        ):
+            old = self.plist()
+            old["ProgramArguments"] = [
+                str(self.program),
+                "--engine-requirement",
+                loopz_id.P1_ENGINE_REQUIREMENT,
+            ]
+            result.append(old)
+        return result
+
+    def installed_argvs(self):
+        """ProgramArguments accepted for an installed or LOADED job (same enumeration as
+        installed_plists): the fresh argv and, for production defaults, the exact P1 argv."""
+        return [item["ProgramArguments"] for item in self.installed_plists()]
 
 
 def mapped_executable(encoded, pid, names, expected):
@@ -108,9 +132,9 @@ class BrokerInspector:
             raise RuntimeError("Broker job definition changed while reading")
         value = plistlib.loads(encoded)
         # Canonical plist encoding distinguishes booleans from integer lookalikes.
-        if plistlib.dumps(value, sort_keys=True) != plistlib.dumps(
-            self.policy.plist(), sort_keys=True
-        ):
+        if plistlib.dumps(value, sort_keys=True) not in [
+            plistlib.dumps(item, sort_keys=True) for item in self.policy.installed_plists()
+        ]:
             raise RuntimeError("The broker job differs from fixed publisher/launch policy")
         if self.inventory(self.policy.definition) != node:
             raise RuntimeError("Broker job definition changed during verification")
@@ -139,7 +163,8 @@ class BrokerInspector:
             field(lines, "path") != str(self.policy.definition)
             or field(lines, "program") != str(self.policy.program)
             or field(lines, "type") != ("LaunchDaemon" if self.policy.owner == 0 else "LaunchAgent")
-            or block(lines, "arguments") != ["\t\t" + a for a in self.policy.argv]
+            or block(lines, "arguments")
+            not in [["\t\t" + a for a in argv] for argv in self.policy.installed_argvs()]
         ):
             raise RuntimeError("A foreign job occupies the broker launchd label")
         environment = block(lines, "environment")

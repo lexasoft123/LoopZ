@@ -6,6 +6,8 @@ UIDs can extend document observation to previously signed-in accounts, but only
 the live launchd catalog can select accounts in which status code is executed.
 """
 
+import loopz_identities as loopz_id
+
 import os
 from pathlib import Path
 import pwd
@@ -29,18 +31,23 @@ PRESERVED = {
     "config": CONFIG,
     "pin": SUPPORT / "routing-service.json",
     "pinChecker": SUPPORT / "loopz-routing-pin-check",
-    "daemon": Path("/Library/LaunchDaemons/com.lexasoft.loopz.routing.plist"),
+    "daemon": Path(f"/Library/LaunchDaemons/{loopz_id.LAUNCHD_PLISTS_ROUTING_DAEMON}"),
     "separateDriver": Path("/Library/Audio/Plug-Ins/HAL/LoopZRoutingAudio.driver"),
     "legacyBroker": SUPPORT / "loopz-broker",
     "legacyProbe": SUPPORT / "loopz-probe",
     "legacyChecker": SUPPORT / "loopz-install-check",
-    "legacyDaemon": Path("/Library/LaunchDaemons/com.lexasoft.loopz.bridge.plist"),
+    "legacyDaemon": Path(f"/Library/LaunchDaemons/{loopz_id.LEGACY_BRIDGE_PLIST}"),
     "routingProbe": SUPPORT / "routing/loopz-probe",
-    "routingAgent": SUPPORT / "routing/com.lexasoft.loopz.engine.plist",
+    "routingAgent": SUPPORT / f"routing/{loopz_id.LAUNCHD_PLISTS_ENGINE_LEGACY_AGENT}",
     "desktopReceipt": SUPPORT / "desktop-install-result.json",
     "routingReceipt": SUPPORT / "routing-install-result.json",
 }
-DOCUMENTS = ("routes.json", "routes.json.backup", "Session/engine.plist", "Session/session.lock")
+DOCUMENTS = (
+    "routes.json",
+    "routes.json.backup",
+    f"Session/{loopz_id.LAUNCHD_PLISTS_USER_SESSION}",
+    "Session/session.lock",
+)
 
 
 def document_uids(values):

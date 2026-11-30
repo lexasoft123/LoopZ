@@ -1,5 +1,11 @@
 """Existing-slot update policy, isolated-host guards and three-component rollback."""
 
+import sys as _fixture_sys
+from pathlib import Path as _FixturePath
+
+_fixture_sys.path.insert(0, str(_FixturePath(__file__).resolve().parents[1] / "scripts"))
+import loopz_identities as fixture_ids
+
 import copy
 import hashlib
 import json
@@ -37,7 +43,7 @@ class PackagePolicyTests(unittest.TestCase):
             json.dumps(update.BROKER_PIN)
         )
         self.info = {
-            "CFBundleIdentifier": "com.lexasoft.loopz.driver",
+            "CFBundleIdentifier": fixture_ids.BUNDLES_DRIVER_COMBINED,
             "CFBundleExecutable": "LoopZAudio",
             "CFPlugInFactories": {"F2F8AC9D-AE84-4550-955C-E35A027F56B2": "LoopZAudio_Create"},
             "CFPlugInTypes": {
@@ -102,6 +108,35 @@ class PackagePolicyTests(unittest.TestCase):
         (self.driver / "linked").symlink_to("Contents")
         with self.assertRaises(ValueError):
             self.verify()
+
+    def test_installed_p1_com_only_pin_is_accepted_but_fresh_output_and_tampering_are_not(self):
+        pin = self.driver / "Contents/Resources/routing-service.json"
+        old = {
+            "protocol": 2,
+            "brokerRequirement": 'anchor apple generic and identifier "com.lexasoft.loopz.routing.broker" '
+            'and certificate leaf[subject.OU] = "USJ7H3X44X" and '
+            "certificate leaf[field.1.2.840.113635.100.6.1.13] exists",
+        }
+        self.assertEqual(old, update.P1_BROKER_PIN)
+        pin.write_text(json.dumps(old))
+        update.verify_driver(self.driver, lambda *args: None, installed=True)
+        with self.assertRaisesRegex(ValueError, "trust pin"):
+            update.verify_driver(self.driver, lambda *args: None)
+        for tampered in (
+            {
+                **old,
+                "brokerRequirement": old["brokerRequirement"].replace("routing.broker", "other"),
+            },
+            {
+                **old,
+                "brokerRequirement": old["brokerRequirement"].replace("USJ7H3X44X", "AAAAAAAAAA"),
+            },
+            {**old, "extra": 1},
+            {"protocol": 2, "brokerRequirement": "anchor apple"},
+        ):
+            pin.write_text(json.dumps(tampered))
+            with self.assertRaisesRegex(ValueError, "trust pin"):
+                update.verify_driver(self.driver, lambda *args: None, installed=True)
 
     def test_missing_nested_digest_and_unknown_schema_fail_closed(self):
         for change in ({"desktopManifestSHA256": None}, {"schema": True}, {"installed": 0}):
@@ -314,7 +349,9 @@ class HostTransitionTests(unittest.TestCase):
             "permissionRequested": False,
         }
         self.host.user_command.return_value = SimpleNamespace(stdout=json.dumps(report))
-        activation = {"publicDevice": {"uid": "com.lexasoft.loopz.device.temporary"}}
+        activation = {
+            "publicDevice": {"uid": f"{fixture_ids.LEGACY_PREFIX_PREFIX}device.temporary"}
+        }
         self.assertEqual(self.transition.validate(activation)["replacementHost"], replacement)
         self.host.user_command.return_value.stdout = json.dumps({**report, "inputOpened": True})
         with self.assertRaisesRegex(RuntimeError, "capture-free"):
@@ -345,7 +382,7 @@ class IdlePolicyTests(unittest.TestCase):
         ):
             host.require_idle(clean)
             for change in (
-                {"defaultOutput": "com.lexasoft.loopz.device.cached"},
+                {"defaultOutput": f"{fixture_ids.LEGACY_PREFIX_PREFIX}device.cached"},
                 {"routingDevices": [{}]},
                 {"routingBlockingRoutes": [{}]},
                 {"loopzVisible": True},

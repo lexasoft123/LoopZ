@@ -1,11 +1,68 @@
 #include "../../native/platform/macos/desktop/desktop.hpp"
 #include "../../native/platform/macos/desktop/window_visibility.hpp"
+#include "../../native/platform/macos/desktop/app_log_bridge.hpp"
 #include "webkit_page_visibility.hpp"
 
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <unistd.h>
 
 // This fixture deliberately does not construct LZBridge: its session supervisor
 // owns the production Engine. Only the real resource handler is shared here.
+// App-logs fixture: the real log operations of the product bridge run against a
+// private temporary AppLog, so the panel is exercised with genuine native
+// replies. It never reads ~/Library/Logs and starts no Engine or helper.
+static loopz::AppLog* fixtureLog = nullptr;
+// Directory for fixture-only "screenshot" operations (the snapshot path's parent).
+static std::filesystem::path fixtureShotDirectory;
+static std::filesystem::path fixtureLogDirectory;
+static void seedFixtureLog() {
+    namespace fs = std::filesystem;
+    std::string pattern = (fs::temp_directory_path() / "loopz-webkit-logs-XXXXXX").string();
+    if (!mkdtemp(pattern.data()))
+        return;
+    fixtureLogDirectory = pattern;
+    std::ofstream(fixtureLogDirectory / "app-2026-11-18T09-15-00Z.log")
+        << "2026-11-18T09:15:00.120Z [info] app: LoopZ desktop launching: pid=3811 version=0.2.3\n"
+           "2026-11-18T09:15:02.410Z [info] installation: check: engine=installed driver=installed "
+           "service=installed updateAvailable=no\n"
+           "2026-11-18T09:16:44.002Z [warn] engine-control: Engine control service: connected=no "
+           "ready=no lastError=\"connection interrupted\"\n"
+           "2026-11-18T09:16:49.870Z [info] engine: following new lines\n";
+    loopz::AppLogOptions options;
+    options.directory = fixtureLogDirectory;
+    fixtureLog = new loopz::AppLog(options);
+    fixtureLog->start();
+    using loopz::LogLevel;
+    fixtureLog->info("app",
+                     "LoopZ desktop launching: pid=4242 version=0.2.4 arch=arm64 macOS=Version 26");
+    // Synthetic historical log content for the viewer, independent of this fixture build.
+    fixtureLog->info("app",
+                     "identity migration enabled (kMigrateIdentity=true); targetIdentityBuild=yes");
+    fixtureLog->warn("installation",
+                     "check: engine=installed driver=installed service=installed "
+                     "updateAvailable=yes maintenanceAvailable=yes activationRequired=no | LoopZ "
+                     "Engine.app bundle=6f1c2a90 installed=a45be310 DIFFERENT");
+    fixtureLog->info("login",
+                     "editor login item (login-agent.plist) SMAppService status: enabled(1)");
+    fixtureLog->info("ui", "update clicked; sending the request");
+    fixtureLog->info("maintenance", "update requested from the UI; starting");
+    fixtureLog->info("maintenance", "setup helper (audio-maintenance.plist) SMAppService status: "
+                                    "enabled(1) force=no registrationChanged=no");
+    fixtureLog->warn("maintenance",
+                     "helper health probe 1/2 (15012 ms): ok=0 code=helper-unavailable detail=The "
+                     "audio setup helper could not start.");
+    fixtureLog->warn("maintenance",
+                     "helper unresponsive; forcing one unregister/register recovery");
+    fixtureLog->error("maintenance", "update finished (30241 ms): ok=0 code=helper-unavailable");
+    fixtureLog->warn("engine-control", "Engine control service (editor-control): connected=no "
+                                       "ready=no lastError=\"connection interrupted\"");
+    fixtureLog->info("helper", "request accepted: action=update editorUid=501 pid=612");
+    fixtureLog->error("engine", "Error: could not open the audio device (code -50)");
+    fixtureLog->flush();
+}
+
 @interface LZWebKitFixture : NSObject <WKScriptMessageHandlerWithReply, WKNavigationDelegate>
 @property NSDictionary* envelope;
 @property BOOL loaded;
@@ -142,9 +199,50 @@
             reply(@{@"ok" : @YES}, nil);
         } else if ([message.body[@"operation"] isEqual:@"commands"]) {
             reply(self.commands ?: @[], nil);
+        } else if ([message.body[@"operation"] isEqual:@"screenshot"] &&
+                   [message.body[@"name"] isKindOfClass:NSString.class] &&
+                   !fixtureShotDirectory.empty() &&
+                   [message.body[@"name"] rangeOfString:@"^[A-Za-z0-9._-]{1,80}$"
+                                                options:NSRegularExpressionSearch]
+                           .location != NSNotFound) {
+            // Fixture-only: writes a PNG of this private WebView next to the
+            // run's snapshot. No such operation exists in the product bridge.
+            NSString* name = message.body[@"name"];
+            [self.webView
+                takeSnapshotWithConfiguration:nil
+                            completionHandler:^(NSImage* image, NSError* failure) {
+                                BOOL saved = NO;
+                                if (!failure && image) {
+                                    auto* bitmap = [NSBitmapImageRep
+                                        imageRepWithData:image.TIFFRepresentation];
+                                    auto* png =
+                                        [bitmap representationUsingType:NSBitmapImageFileTypePNG
+                                                             properties:@{}];
+                                    saved =
+                                        [png writeToFile:@((fixtureShotDirectory /
+                                                            (std::string(name.UTF8String) + ".png"))
+                                                               .c_str())
+                                              atomically:YES];
+                                }
+                                reply(@{@"ok" : @(saved)}, nil);
+                            }];
         } else {
             reply(nil, @"Unknown fixture operation");
         }
+        return;
+    }
+    if (loopz::macos::isLogsOperation(message.body[@"operation"]) && fixtureLog) {
+        loopz::macos::handleLogsOperation(
+            *fixtureLog, message.body[@"operation"], message.body,
+            [](NSString* name, void (^done)(NSURL*)) {
+                done([NSURL fileURLWithPath:@((fixtureLogDirectory /
+                                               ("saved-" + std::string(name.UTF8String)))
+                                                  .c_str())]);
+            },
+            nullptr,
+            ^(NSDictionary* result) {
+                reply(result, nil);
+            });
         return;
     }
     if ([message.body[@"operation"] isEqual:@"menu-context"]) {
@@ -157,6 +255,33 @@
         [self.commands addObject:message.body];
     }
     if ([message.body[@"operation"] isEqual:@"retry"]) {
+        reply(@{@"ok" : @YES}, nil);
+        return;
+    }
+    // Identity-migration state plumbing (fixture only): the page's request is
+    // recorded above and answered with the envelope's current snapshot, so the
+    // scenario can prove which requests a click sent. No helper, BTM or
+    // consent operation runs.
+    if ([message.body[@"operation"] isEqual:@"identity-migration"]) {
+        // "identityReply" (fixture only) answers with a structured error that
+        // changes no state, as the bridge does for a refused request.
+        id answer = self.envelope[@"identityReply"] ?: self.envelope[@"identityMigration"]
+                        ?: @{@"ok" : @NO, @"code" : @"identity-migration-disabled"};
+        // Optional fixture-only delay keeps a request outstanding, so scenarios
+        // can prove pending state and cancellation during an Ask.
+        const double delay = [self.envelope[@"identityReplyDelay"] doubleValue];
+        if (delay > 0)
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                               reply(answer, nil);
+                           });
+        else
+            reply(answer, nil);
+        return;
+    }
+    // System Settings shortcuts are recorded and acknowledged without opening anything.
+    if ([@[ @"login-settings", @"privacy", @"audio-maintenance-settings" ]
+            containsObject:message.body[@"operation"]]) {
         reply(@{@"ok" : @YES}, nil);
         return;
     }
@@ -250,7 +375,7 @@ static id runScenario(WKWebView* webView, NSString* script) {
             ^BOOL {
                 return finished;
             },
-            30) ||
+            140) ||
         error) {
         std::fprintf(stderr, "WebKit scenario failed: %s\n", error.description.UTF8String);
         return nil;
@@ -265,6 +390,8 @@ int main(int argc, const char* argv[]) {
                                  "after.js snapshot.png\n");
             return 2;
         }
+        seedFixtureLog();
+        fixtureShotDirectory = std::filesystem::path(argv[5]).parent_path();
         const bool visibilityTest =
             [NSProcessInfo.processInfo.environment[@"LOOPZ_WEBKIT_VISIBILITY_TEST"] isEqual:@"1"];
         [NSApplication.sharedApplication
@@ -306,7 +433,10 @@ int main(int argc, const char* argv[]) {
             addScriptMessageHandlerWithReply:fixture
                                 contentWorld:WKContentWorld.pageWorld
                                         name:@"fixture"];
-        auto* webView = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 1360, 860)
+        // Optional viewport width (e.g. the 1080 pt native minimum) for layout checks.
+        const double width =
+            [NSProcessInfo.processInfo.environment[@"LOOPZ_WEBKIT_WIDTH"] doubleValue] ?: 1360;
+        auto* webView = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, width, 860)
                                            configuration:configuration];
         webView.navigationDelegate = fixture;
         auto* window = [[NSWindow alloc]

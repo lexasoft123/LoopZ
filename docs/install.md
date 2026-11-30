@@ -1,5 +1,25 @@
 # Install and update LoopZ
 
+Explicit Install/Update/Repair audio now stages the root-owned Engine at
+`/Library/Application Support/LoopZ/LoopZ Engine.app`. It verifies the staged
+signature and capabilities before stopping routing, backs up the user launchd
+job, and restores the prior installation on failure. Retry Repair audio resumes
+an interrupted transaction by restoring its saved files before retrying. The
+legacy `/Applications/LoopZ Engine.app` is removed only after verification and
+a check that other standard local accounts do not still reference it.
+Ordinary interface updates remain unprivileged and do not migrate the Engine.
+
+Saved application-capture graphs stay on the legacy path while real-Mac consent
+verification is pending; Settings shows this as pending, without a setup error.
+Install/Update/Repair still repairs or updates that legacy Engine in place and
+maintains the driver and broker. An interrupted update retains its recovery
+context until rollback finishes. If driver activation is needed, Settings offers
+Finish audio setup while retaining the prior Engine installation.
+The default-disabled `kMigrateApplicationCaptureGraphs` gate may be enabled only
+after read-only before/after TCC inspection and no-prompt capture acceptance.
+Microphone checks alone do not certify system-audio consent. These paths are
+fixture-tested; no new-path Engine has been installed by this change.
+
 ## Latest account-owned app update
 
 The installed app pair includes the capacity-transition and silent-meter optimizations, earlier
@@ -1201,3 +1221,57 @@ The probe reports both driver slots present as invalid and gives accurate remova
 guidance. Removing or migrating that installation requires a separately reviewed
 procedure that preserves its audio setup; repeatedly choosing Repair cannot fix
 it. The Engine-location change does not implement that driver migration.
+
+
+## Audio setup helper recovery
+
+Before audio maintenance, the editor checks that the approved setup helper can
+actually reply, with a 15-second launch deadline that covers launchd's normal
+10-second respawn throttle after the helper exits. Responsive helpers still
+continue immediately. An enabled registration
+left behind after deleting/reinstalling the app can still be unlaunchable. The
+editor attempts at most one automatic unregister/register cycle per helper
+fingerprint per app run, preserving the original 15-second unregister allowance,
+status-settle wait and registration retries, then probes once more. It skips
+forced recovery during a call that just registered the helper or observed fresh
+approval, so cold launch and approval cannot repeatedly withdraw approval. If macOS requests background
+approval, enable LoopZ in System Settings → General → Login Items & Extensions;
+setup continues automatically after approval. macOS may request a password, but
+an already approved helper often needs no password prompt.
+
+The liveness request retains the original version-1 two-field XPC shape. The
+old helper safely rejects the `status` action without privileged work. A second
+probe on the operation's connection confirms its serial request queue has
+processed the operation before the editor shows “Maintaining audio components…”
+and starts the 150-second response deadline. A timeout or interrupted connection
+returns a structured error; after a mutating request is sent, even a missing
+start acknowledgement or malformed reply is reported as an uncertain operation.
+Wait, then check audio setup before retrying; do not toggle background approval
+while that operation may be running. An uncertain transaction is never replayed
+automatically. Registration and helper-still-stopping errors retain their own
+codes and details. A second pre-operation launch failure shows a helper-unavailable message and
+an action to open Login Items. The automatic recovery requires installed BTM/
+launchd acceptance on the affected Mac; private fixtures cannot prove it.
+
+The `activation-required.plist` (or older `restart-required`) marker is read on
+startup independently of the install result. Settings shows **Finish audio
+setup** when the components are installed and explains the brief sound pause
+until the user explicitly activates the driver. Missing, invalid or unverified
+components keep their repair/check guidance ahead of activation. This also covers a lost result if the editor was killed during
+installation. See [Remove LoopZ](uninstall.md) for complete manual removal and
+reinstallation caveats.
+
+## Collecting logs
+
+If audio setup does nothing or reports a problem, open **Settings → App logs**
+(or **Show logs** under Audio components). The window lists what LoopZ, its audio
+engine and its setup helper did during this launch, with errors and warnings
+colored, and a menu for earlier launches. **Copy all** copies exactly the rows
+shown, one line each as `ISO-UTC-time [level] source: message` (the same text the
+log file holds); hover a row to see its full UTC time and level. **Save to file…**
+saves the complete launch log.
+
+The same files are on disk, so you can send them without the app:
+`~/Library/Logs/LoopZ/app-<date>.log` (last 10 launches) and
+`~/Library/Logs/LoopZ/engine.log` (output of the audio engine). Logs contain
+file paths and device names but not passwords or tokens.

@@ -3,9 +3,9 @@
 <plist version="1.0">
 <dict>
     <key>AudioServerPlugIn_MachServices</key>
-    <array><string>com.lexasoft.loopz.routing.bridge</string></array>
+    <array><string>@LOOPZ_ID_MACH_SERVICES_ROUTING_AUDIO_SERVER_PLUGIN@</string></array>
     <key>CFBundleExecutable</key><string>LoopZAudio</string>
-    <key>CFBundleIdentifier</key><string>com.lexasoft.loopz.driver</string>
+    <key>CFBundleIdentifier</key><string>@LOOPZ_ID_BUNDLES_DRIVER_ROUTING_MIGRATION@</string>
     <key>CFBundleName</key><string>LoopZ Routing Audio</string>
     <key>CFBundlePackageType</key><string>BNDL</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """OS-specific isolated-driver reload experiment. Never resets Core Audio."""
+import loopz_identities as loopz_id
 import argparse
 import json
 import os
@@ -353,7 +354,7 @@ def main():
             work = Path(temporary)
             private = work / "package"
             private.mkdir()
-            for name in [*NAMES, "manifest.json", "com.lexasoft.loopz.engine.plist"]:
+            for name in [*NAMES, "manifest.json", loopz_id.LAUNCHD_PLISTS_ENGINE_LEGACY_AGENT]:
                 source = stage / name
                 if source.is_dir():
                     shutil.copytree(source, private / name, symlinks=True)

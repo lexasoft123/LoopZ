@@ -1,3 +1,4 @@
+#include "../include/loopz/macos/identities.hpp"
 #include "connection.hpp"
 #include <loopz/macos/transport_message.hpp>
 #include <dispatch/dispatch.h>
@@ -135,8 +136,7 @@ struct RoutingDriverService::Impl {
     };
     std::shared_ptr<Owner> owner;
     Impl(RoutingServiceEndpoint endpoint, RoutingDriverOperations operations)
-        : queue(dispatch_queue_create("com.lexasoft.loopz.routing.driver-control",
-                                      DISPATCH_QUEUE_SERIAL)) {
+        : queue(dispatch_queue_create(LOOPZ_ID_ROUTING_DRIVER_CONTROL, DISPATCH_QUEUE_SERIAL)) {
         if (!queue || !operations.apply || !operations.status || !operations.cancel ||
             !operations.availability)
             throw std::invalid_argument("Missing native routing driver operations");

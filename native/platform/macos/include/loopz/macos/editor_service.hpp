@@ -1,3 +1,4 @@
+#include "identities.hpp"
 #pragma once
 
 #include <loopz/macos/editor_protocol.hpp>
@@ -7,7 +8,7 @@
 
 namespace loopz::macos {
 
-inline constexpr char kEditorServiceName[] = "com.lexasoft.loopz.editor.control";
+inline constexpr char kEditorServiceName[] = LOOPZ_ID_MACH_SERVICES_EDITOR_CONTROL;
 inline constexpr size_t kMaximumEditorPeers = 8;
 inline constexpr size_t kMaximumEditorOutstanding = 16;
 inline constexpr size_t kMaximumEditorPeerOutstanding = 4;
